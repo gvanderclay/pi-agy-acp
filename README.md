@@ -104,8 +104,9 @@ with Pi permission gating and no MCP server.
   `/opt/homebrew/bin`, `/usr/local/bin`).
 - `PI_AGY_ACP_DEBUG=1`: writes ACP lifecycle, hook decisions, and per-turn
   usage logs to `~/.pi/agent/cache/agy-native/debug.log`.
-- `PI_AGY_ACP_LIVE=1`: opts in to live tests (`pnpm test:live`); never set by
-  `pnpm check`.
+- `PI_AGY_ACP_LIVE=1`: opts in to live tests (`test/live-*.test.ts`). Because
+  `pnpm test` runs `test/*.test.ts`, inheriting `PI_AGY_ACP_LIVE=1` in your
+  shell will also run live tests during `pnpm test` or `pnpm check`.
 
 ## Permissions & Tool Mapping
 
@@ -144,10 +145,15 @@ To apply shell permission rules to `agy_command`, configure it as a shell tool:
 }
 ```
 
-- **Headless Pi readiness:** in non-interactive/headless Pi sessions
-  (`!ctx.hasUI`), `pi-gate` fails closed and denies tool calls unless a Pi
+- **Headless Pi readiness & RPC dialogs:** in Pi 1.10, `ctx.hasUI` is `true`
+  for both TUI and RPC modes (RPC clients must handle permission dialogs), while
+  print and JSON modes are headless (`!ctx.hasUI`). In headless sessions,
+  `pi-gate` fails closed and denies native Agy tool approvals unless a Pi
   permission extension has announced readiness for that session via
-  `permissions:ready` (`{ sessionId }`) on Pi's event bus.
+  `permissions:ready` (`{ sessionId }`) on Pi's event bus. That readiness gate
+  applies only to native Agy tool approvals (not projected `mcp_host_*` calls,
+  which are auto-approved at `pi-gate` before Pi runs the underlying tool) and
+  does not enable headless elicitation forms.
 - **No active turn:** tool calls arriving outside an active Pi turn (or on
   temporary sessions) are denied.
 - **Subagent calls:** gated through the same approval tools and tagged with
@@ -158,8 +164,9 @@ To apply shell permission rules to `agy_command`, configure it as a shell tool:
 ### `permissions: "agy"`
 
 Delegates built-in tool approvals to Antigravity's native permission engine.
-ACP `session/request_permission` requests are shown in Pi's UI when interactive
-and fail closed (`false`) when headless. Existing `pi-gate` entries in
+ACP `session/request_permission` requests are shown via Pi's UI when
+`ctx.hasUI` is `true` (TUI and RPC; RPC clients must handle dialogs) and fail
+closed (`false`) in headless print/JSON modes. Existing `pi-gate` entries in
 `hooks.json` are left intact so concurrent `permissions: "pi"` sessions keep
 working.
 
@@ -198,15 +205,19 @@ the provider starts an ephemeral loopback Streamable HTTP MCP server named
   `xhigh`, `max` as advertised) updates the active ACP session natively via
   `session/set_config_option` with full server-side history preserved.
 - **Cross-provider switching (strict, no replay):** transcript replay and delta
-  injection are removed. Switching `non-agy → agy` in a session with existing
-  turns, or `agy → non-agy → agy`, shows a warning toast on `model_select` and
-  fails fast before launching `agy` on send. Start `/new` to use Antigravity.
+  injection are removed. Selecting another model alone does not lock out
+  Antigravity—switching back before another provider answers still works. Once
+  another provider has answered in the session (`non-agy → agy` with existing
+  turns, or `agy → non-agy → agy`), `model_select` shows a warning toast and
+  sending fails fast before launching `agy`. Start `/new` to use Antigravity.
   This guard checks the full branch and survives Pi compaction.
-- **Resume, `/fork`, and `/tree`:** each Agy reply records its ACP session ID
-  (and optional message ID). Normal turns continue via `session/resume`.
-  Forked Pi sessions and `/tree` rewinds use official ACP `session/fork` (with
-  the recorded message ID when rewinding before the tip). If `session/resume`
-  or `session/fork` fails, the turn fails fast instead of replaying history.
+- **Reuse, resume, `/fork`, and `/tree`:** each Agy reply records its ACP
+  session ID (and optional message ID). Subsequent turns reuse the currently
+  bound worker/session in place, and reconnect via `session/resume` after a
+  restart or idle release. Forked Pi sessions and `/tree` rewinds use official
+  ACP `session/fork` (with the recorded message ID when rewinding before the
+  tip). If `session/resume` or `session/fork` fails, the turn fails fast instead
+  of replaying history.
 - **Compaction:** `session_before_compact` writes a fixed placeholder summary
   to Pi's transcript without calling a model, and `compactionSummary` /
   `branchSummary` entries are filtered out before Agy sees them so Agy keeps
@@ -240,8 +251,10 @@ Antigravity:
   `boolean`, or empty-object confirmations via Pi's `select` / `input` /
   `confirm` dialogs.
   - *Limitations:* URL-mode elicitations, nested objects/arrays, unsupported
-    schema keywords, headless sessions, and cancelled turns all fail closed
-    with `{ action: "cancel" }`.
+    schema keywords, headless print/JSON sessions (`!ctx.hasUI`, even if
+    `permissions:ready` was announced), and cancelled turns all fail closed with
+    `{ action: "cancel" }`. In RPC mode (`ctx.hasUI === true`), the RPC client
+    must handle form dialogs.
 - **Read-only activity widget:** displays running native Agy subagents and
   background tasks in Pi's `agy-activity` widget and `agy` status badge.
   - *Limitations:* tracks **only observed official ACP `session/update`
@@ -261,7 +274,7 @@ Google.
 
 | Boundary | Technical behavior in `pi-agy-acp` |
 | --- | --- |
-| Stock binary & auth | Spawns only `agy acp` with honest `clientInfo` (`pi-agy-acp`). Never reads, copies, or forwards OAuth/credential/token files; never sets `SSH_CONNECTION`; never runs login automatically. |
+| Stock binary & auth | Spawns stock `agy acp` with honest `clientInfo` (`pi-agy-acp`) for model turns and sessions (plus `agy --version` and `agy usage --json` for read-only diagnostics/quota). Never reads, copies, or forwards OAuth/credential/token files; never sets `SSH_CONNECTION`; never runs login automatically. |
 | Prompt & built-in ownership | Never passes `--agent`, `--dangerously-skip-permissions`, or `--include-default-customizations=false`. Only appends configured role sections and `--append-system-prompt` via `_meta.antigravity.systemPrompt.append`. Built-in Pi tools (`read`, `write`, `edit`, `bash`, `codemode`, `grep`, `find`, `ls`, `builtin:*`) and `agy_*` are never projected over MCP. |
 | No stateless Agy proxying | Stateless side requests never execute on `agy-native`; they fail fast by default or delegate to an explicitly configured non-Agy, non-virtual `sideRequestModel`. |
 | Conversation state ownership | Uses official ACP `session/new`, `session/resume`, `session/fork`, `session/list`, and `session/load`. Contains no SQLite access and no transcript replay/delta injection. |
@@ -270,14 +283,21 @@ Google.
 
 ## Development & Testing
 
+Offline verification (zero tokens, no live Antigravity or LLM calls by default):
+
 ```bash
-pnpm typecheck    # TypeScript check (offline)
-pnpm test         # Unit & policy test suite (offline, zero tokens)
-pnpm check        # typecheck + test (offline, zero tokens)
-pnpm test:live    # Opt-in live tests (sets PI_AGY_ACP_LIVE=1)
+pnpm typecheck              # TypeScript check
+PI_AGY_ACP_LIVE=0 pnpm check  # typecheck + unit/policy tests (explicitly offline)
 ```
 
-Normal `pnpm check` is **100% offline** and makes no live Antigravity or LLM
-calls. `pnpm test:live` is opt-in (guarded by `PI_AGY_ACP_LIVE=1`), runs
-against real `agy acp`, and **consumes real Antigravity model tokens/quota**
-(using `gemini-4-hydrogen` at `low` effort).
+> **Note:** `pnpm test` runs `test/*.test.ts` and inherits `PI_AGY_ACP_LIVE`
+> from your environment. Normal `pnpm check` and `pnpm test` are offline by
+> default, **unless `PI_AGY_ACP_LIVE=1` is exported in your shell**. Prefix with
+> `PI_AGY_ACP_LIVE=0` when you want guaranteed offline verification.
+
+Opt-in live tests (runs against real `agy acp` and **consumes real Antigravity
+model tokens/quota** using `gemini-4-hydrogen` at `low` effort):
+
+```bash
+pnpm test:live              # sets PI_AGY_ACP_LIVE=1
+```
