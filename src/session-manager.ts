@@ -28,6 +28,8 @@ export function agyTurnMark(message: Message): AgyTurnMark | undefined {
 
 /** What the Pi session file says about Agy sessions, beyond the messages in the request. */
 export interface SessionView {
+	/** Full-branch refusal, including turns hidden by Pi compaction. */
+	incompatibleReason?: string;
 	/** The newest Agy reply on the current branch, even if compaction dropped it from the request. */
 	branchMark: AgyTurnMark | undefined;
 	/** The newest Agy reply anywhere in the session file for this Agy session. */
@@ -73,10 +75,12 @@ export class AgySessionDivergedError extends Error {
 	}
 }
 
-export type SessionAcquisition = { transport: AcpTransport; sessionId: string } & (
-	| { kind: "ready"; continuedFrom?: AgyTurnMark }
-	| { kind: "diverged"; reason: string; continuedFrom?: undefined }
-);
+export interface SessionAcquisition {
+	kind: "ready";
+	transport: AcpTransport;
+	sessionId: string;
+	continuedFrom?: AgyTurnMark;
+}
 
 export class SessionManager {
 	private readonly options: SessionManagerOptions;
@@ -145,14 +149,7 @@ export class SessionManager {
 		try {
 			const info = transport.agentInfo?.() ?? await transport.ensureReady(start.signal);
 			if (info.supportsFork === false) throw new Error("the agent does not support session/fork");
-			if (!transport.forkSession) {
-				if (info.supportsFork || mark.messageId) throw new Error("session/fork is unavailable");
-				// Pre-fork transports rely on provider.ts to replay Pi's kept history until T4d.
-				await this.closeBoundSession();
-				const { sessionId } = await transport.createSession(start);
-				const reason = new AgySessionDivergedError("session/fork is unavailable").message;
-				return { kind: "diverged", reason, transport, sessionId };
-			}
+			if (!transport.forkSession) throw new Error("session/fork is unavailable");
 			if (!atTip && !mark.messageId) throw new Error("the kept reply has no message ID for a rewind");
 			const { sessionId } = await transport.forkSession({
 				...start, sessionId: mark.acpSessionId, ...(mark.messageId ? { messageId: mark.messageId } : {}),
@@ -180,11 +177,10 @@ export class SessionManager {
 				return { kind: "ready", transport, sessionId, continuedFrom: mark };
 			} catch (error) {
 				if (start.signal?.aborted) throw error;
-				this.options.log?.(`session/resume failed sid=${sessionId}: ${errorMessage(error)}`);
+				throw new Error(`Antigravity could not resume this session: ${errorMessage(error)}. Start a new conversation with /new.`);
 			}
-		} else {
-			await this.closeBoundSession();
 		}
+		await this.closeBoundSession();
 		const { sessionId } = await transport.createSession(start);
 		this.options.log?.(`session/new sid=${sessionId}`);
 		return { kind: "ready", transport, sessionId };
@@ -195,14 +191,14 @@ export class SessionManager {
 		messages: readonly Message[],
 		model: Model<Api>,
 		streamOptions?: SimpleStreamOptions,
+		view: SessionView | null = this.options.getSessionView?.() ?? null,
 	): Promise<SessionAcquisition> {
 		this.clearIdleTimer();
 		try {
 			const transport = await this.getTransport();
 			const mcpServers = await ensureMcpServers();
-			const view = this.options.getSessionView?.() ?? viewFromMessages(messages);
 			const signal = streamOptions?.signal;
-			const result = await this.openSession(transport, view, {
+			const result = await this.openSession(transport, view ?? viewFromMessages(messages), {
 				cwd: this.cwd, systemPromptAppend: this.options.getSystemPromptAppend?.(), mcpServers, signal,
 			});
 			const { sessionId } = result;

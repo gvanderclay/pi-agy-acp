@@ -124,17 +124,14 @@ test("unsupported or rejected ACP forks ask for /new instead of replaying", asyn
 	await assert.rejects(sessions.acquireSession(noServers, [], model), /could not fork.*\/new/i);
 });
 
-test("legacy replay is explicitly marked diverged when the transport predates fork capabilities", async (t) => {
+test("a transport without fork capabilities cannot silently create a fresh session", async (t) => {
 	const { sessions } = setup(t, {
 		getSessionView: () => ({ branchMark: mark, retired: new Set(), latestTimestamp: () => 20 }),
 	});
 	const transport = await sessions.getTransport();
 	transport.agentInfo = () => ({ ...info, supportsFork: undefined });
 	delete transport.forkSession;
-	const result = await sessions.acquireSession(noServers, [], model);
-	assert.equal(result.kind, "diverged");
-	assert.match(result.reason, /could not fork.*\/new/i);
-	assert.equal(result.continuedFrom, undefined);
+	await assert.rejects(sessions.acquireSession(noServers, [], model), /could not fork.*\/new/i);
 });
 
 test("turns keep the last chunk anchor and prefer per-turn usage over cumulative usage", async (t) => {

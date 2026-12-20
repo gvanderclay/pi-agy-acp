@@ -62,5 +62,5 @@ test("extractPostAssistantTail collects toolResults and trailing user steering",
 	const tail = extractPostAssistantTail(messages)!;
 	assert.equal(tail.toolResults.length, 1);
 	assert.equal(tail.toolResults[0].toolCallId, "c1");
-	assert.deepEqual(tail.steeringTexts, ["actually hurry up"]);
+	assert.deepEqual(tail.steeringUsers, [messages[3]]);
 });

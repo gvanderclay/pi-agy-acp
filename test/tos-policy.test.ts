@@ -23,12 +23,12 @@ function send(handle: AgyNativeProviderHandle, messages: Message[], model = neon
 	}).result();
 }
 
-test("runtime sources don't inject history, exclude defaults, access OAuth files or spoof SSH", () => {
+test("runtime sources don't inject history, exclude defaults, access OAuth files or SQLite, or spoof SSH", () => {
 	const src = join(import.meta.dirname, "..", "src");
 	for (const file of readdirSync(src, { encoding: "utf8", recursive: true })) {
 		if (!file.endsWith(".ts")) continue;
 		const source = readFileSync(join(src, file), "utf8");
-		assert.doesNotMatch(source, /conversation_(history|context)|excludeDefaultComponents|SSH_CONNECTION/i, file);
+		assert.doesNotMatch(source, /conversation_(history|context)|excludeDefaultComponents|SSH_CONNECTION|\bsqlite3?\b/i, file);
 		assert.doesNotMatch(source, /oauth[_-]?(creds?|credentials?|tokens?)|(?:access[_-]?|refresh[_-]?)?tokens?\.json|credentials\.json/i, file);
 		if (file !== "tos-policy.ts") {
 			assert.doesNotMatch(source, /--agent\b|--dangerously-skip-permissions|--include-default-customizations=false/, file);
@@ -67,10 +67,10 @@ test("sideRequestModel rejects agy-native, including mixed case and surrounding 
 	}
 });
 
-test("only user messages newer than the continued mark can become a follow-up prompt", () => {
+test("only user messages after the continued mark can become a follow-up prompt", () => {
 	const mark = { acpSessionId: "original", timestamp: 2 };
 	const users = [user("mail", 3), user("follow up", 4)];
-	const conversation: Message[] = [user("prior", 1), agy, user("at mark", 2), {
+	const conversation: Message[] = [user("prior", 1), user("at mark", 2), agy, {
 		role: "toolResult", toolCallId: "approval", toolName: "read", content: [], isError: false, timestamp: 3,
 	}, ...users];
 	assert.deepEqual(validateTurnContinuity({ warm: false, conversation: users, mark: undefined }), { ok: true, unseenUsers: users });
@@ -82,6 +82,31 @@ test("only user messages newer than the continued mark can become a follow-up pr
 	});
 });
 
+test("a retired parent is eligible for a native fork, but not after a foreign answer", () => {
+	const retired = new Set(["original"]);
+	assert.equal(isSessionIncompatibleWithAgy([agy], retired), undefined);
+	assert.equal(isSessionIncompatibleWithAgy([agy, foreign], retired), isSessionIncompatibleWithAgy([agy, foreign]));
+});
+
+test("a full-branch refusal survives compaction and prevents ACP startup", async (t) => {
+	const incompatibleReason = isSessionIncompatibleWithAgy([agy, foreign]);
+	assert.ok(incompatibleReason);
+	let starts = 0;
+	const handle = createAgyNativeProvider({
+		geminiDir: tmpdir(), cacheDir: tmpdir(), permissions: "agy",
+		getSessionView: () => ({
+			branchMark: { acpSessionId: "original", timestamp: agy.timestamp },
+			latestTimestamp: () => agy.timestamp, retired: new Set(), incompatibleReason,
+		}),
+		createTransport: () => { starts++; throw new Error("unexpected transport"); },
+	});
+	t.after(() => handle.dispose());
+	handle.syncSession({ piSessionId: "pi", cwd: tmpdir() });
+	const reply = await send(handle, [user("continue", 5)]);
+	assert.equal(reply.errorMessage, incompatibleReason);
+	assert.equal(starts, 0);
+});
+
 test("both foreign-model switches fail with the selection warning before creating a transport", async (t) => {
 	let starts = 0;
 	const handle = createAgyNativeProvider({
@@ -91,6 +116,10 @@ test("both foreign-model switches fail with the selection warning before creatin
 	t.after(() => handle.dispose());
 	handle.syncSession({ piSessionId: "pi", cwd: tmpdir() });
 	for (const { messages, reason } of [
+		{
+			messages: [agy, { ...foreign, timestamp: agy.timestamp }, user("switch", 5)],
+			reason: "Another model answered after Antigravity in this session. Antigravity cannot replay other models' turns; start a new Pi session (/new) or stay on the other model.",
+		},
 		{
 			messages: [user("first", 1), foreign, user("switch", 5)],
 			reason: "Antigravity cannot continue a session with turns from another model. Start a new Pi session (/new) to use Antigravity.",

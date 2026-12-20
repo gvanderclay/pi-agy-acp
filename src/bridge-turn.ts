@@ -14,7 +14,7 @@ import {
 	type ParkedMcpCall,
 } from "./mcp-server.ts";
 import { normalizeTurnUsage } from "./models.ts";
-import { extractPostAssistantTail } from "./prompt.ts";
+import { extractPostAssistantTail, userMessagesToPromptBlocks } from "./prompt.ts";
 import { SESSION_RESPONSE_PREFIX, type SessionManager } from "./session-manager.ts";
 import { errorMessage, finishFromStopReason, type MessageWriter } from "./stream-writer.ts";
 import { projectPiTools } from "./tools.ts";
@@ -24,6 +24,7 @@ const DEFAULT_PARK_BATCH_MS = 10;
 const DEFAULT_HOOK_DEADLINE_MS = 55 * 60_000;
 
 export interface TurnBridgeOptions {
+	forwardSlashCommands?: boolean;
 	parkBatchMs?: number;
 	hookDeadlineMs?: number;
 	log?: (message: string) => void;
@@ -493,11 +494,8 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 			const result = resultById.get(mcpCall.callId)!;
 			mcpCall.resolve({ content: result.content, isError: result.isError });
 		}
-		if (tail.steeringTexts.length > 0 || tail.steeringImages.length > 0) {
-			const steering: AcpPromptBlock[] = [
-				...tail.steeringTexts.map((text): AcpPromptBlock => ({ type: "text", text })),
-				...tail.steeringImages.map((image): AcpPromptBlock => ({ type: "image", data: image.data, mimeType: image.mimeType })),
-			];
+		const steering = userMessagesToPromptBlocks(tail.steeringUsers, options);
+		if (steering.length > 0) {
 			log(`steering prompt sid=${bridge.sessionId}`);
 			sendPrompt(bridge, steering, true);
 		}

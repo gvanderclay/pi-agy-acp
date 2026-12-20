@@ -172,50 +172,40 @@ export function createAgyNativeProvider(options: AgyNativeProviderOptions): AgyN
 		const writer = createMessageWriter(stream, message);
 		const turn = { writer, message, context, model, streamOptions };
 		let session;
-		let continuity;
+		let finalPrompt: AcpPromptBlock[];
 		try {
-			const conversation = forwardable(context.messages, context.messages);
 			const view = options.getSessionView?.();
+			if (view?.incompatibleReason) {
+				writer.fail("error", view.incompatibleReason);
+				return;
+			}
+			const conversation = forwardable(context.messages, context.messages);
 			const mark = view ? view.branchMark : latestAgyTurnMark(conversation);
-			// Check foreign turns before acquiring a transport. A native resume or fork can still fail.
-			continuity = validateTurnContinuity({ warm: mark !== undefined, conversation, mark });
+			const continuity = validateTurnContinuity({ warm: mark !== undefined, conversation, mark });
 			if (!continuity.ok) {
 				writer.fail("error", continuity.reason);
 				return;
 			}
 			if (await bridge.resumeParkedTurn(turn)) return;
-			session = await sessions.acquireSession(bridge.ensureMcpServers, context.messages, model, streamOptions);
-			if (mark && !session.continuedFrom) {
-				continuity = validateTurnContinuity({ warm: false, conversation, mark });
+			const promptBlocks = userMessagesToPromptBlocks(continuity.unseenUsers, options);
+			if (promptBlocks.length === 0) {
+				writer.fail("error", "No prompt content found to send to Antigravity.");
+				return;
 			}
+
+			session = await sessions.acquireSession(bridge.ensureMcpServers, context.messages, model, streamOptions, view ?? null);
+			const rewritten = (await streamOptions?.onPayload?.({ sessionId: session.sessionId, prompt: promptBlocks }, model)) as
+				| { prompt?: AcpPromptBlock[] }
+				| undefined;
+			finalPrompt = rewritten?.prompt ?? promptBlocks;
 		} catch (error) {
+			if (session) sessions.scheduleIdleRelease();
 			if (signal?.aborted) writer.fail("aborted", "Request was aborted");
 			else writer.fail("error", errorMessage(error));
 			return;
 		}
 
-		if (!continuity.ok) {
-			writer.fail("error", continuity.reason);
-			return;
-		}
 		const { transport, sessionId, continuedFrom } = session;
-		const promptBlocks = userMessagesToPromptBlocks(continuity.unseenUsers, options);
-		if (promptBlocks.length === 0) {
-			writer.fail("error", "No prompt content found to send to Antigravity.");
-			return;
-		}
-
-		let finalPrompt: AcpPromptBlock[] = promptBlocks;
-		try {
-			const rewritten = (await streamOptions?.onPayload?.({ sessionId, prompt: promptBlocks }, model)) as
-				| { prompt?: AcpPromptBlock[] }
-				| undefined;
-			if (rewritten?.prompt) finalPrompt = rewritten.prompt;
-		} catch (error) {
-			writer.fail("error", errorMessage(error));
-			return;
-		}
-
 		log(`prompt sid=${sessionId} warm=${!!continuedFrom} blocks=${finalPrompt.length}`);
 		await bridge.startTurn(turn, transport, sessionId, finalPrompt);
 	}

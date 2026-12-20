@@ -1,4 +1,5 @@
 import type { Message, UserMessage } from "@earendil-works/pi-ai";
+import { AGY_PROVIDER_ID } from "./models.ts";
 import { agyTurnMark, type AgyTurnMark } from "./session-manager.ts";
 
 export function latestAgyTurnMark(messages: readonly Message[]): AgyTurnMark | undefined {
@@ -20,7 +21,18 @@ export function validateTurnContinuity({ warm, conversation, mark }: {
 			reason: "Antigravity could not resume or fork this conversation without replaying history. Start a new Pi session (/new) to continue with Antigravity.",
 		};
 	}
-	const unseen = mark ? conversation.filter((message) => message.timestamp > mark.timestamp) : conversation;
+	let unseen = conversation;
+	if (mark) {
+		const anchor = conversation.findLastIndex((message) => {
+			const candidate = agyTurnMark(message);
+			return candidate?.acpSessionId === mark.acpSessionId && candidate.timestamp === mark.timestamp &&
+				candidate.messageId === mark.messageId;
+		});
+		// Compaction can remove the anchor. Never replay old users, or assume a tied reply preceded it.
+		unseen = anchor >= 0 ? conversation.slice(anchor + 1) : conversation.filter((message) =>
+			message.timestamp > mark.timestamp || (message.role === "assistant" && message.timestamp === mark.timestamp &&
+				message.provider !== AGY_PROVIDER_ID));
+	}
 	if (unseen.some((message) => message.role === "assistant")) {
 		return {
 			ok: false,
@@ -32,9 +44,10 @@ export function validateTurnContinuity({ warm, conversation, mark }: {
 	return { ok: true, unseenUsers: unseen.filter((message) => message.role === "user") };
 }
 
-export function isSessionIncompatibleWithAgy(messages: readonly Message[], retired?: ReadonlySet<string>): string | undefined {
+export function isSessionIncompatibleWithAgy(messages: readonly Message[], _retired?: ReadonlySet<string>): string | undefined {
 	const mark = latestAgyTurnMark(messages);
-	const warm = mark !== undefined && !retired?.has(mark.acpSessionId);
+	// Retirement requires a native fork; only session acquisition can tell whether it succeeds.
+	const warm = mark !== undefined;
 	const result = validateTurnContinuity({ warm, conversation: messages, mark });
 	return result.ok ? undefined : result.reason;
 }

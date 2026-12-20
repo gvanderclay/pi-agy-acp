@@ -523,8 +523,45 @@ test("a diverged branch without a native continuation fails instead of sending k
 	view = { branchMark: mark, latestTimestamp: () => reply.timestamp + 100, retired: new Set() };
 	const result = await send([first, reply, user("different path", reply.timestamp + 1)]);
 	assert.equal(result.stopReason, "error");
-	assert.match(result.errorMessage ?? "", /could not resume or fork/);
+	assert.match(result.errorMessage ?? "", /could not fork.*\/new/i);
+	assert.equal(transport.createdSessions.length, 1);
 	assert.deepEqual(transport.prompts.map(promptText), ["hello"]);
+});
+
+test("a payload failure releases the idle worker", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const { transport, handle, send } = setup({ idleReleaseMs: 100, permissions: "agy" });
+	t.after(() => handle.dispose());
+	let disposed = false;
+	transport.dispose = () => { disposed = true; };
+	const result = await send([user("hello", 1)], { onPayload: () => { throw new Error("bad payload"); } });
+	assert.equal(result.errorMessage, "bad payload");
+	t.mock.timers.tick(100);
+	await new Promise<void>((resolve) => setImmediate(resolve));
+	assert.equal(disposed, true);
+});
+
+test("compaction can hide a valid anchor without losing the native continuation", async (t) => {
+	const { transport, handle, send } = setup({
+		getSessionView: () => ({ branchMark: { acpSessionId: "old", timestamp: 10 }, latestTimestamp: () => 10, retired: new Set() }),
+	});
+	t.after(() => handle.dispose());
+	await send([user("already seen", 1), user("continue", 11)]);
+	assert.deepEqual(transport.resumedSessions.map((s) => s.sessionId), ["old"]);
+	assert.deepEqual(transport.prompts.map(promptText), ["continue"]);
+});
+
+test("an unavailable Agy session fails without starting a fresh one", async (t) => {
+	const { transport, handle, send } = setup({
+		getSessionView: () => ({ branchMark: { acpSessionId: "gone", timestamp: 1 }, latestTimestamp: () => 1, retired: new Set() }),
+	});
+	t.after(() => handle.dispose());
+	transport.resumeSession = async () => { throw new Error("unknown session"); };
+	const result = await send([user("continue", 2)]);
+	assert.equal(result.stopReason, "error");
+	assert.match(result.errorMessage ?? "", /resume.*\/new/i);
+	assert.equal(transport.createdSessions.length, 0);
+	assert.equal(transport.prompts.length, 0);
 });
 
 test("a warm session receives unseen extension messages and queued prompts exactly once", async (t) => {
@@ -538,7 +575,7 @@ test("a warm session receives unseen extension messages and queued prompts exact
 	const reply = await send([first]);
 	const messages: Message[] = [
 		first, reply,
-		{ role: "user", content: [{ type: "text", text: "Session Mail" }], timestamp: reply.timestamp + 1 },
+		{ role: "user", content: [{ type: "text", text: "Session Mail" }], timestamp: reply.timestamp },
 		user("Squire finished", reply.timestamp + 2),
 		user("follow up", reply.timestamp + 3),
 	];
@@ -633,30 +670,32 @@ test("Esc cancels the Agy turn and denies the parked tool call", async () => {
 	}
 });
 
-test("a message typed during tool execution is sent to Agy as a steering prompt", async () => {
-	const { transport, send, handle } = setup();
-	const steered = deferred<void>();
-	transport.promptImpl = async (req) => {
-		if (req.steer) {
-			transport.text(req.sessionId, "Switched.");
-			steered.resolve();
+for (const forwardSlashCommands of [false, true]) {
+	test(`steering preserves mail and respects forwardSlashCommands=${forwardSlashCommands}`, async () => {
+		const { transport, send, handle } = setup({ forwardSlashCommands });
+		const steered = deferred<void>();
+		transport.promptImpl = async (req) => {
+			if (req.steer) {
+				transport.text(req.sessionId, "Switched.");
+				steered.resolve();
+				return { stopReason: "end_turn", usage: USAGE };
+			}
+			await transport.hook({ id: "tc-1", name: "run_command", args: { CommandLine: "ls" } }, req.sessionId);
+			await steered.promise;
 			return { stopReason: "end_turn", usage: USAGE };
+		};
+		try {
+			const first = user("list files", 1);
+			const parked = await send([first]);
+			const done = await send([first, parked, toolResult(parked, "denied", true, 3), user("/plan", 4), user("Session Mail", 5)]);
+			assert.equal(textOf(done), "Switched.");
+			assert.equal(transport.prompts.at(-1)?.steer, true);
+			assert.equal(promptText(transport.prompts.at(-1)!), (forwardSlashCommands ? "" : "\u200b") + "/plan\nSession Mail");
+		} finally {
+			await handle.dispose();
 		}
-		await transport.hook({ id: "tc-1", name: "run_command", args: { CommandLine: "ls" } }, req.sessionId);
-		await steered.promise;
-		return { stopReason: "end_turn", usage: USAGE };
-	};
-	try {
-		const first = user("list files", 1);
-		const parked = await send([first]);
-		const done = await send([first, parked, toolResult(parked, "denied", true, 3), user("do something else", 4)]);
-		assert.equal(textOf(done), "Switched.");
-		assert.equal(transport.prompts.at(-1)?.steer, true);
-		assert.equal(promptText(transport.prompts.at(-1)!), "do something else");
-	} finally {
-		await handle.dispose();
-	}
-});
+	});
+}
 
 test("mid-stream quota retry notices cancel the turn and fail without leaking warning text", async () => {
 	const { transport, send, handle } = setup();

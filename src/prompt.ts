@@ -2,7 +2,7 @@
  * Prompt rendering between Pi messages and ACP `session/prompt` content blocks.
  */
 
-import type { ImageContent, Message, ToolResultMessage, UserMessage } from "@earendil-works/pi-ai";
+import type { Message, ToolResultMessage, UserMessage } from "@earendil-works/pi-ai";
 import type { AcpPromptBlock } from "./acp-wire.ts";
 
 export interface PromptRenderOptions {
@@ -40,8 +40,7 @@ export function userMessagesToPromptBlocks(
 
 export interface PostAssistantTail {
 	toolResults: ToolResultMessage[];
-	steeringTexts: string[];
-	steeringImages: ImageContent[];
+	steeringUsers: UserMessage[];
 }
 
 /**
@@ -53,24 +52,11 @@ export function extractPostAssistantTail(messages: readonly Message[]): PostAssi
 	if (lastAssistantIdx < 0) return null;
 
 	const toolResults: ToolResultMessage[] = [];
-	const steeringTexts: string[] = [];
-	const steeringImages: ImageContent[] = [];
-
-	for (let i = lastAssistantIdx + 1; i < messages.length; i++) {
-		const msg = messages[i];
-		if (msg.role === "toolResult") {
-			toolResults.push(msg);
-		} else if (msg.role === "user") {
-			if (typeof msg.content === "string") {
-				if (msg.content.trim()) steeringTexts.push(msg.content);
-			} else {
-				for (const part of msg.content) {
-					if (part.type === "text" && part.text.trim()) steeringTexts.push(part.text);
-					else if (part.type === "image") steeringImages.push(part);
-				}
-			}
-		}
+	const steeringUsers: UserMessage[] = [];
+	for (const message of messages.slice(lastAssistantIdx + 1)) {
+		if (message.role === "toolResult") toolResults.push(message);
+		else if (message.role === "user") steeringUsers.push(message);
 	}
 
-	return { toolResults, steeringTexts, steeringImages };
+	return { toolResults, steeringUsers };
 }
