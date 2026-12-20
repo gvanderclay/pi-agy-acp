@@ -2,13 +2,15 @@ import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { AcpPromptResult } from "./acp-wire.ts";
 
 // agy <1.5.14 streams its own retry attempts as a line of agent text; anchored so prose mentioning an API error stays text.
-const RETRY_NOTICE = /(?:^|\n)[^\S\n]*(?:⚠\uFE0F?[^\S\n]*)?API error \(attempt \d+\):[^\S\n]*([^\n]+)/;
+const RETRY_NOTICE = /(?<=^|\n)[^\S\n]*(?:⚠\uFE0F?[^\S\n]*)?API error \(attempt \d+\):[^\S\n]*([^\n]+)/;
 // agy >=1.5.14 retries silently and ends a turn whose retries all failed with one "⚠ <error>" line.
 const FINAL_NOTICE = /^\s*⚠\uFE0F?[^\S\n]*([^\n]+?)\s*$/;
 // A trailing warning line, withheld until the turn either continues or ends on it.
 const TRAILING_WARNING = /(?<=^|\n)[^\S\n]*⚠[^\n]*\s*$/;
-const QUOTA_EXHAUSTED = /\bRESOURCE_EXHAUSTED\b|\b[Qq]uota reached\b|\busage limit reached\b/i;
-const TRANSIENT_RATE_LIMIT = /\bcode 429\b|\brate.?limit/i;
+// A bare RESOURCE_EXHAUSTED or 429 is transient unless it reports quota exhaustion or a reset-only countdown in hours or days.
+const QUOTA_EXHAUSTED =
+	/\b(?:quota|usage limit|allowance)\b[^.\n]*\b(?:reached|exceeded|exhausted)\b|\b(?:plan|subscription)\b[^.\n]*\b(?:limit|quota|allowance|exhausted)\b|\b(?:weekly|monthly|daily|hourly|\d+-hour)\s+(?:limit|quota|allowance)\b[^.\n]*\b(?:reached|exceeded|exhausted)\b|^RESOURCE_EXHAUSTED \(code 429\):\s*resets in \d+[dh](?:\d+[hms])*\.?$/i;
+const TRANSIENT_RATE_LIMIT = /\bRESOURCE_EXHAUSTED\b|\brate.?limit|\btoo many requests\b|(?<![a-z0-9])429(?![a-z0-9])/i;
 const NOTICE_MARK = /^[^\S\n]*(?:⚠\uFE0F?[^\S\n]*)?/;
 const NOTICE_HEAD = "API error (attempt ";
 const NOTICE_ATTEMPT = /^\d*$|^\d+\)(?::.*)?$/;
@@ -20,10 +22,11 @@ function formatLimitError(detail: string): string {
 		: `Antigravity rate limited: ${detail}`;
 }
 
-function quotaNotice(pattern: RegExp, text: string): string | undefined {
-	const detail = pattern.exec(text)?.[1]?.trim();
-	if (!detail) return undefined;
-	return QUOTA_EXHAUSTED.test(detail) || TRANSIENT_RATE_LIMIT.test(detail) ? detail : undefined;
+function limitNotice(pattern: RegExp, text: string): { detail: string; index: number } | undefined {
+	const match = pattern.exec(text);
+	const detail = match?.[1]?.trim();
+	if (!match || !detail) return undefined;
+	return QUOTA_EXHAUSTED.test(detail) || TRANSIENT_RATE_LIMIT.test(detail) ? { detail, index: match.index } : undefined;
 }
 
 function mayBecomeRetryNotice(line: string): boolean {
@@ -47,8 +50,12 @@ export class WarningLineFilter {
 		const text = (this.held?.text ?? "") + chunk;
 		this.held = undefined;
 
-		const exhausted = quotaNotice(RETRY_NOTICE, text);
-		if (exhausted) return formatLimitError(exhausted);
+		const retry = limitNotice(RETRY_NOTICE, text);
+		if (retry && text.indexOf("\n", retry.index) !== -1) {
+			const visible = text.slice(0, retry.index);
+			if (visible) emit(kind, visible);
+			return formatLimitError(retry.detail);
+		}
 
 		const lineStart = text.lastIndexOf("\n") + 1;
 		const retryStart = mayBecomeRetryNotice(text.slice(lineStart)) ? lineStart : text.length;
@@ -69,8 +76,10 @@ export class WarningLineFilter {
 		const held = this.held;
 		this.held = undefined;
 		if (!held) return undefined;
-		const exhausted = quotaNotice(FINAL_NOTICE, held.text);
-		if (exhausted) return formatLimitError(exhausted);
+		const retry = limitNotice(RETRY_NOTICE, held.text);
+		if (retry) return formatLimitError(retry.detail);
+		const limit = limitNotice(FINAL_NOTICE, held.text);
+		if (limit) return formatLimitError(limit.detail);
 		emit(held.kind, held.text);
 		return undefined;
 	}

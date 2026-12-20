@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { AssistantMessage } from "@earendil-works/pi-ai";
+import { isRetryableAssistantError, type AssistantMessage } from "@earendil-works/pi-ai";
 import { blankAcpTurnError, terminalAcpError, WarningLineFilter } from "../src/errors.ts";
 import type { AcpPromptResult } from "../src/acp-wire.ts";
 
@@ -56,12 +56,93 @@ test("WarningLineFilter suppresses final quota warning lines while letting norma
 	assert.match(quotaFilter.finish(emitQuota) ?? "", /Individual quota reached/);
 	assert.equal(quotaEmitted.join(""), "");
 
-	const proseFilter = new WarningLineFilter();
-	const proseEmitted: string[] = [];
-	const emitProse = (_kind: "text" | "thinking", text: string) => proseEmitted.push(text);
-	assert.equal(proseFilter.push("text", "⚠ Check the file before editing.", emitProse), undefined);
-	assert.equal(proseFilter.finish(emitProse), undefined);
-	assert.equal(proseEmitted.join(""), "⚠ Check the file before editing.");
+	for (const chunks of [
+		["⚠ Check the ", "file before editing."],
+		["⚠ This counter resets after each build."],
+		["⚠ Resets in 4h."],
+	]) {
+		const proseFilter = new WarningLineFilter();
+		const proseEmitted: string[] = [];
+		const emitProse = (_kind: "text" | "thinking", text: string) => proseEmitted.push(text);
+		for (const chunk of chunks) assert.equal(proseFilter.push("text", chunk, emitProse), undefined);
+		assert.equal(proseFilter.finish(emitProse), undefined);
+		assert.equal(proseEmitted.join(""), chunks.join(""));
+	}
+});
+
+test("WarningLineFilter preserves a per-minute throttle's reset details in a retryable error", () => {
+	const detail = "RESOURCE_EXHAUSTED (code 429): per-minute rate limit resets in 20s.";
+	const filter = new WarningLineFilter();
+	const emitted: string[] = [];
+	const emit = (_kind: "text" | "thinking", text: string) => emitted.push(text);
+	assert.equal(filter.push("text", `⚠ ${detail}`, emit), undefined);
+	const errorMessage = filter.finish(emit);
+	assert.ok(errorMessage?.includes(detail));
+	assert.equal(isRetryableAssistantError({ ...message(""), stopReason: "error", errorMessage }), true, errorMessage);
+	assert.equal(emitted.join(""), "");
+});
+
+test("WarningLineFilter preserves ordinary prose for split streamed and final warning notices", () => {
+	const detail = "RESOURCE_EXHAUSTED (code 429): per-minute rate limit";
+	const streamed = new WarningLineFilter();
+	const streamedEmitted: string[] = [];
+	const emitStreamed = (_kind: "text" | "thinking", text: string) => streamedEmitted.push(text);
+	assert.ok(streamed.push("text", `Working.\n⚠ API error (attempt 1): ${detail}\n`, emitStreamed)?.includes(detail));
+	assert.equal(streamedEmitted.join(""), "Working.\n");
+
+	const final = new WarningLineFilter();
+	const finalEmitted: string[] = [];
+	const emitFinal = (_kind: "text" | "thinking", text: string) => finalEmitted.push(text);
+	assert.equal(final.push("text", "Working.\n⚠ Check the ", emitFinal), undefined);
+	assert.equal(final.push("text", "file before editing.", emitFinal), undefined);
+	assert.equal(finalEmitted.join(""), "Working.\n");
+	assert.equal(final.finish(emitFinal), undefined);
+	assert.equal(finalEmitted.join(""), "Working.\n⚠ Check the file before editing.");
+
+	const usageProse = new WarningLineFilter();
+	const usageEmitted: string[] = [];
+	const emitUsage = (_kind: "text" | "thinking", text: string) => usageEmitted.push(text);
+	assert.equal(usageProse.push("text", "⚠ Disk usage reached ", emitUsage), undefined);
+	assert.equal(usageProse.push("text", "90%.", emitUsage), undefined);
+	assert.equal(usageProse.finish(emitUsage), undefined);
+	assert.equal(usageEmitted.join(""), "⚠ Disk usage reached 90%.");
+});
+
+test("Pi retries short throttles but not rolling limits, even with the same 429 code", () => {
+	for (const [detail, retry] of [
+		["RESOURCE_EXHAUSTED (code 429): per-minute rate limit", true],
+		["RESOURCE_EXHAUSTED (code 429): per-minute rate limit resets in 20s.", true],
+		["RESOURCE_EXHAUSTED", true],
+		["429", true],
+		["429: Too many requests", true],
+		["RESOURCE_EXHAUSTED (code 429): Quota reached", false],
+		["RESOURCE_EXHAUSTED (code 429): Weekly usage limit reached", false],
+		["RESOURCE_EXHAUSTED (code 429): plan limit reached", false],
+		["RESOURCE_EXHAUSTED (code 429): Resets in 4h", false],
+	] as const) {
+		const split = Math.ceil(detail.length / 2);
+		const head = detail.slice(0, split);
+		const tail = detail.slice(split);
+
+		const streamed = new WarningLineFilter();
+		const streamedEmitted: string[] = [];
+		const emitStreamed = (_kind: "text" | "thinking", text: string) => streamedEmitted.push(text);
+		assert.equal(streamed.push("text", `Working.\n⚠ API error (attempt 1): ${head}`, emitStreamed), undefined, detail);
+		const streamedError = streamed.push("text", `${tail}\n`, emitStreamed);
+		assert.ok(streamedError?.includes(detail), detail);
+		assert.equal(streamedEmitted.join(""), "Working.\n", detail);
+		assert.equal(isRetryableAssistantError({ ...message(""), stopReason: "error", errorMessage: streamedError }), retry, detail);
+
+		const final = new WarningLineFilter();
+		const finalEmitted: string[] = [];
+		const emitFinal = (_kind: "text" | "thinking", text: string) => finalEmitted.push(text);
+		assert.equal(final.push("text", `Working.\n⚠ ${head}`, emitFinal), undefined, detail);
+		assert.equal(final.push("text", tail, emitFinal), undefined, detail);
+		const finalError = final.finish(emitFinal);
+		assert.ok(finalError?.includes(detail), detail);
+		assert.equal(finalEmitted.join(""), "Working.\n", detail);
+		assert.equal(isRetryableAssistantError({ ...message(""), stopReason: "error", errorMessage: finalError }), retry, detail);
+	}
 });
 
 test("WarningLineFilter also catches rolling usage limit notices", () => {
