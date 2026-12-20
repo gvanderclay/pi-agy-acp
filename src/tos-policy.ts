@@ -33,7 +33,15 @@ export function validateTurnContinuity({ warm, conversation, mark }: {
 			message.timestamp > mark.timestamp || (message.role === "assistant" && message.timestamp === mark.timestamp &&
 				message.provider !== AGY_PROVIDER_ID));
 	}
-	if (unseen.some((message) => message.role === "assistant")) {
+	const unseenUsers: UserMessage[] = [];
+	for (const message of unseen) {
+		if (message.role === "user") unseenUsers.push(message);
+		if (message.role !== "assistant") continue;
+		if (message.provider === AGY_PROVIDER_ID && message.stopReason === "aborted") {
+			// Pi can record an abort without an ACP responseId. Don't resend the cancelled input.
+			unseenUsers.length = 0;
+			continue;
+		}
 		return {
 			ok: false,
 			reason: mark
@@ -41,7 +49,7 @@ export function validateTurnContinuity({ warm, conversation, mark }: {
 				: "Antigravity cannot continue a session with turns from another model. Start a new Pi session (/new) to use Antigravity.",
 		};
 	}
-	return { ok: true, unseenUsers: unseen.filter((message) => message.role === "user") };
+	return { ok: true, unseenUsers };
 }
 
 export function isSessionIncompatibleWithAgy(messages: readonly Message[], _retired?: ReadonlySet<string>): string | undefined {

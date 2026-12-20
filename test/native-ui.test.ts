@@ -43,6 +43,10 @@ for await (const line of createInterface({ input: process.stdin })) {
 	else if (method === "session/new") send({ id, result: { sessionId, configOptions: [] } });
 	else if (method === "session/prompt") {
 		const text = params.prompt.at(-1)?.text;
+		if (text === "continue") {
+			finish(id, JSON.stringify(params.prompt));
+			continue;
+		}
 		if (text === "scope forms") {
 			promptId = id;
 			form(9002, "Unrelated form", "other");
@@ -84,6 +88,10 @@ for await (const line of createInterface({ input: process.stdin })) {
 			conversationId: sessionId, toolCall: { id: "check", name: "run_command", args },
 		}) });
 		const command = await gate.json();
+		if (command.decision === "deny") {
+			send({ id: promptId, result: { stopReason: "cancelled" } });
+			continue;
+		}
 		update("tool_call_update", { toolCallId: "check", status: "failed", rawOutput: { exit_code: 7, output: "check failed" } });
 		update("agent_message_chunk", { content: { type: "text", text: JSON.stringify({ result, decision, command }) } });
 		send({ id: promptId, result: { stopReason: "end_turn" } });
@@ -178,6 +186,27 @@ test("Pi routes forms and approved edits through ACP, preserves highlighted diff
 	assert.ok(lines.some((line) => line.includes(theme.getFgAnsi("toolDiffAdded"))));
 	assert.ok(lines.some((line) => line.includes(theme.getFgAnsi("toolDiffRemoved"))));
 });
+
+for (const duringCommand of [false, true]) {
+	const when = duringCommand ? "during an Agy command" : "before the first Agy request";
+	test(`Esc ${when} lets the next prompt continue without replaying the cancelled turn`, async (t) => {
+		const { session } = await setup(t);
+		const unsubscribe = session.subscribe((event) => {
+			const commandStarted = event.type === "tool_execution_start" && event.toolName === "agy_command";
+			if (duringCommand ? commandStarted : event.type === "turn_start") void session.abort();
+		});
+		await session.prompt("ask");
+		unsubscribe();
+		const cancelled = session.messages.at(-1);
+		assert.ok(cancelled?.role === "assistant" && cancelled.stopReason === "aborted");
+
+		await session.prompt("continue");
+		const reply = session.messages.at(-1);
+		assert.ok(reply?.role === "assistant");
+		assert.equal(reply.stopReason, "stop", reply.errorMessage);
+		assert.deepEqual(JSON.parse(session.getLastAssistantText() ?? "null"), [{ type: "text", text: "continue" }]);
+	});
+}
 
 test("Pi displays ID-less forms but cancels forms for another ACP session during an Agy turn", async (t) => {
 	const dialogs: string[] = [];
