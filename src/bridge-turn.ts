@@ -82,10 +82,11 @@ interface ActiveBridge {
 	parkBatchTimer: NodeJS.Timeout | null;
 	phaseResolve: ((end: PhaseEnd) => void) | null;
 	terminalOutcome: { kind: "done"; result: AcpPromptResult } | { kind: "error"; error: Error } | null;
-	latestUsageUpdate: { used: number; size: number } | null;
+	latestUsageUpdate: Extract<AcpSessionUpdate, { type: "usage_update" }> | null;
+	messageId?: string;
 	stepCount: number;
 	aborted: boolean;
-	finishedTools: Map<string, ToolUpdate>;
+	tools: Map<string, ToolUpdate>;
 	toolWaiters: Map<string, Array<(update: ToolUpdate | undefined) => void>>;
 	warningFilter: WarningLineFilter;
 }
@@ -95,6 +96,12 @@ function piTranscriptTokens(context: TranscriptContext, message: AssistantMessag
 	let total = estimateTokens(message);
 	for (const entry of context.messages) if (entry.role !== "system") total += estimateTokens(entry);
 	return total;
+}
+
+/** ACP tool_call_update frames omit unchanged fields; the wire parser represents those as undefined. */
+export function mergeToolUpdate(previous: ToolUpdate | undefined, update: ToolUpdate): ToolUpdate {
+	if (!previous) return update;
+	return { ...previous, ...Object.fromEntries(Object.entries(update).filter(([, value]) => value !== undefined)) };
 }
 
 export type TurnBridge = ReturnType<typeof createTurnBridge>;
@@ -248,6 +255,7 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 		if (activeBridge === bridge) {
 			activeBridge = null;
 			bridge.transport.setUpdateListener(bridge.sessionId, undefined);
+			sessions.scheduleIdleRelease();
 		}
 	};
 
@@ -271,18 +279,20 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 
 	const routeUpdate = (bridge: ActiveBridge, update: AcpSessionUpdate): void => {
 		if (update.type === "usage_update") {
-			bridge.latestUsageUpdate = { used: update.used, size: update.size };
+			bridge.latestUsageUpdate = { ...update, turnUsage: update.turnUsage ?? bridge.latestUsageUpdate?.turnUsage };
 			return;
 		}
 		if (update.type === "tool_call" || update.type === "tool_call_update") {
-			if (update.status !== "completed" && update.status !== "failed") return;
-			bridge.finishedTools.set(update.toolCallId, update);
+			const tool = mergeToolUpdate(bridge.tools.get(update.toolCallId), update);
+			bridge.tools.set(update.toolCallId, tool);
+			if (tool.status !== "completed" && tool.status !== "failed") return;
 			const waiters = bridge.toolWaiters.get(update.toolCallId);
 			bridge.toolWaiters.delete(update.toolCallId);
-			for (const wake of waiters ?? []) wake(update);
+			for (const wake of waiters ?? []) wake(tool);
 			return;
 		}
 		if (update.type !== "agent_message_chunk" && update.type !== "agent_thought_chunk") return;
+		if (update.messageId) bridge.messageId = update.messageId;
 		if (!bridge.writer || bridge.writer.isSettled) {
 			bridge.bufferedUpdates.push(update);
 			return;
@@ -419,7 +429,8 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 
 		const { result } = phase;
 		const heldQuotaError = bridge.warningFilter.finish((kind, text) => writer.append(kind, text));
-		message.usage = normalizeTurnUsage(bridge.model, result.usage, bridge.latestUsageUpdate);
+		const usage = result.turnUsage ?? bridge.latestUsageUpdate?.turnUsage ?? result.usage;
+		message.usage = normalizeTurnUsage(bridge.model, usage, bridge.latestUsageUpdate);
 		message.usage.totalTokens = piTranscriptTokens(context, message);
 		if (heldQuotaError) {
 			writer.fail("error", heldQuotaError);
@@ -430,7 +441,10 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 			writer.fail("error", terminalError);
 			return;
 		}
-		if (result.stopReason === "end_turn") sessions.recordCheckpoint(bridge.sessionId, message.timestamp);
+		const messageId = result.messageId ?? bridge.messageId;
+		if (result.stopReason === "end_turn" && messageId) {
+			message.responseId = `${SESSION_RESPONSE_PREFIX}${bridge.sessionId}@${messageId}`;
+		}
 		finishFromStopReason(writer, result.stopReason);
 	};
 
@@ -518,7 +532,7 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 			latestUsageUpdate: null,
 			stepCount: 1,
 			aborted: false,
-			finishedTools: new Map(),
+			tools: new Map(),
 			toolWaiters: new Map(),
 			warningFilter: new WarningLineFilter(),
 		};
@@ -542,8 +556,8 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 		}
 		park.answer({ decision: "auto_approve" });
 		if (park.subagent) return { text: "Approved. Pi cannot see the output of Agy subagent tool calls.", isError: false };
-		const finished = bridge.finishedTools.get(toolCallId);
-		if (finished) return renderToolUpdate(finished);
+		const tool = bridge.tools.get(toolCallId);
+		if (tool?.status === "completed" || tool?.status === "failed") return renderToolUpdate(tool);
 		const update = await new Promise<ToolUpdate | undefined>((resolvePromise) => {
 			const waiters = bridge.toolWaiters.get(toolCallId) ?? [];
 			const onAbort = () => resolvePromise(undefined);

@@ -2,24 +2,28 @@ import type { Api, Message, Model, SimpleStreamOptions } from "@earendil-works/p
 import type { AcpMcpServerHttp, AcpSessionStartOptions, AcpTransport } from "./acp-client.ts";
 import type { AcpSessionConfig } from "./acp-wire.ts";
 import type { AgyMode } from "./config.ts";
-import { defaultConversationStore, type ConversationStore } from "./conversation-store.ts";
 import { AGY_PROVIDER_ID, applySessionModelAndThinking } from "./models.ts";
 import { errorMessage } from "./stream-writer.ts";
 
 /** `responseId` prefix naming the Agy session that produced a reply. */
 export const SESSION_RESPONSE_PREFIX = "agy:";
 
-/** An Agy reply on the Pi branch: which Agy session wrote it, and when. */
+/** An Agy reply on the Pi branch and its optional ACP fork point. */
 export interface AgyTurnMark {
 	acpSessionId: string;
 	timestamp: number;
+	messageId?: string;
 }
 
 export function agyTurnMark(message: Message): AgyTurnMark | undefined {
 	if (message.role !== "assistant" || message.provider !== AGY_PROVIDER_ID) return undefined;
 	const id = message.responseId;
 	if (!id?.startsWith(SESSION_RESPONSE_PREFIX)) return undefined;
-	return { acpSessionId: id.slice(SESSION_RESPONSE_PREFIX.length), timestamp: message.timestamp };
+	const value = id.slice(SESSION_RESPONSE_PREFIX.length);
+	const separator = value.indexOf("@");
+	const acpSessionId = separator < 0 ? value : value.slice(0, separator);
+	const messageId = separator < 0 ? undefined : value.slice(separator + 1);
+	return { acpSessionId, timestamp: message.timestamp, ...(messageId ? { messageId } : {}) };
 }
 
 /** What the Pi session file says about Agy sessions, beyond the messages in the request. */
@@ -52,42 +56,50 @@ export interface SessionManagerOptions {
 	/** Agy's config and conversation folder for the `agy acp` Pi starts, kept apart from `~/.gemini`. */
 	geminiDir: string;
 	agyMode?: AgyMode;
-	conversationStore?: ConversationStore;
+	/** Minutes before releasing the idle worker; defaults to 30, 0 disables. */
+	idleReleaseMinutes?: number;
+	idleReleaseMs?: number;
+	isBusy?: () => boolean;
 	getSessionView?: () => SessionView | undefined;
 	/** Text appended to Agy's own system prompt for the conversation's session. */
 	getSystemPromptAppend?: () => string | undefined;
 	log?: (message: string) => void;
 }
 
+export class AgySessionDivergedError extends Error {
+	constructor(reason: string) {
+		super(`Antigravity could not fork at this point: ${reason}. Start a new conversation with /new.`);
+		this.name = "AgySessionDivergedError";
+	}
+}
+
+export type SessionAcquisition = { transport: AcpTransport; sessionId: string } & (
+	| { kind: "ready"; continuedFrom?: AgyTurnMark }
+	| { kind: "diverged"; reason: string; continuedFrom?: undefined }
+);
+
 export class SessionManager {
 	private readonly options: SessionManagerOptions;
-	private readonly store: ConversationStore;
 	private readonly createTransport: () => Promise<AcpTransport>;
-	private readonly temporarySessions = new Set<string>();
+	private readonly temporarySessions = new Set<{ sessionId?: string }>();
 	private boundSession: BoundSession | undefined;
 	private transport: AcpTransport | undefined;
+	private idleTimer: NodeJS.Timeout | undefined;
 	cwd = process.cwd();
 
 	constructor(options: SessionManagerOptions, createTransport: () => Promise<AcpTransport>) {
 		this.options = options;
-		this.store = options.conversationStore ?? defaultConversationStore;
 		this.createTransport = createTransport;
 	}
 
 	async getTransport(): Promise<AcpTransport> {
-		if (this.transport) return this.transport;
-		try {
-			const swept = this.store.sweepStaleForks?.(this.options.geminiDir) ?? 0;
-			if (swept > 0) this.options.log?.(`swept ${swept} stale fork/checkpoint artifact(s)`);
-		} catch (error) {
-			this.options.log?.(`fork sweep skipped: ${errorMessage(error)}`);
-		}
-		this.transport = await this.createTransport();
+		this.transport ??= await this.createTransport();
 		return this.transport;
 	}
 
 	isTemporary(sessionId: string): boolean {
-		return this.temporarySessions.has(sessionId);
+		for (const session of this.temporarySessions) if (session.sessionId === sessionId) return true;
+		return false;
 	}
 
 	/** Side requests and model discovery never replace the conversation's bound session. */
@@ -95,16 +107,22 @@ export class SessionManager {
 		signal: AbortSignal | undefined,
 		run: (session: { transport: AcpTransport; sessionId: string; config: AcpSessionConfig }) => T | Promise<T>,
 	): Promise<T> {
-		const transport = await this.getTransport();
-		const { sessionId, config } = await transport.createSession({ cwd: this.cwd, signal });
-		this.temporarySessions.add(sessionId);
+		// Protect the worker from idle release during session/new and session/close too.
+		const temporary: { sessionId?: string } = {};
+		this.temporarySessions.add(temporary);
 		try {
-			await this.setMode(transport, sessionId, signal);
-			return await run({ transport, sessionId, config });
+			const transport = await this.getTransport();
+			const { sessionId, config } = await transport.createSession({ cwd: this.cwd, signal });
+			temporary.sessionId = sessionId;
+			try {
+				await this.setMode(transport, sessionId, signal);
+				return await run({ transport, sessionId, config });
+			} finally {
+				transport.setUpdateListener(sessionId, undefined);
+				await transport.closeSession(sessionId);
+			}
 		} finally {
-			transport.setUpdateListener(sessionId, undefined);
-			this.temporarySessions.delete(sessionId);
-			await transport.closeSession(sessionId);
+			this.temporarySessions.delete(temporary);
 		}
 	}
 
@@ -113,39 +131,63 @@ export class SessionManager {
 	}
 
 	private async closeBoundSession(): Promise<void> {
-		if (this.boundSession) await this.transport?.closeSession(this.boundSession.acpSessionId);
+		const session = this.boundSession;
 		this.boundSession = undefined;
+		if (session) await this.transport?.closeSession(session.acpSessionId);
 	}
 
-	private async resume(
+	private async fork(
 		transport: AcpTransport,
 		mark: AgyTurnMark,
-		fork: boolean,
+		atTip: boolean,
 		start: AcpSessionStartOptions,
-	): Promise<BoundSession | undefined> {
-		const { geminiDir, log } = this.options;
-		let sessionId = mark.acpSessionId;
-		if (fork) {
-			try {
-				const forkId = this.store.forkConversation(geminiDir, sessionId, mark.timestamp);
-				if (!forkId) return undefined;
-				sessionId = forkId;
-			} catch (error) {
-				log?.(`native fork unavailable sid=${sessionId}: ${errorMessage(error)}`);
-				return undefined;
+	): Promise<SessionAcquisition> {
+		try {
+			const info = transport.agentInfo?.() ?? await transport.ensureReady(start.signal);
+			if (info.supportsFork === false) throw new Error("the agent does not support session/fork");
+			if (!transport.forkSession) {
+				if (info.supportsFork || mark.messageId) throw new Error("session/fork is unavailable");
+				// Pre-fork transports rely on provider.ts to replay Pi's kept history until T4d.
+				await this.closeBoundSession();
+				const { sessionId } = await transport.createSession(start);
+				const reason = new AgySessionDivergedError("session/fork is unavailable").message;
+				return { kind: "diverged", reason, transport, sessionId };
+			}
+			if (!atTip && !mark.messageId) throw new Error("the kept reply has no message ID for a rewind");
+			const { sessionId } = await transport.forkSession({
+				...start, sessionId: mark.acpSessionId, ...(mark.messageId ? { messageId: mark.messageId } : {}),
+			});
+			await this.closeBoundSession();
+			return { kind: "ready", transport, sessionId, continuedFrom: mark };
+		} catch (error) {
+			if (start.signal?.aborted) throw error;
+			throw new AgySessionDivergedError(errorMessage(error));
+		}
+	}
+
+	private async openSession(transport: AcpTransport, view: SessionView, start: AcpSessionStartOptions): Promise<SessionAcquisition> {
+		const mark = view.branchMark;
+		if (mark) {
+			const sessionId = mark.acpSessionId;
+			const atTip = view.latestTimestamp(sessionId) === mark.timestamp;
+			if (!atTip || view.retired.has(sessionId)) return this.fork(transport, mark, atTip, start);
+			if (this.boundSession?.acpSessionId === sessionId) {
+				return { kind: "ready", transport, sessionId, continuedFrom: mark };
 			}
 			await this.closeBoundSession();
+			try {
+				await transport.resumeSession({ ...start, sessionId });
+				return { kind: "ready", transport, sessionId, continuedFrom: mark };
+			} catch (error) {
+				if (start.signal?.aborted) throw error;
+				this.options.log?.(`session/resume failed sid=${sessionId}: ${errorMessage(error)}`);
+			}
+		} else {
+			await this.closeBoundSession();
 		}
-		try {
-			await transport.resumeSession({ ...start, sessionId });
-			if (fork) log?.(`session/fork-resume source=${mark.acpSessionId} fork=${sessionId}`);
-			return { acpSessionId: sessionId };
-		} catch (error) {
-			if (fork) this.store.deleteConversation(geminiDir, sessionId);
-			if (start.signal?.aborted) throw error;
-			log?.(`session/${fork ? "fork-resume" : "resume"} failed sid=${sessionId}: ${errorMessage(error)}`);
-			return undefined;
-		}
+		const { sessionId } = await transport.createSession(start);
+		this.options.log?.(`session/new sid=${sessionId}`);
+		return { kind: "ready", transport, sessionId };
 	}
 
 	async acquireSession(
@@ -153,57 +195,71 @@ export class SessionManager {
 		messages: readonly Message[],
 		model: Model<Api>,
 		streamOptions?: SimpleStreamOptions,
-	): Promise<{ transport: AcpTransport; sessionId: string; continuedFrom?: AgyTurnMark }> {
-		const transport = await this.getTransport();
-		const mcpServers = await ensureMcpServers();
-		const view = this.options.getSessionView?.() ?? viewFromMessages(messages);
-		const mark = view.branchMark;
-		const continuable = mark && !view.retired.has(mark.acpSessionId) &&
-			view.latestTimestamp(mark.acpSessionId) === mark.timestamp;
-		const signal = streamOptions?.signal;
-		let session = continuable && this.boundSession?.acpSessionId === mark.acpSessionId ? this.boundSession : undefined;
-		const alreadyBound = !!session;
-		let continuedFrom = mark;
-		if (!session) {
-			const start = { cwd: this.cwd, systemPromptAppend: this.options.getSystemPromptAppend?.(), mcpServers, signal };
-			if (mark) session = await this.resume(transport, mark, !continuable, start);
-			if (!session) {
-				await this.closeBoundSession();
-				const { sessionId } = await transport.createSession(start);
-				this.options.log?.(`session/new sid=${sessionId}`);
-				session = { acpSessionId: sessionId };
-				continuedFrom = undefined;
+	): Promise<SessionAcquisition> {
+		this.clearIdleTimer();
+		try {
+			const transport = await this.getTransport();
+			const mcpServers = await ensureMcpServers();
+			const view = this.options.getSessionView?.() ?? viewFromMessages(messages);
+			const signal = streamOptions?.signal;
+			const result = await this.openSession(transport, view, {
+				cwd: this.cwd, systemPromptAppend: this.options.getSystemPromptAppend?.(), mcpServers, signal,
+			});
+			const { sessionId } = result;
+			const alreadyBound = this.boundSession !== undefined;
+			if (!this.boundSession) {
+				try {
+					await this.setMode(transport, sessionId, signal);
+				} catch (error) {
+					await transport.closeSession(sessionId);
+					throw error;
+				}
+				this.boundSession = { acpSessionId: sessionId };
 			}
-			try {
-				await this.setMode(transport, session.acpSessionId, signal);
-			} catch (error) {
-				await transport.closeSession(session.acpSessionId);
-				throw error;
-			}
-			this.boundSession = session;
-		}
 
-		// Agy resets the model on session/resume.
-		const applied = await applySessionModelAndThinking(
-			transport, session.acpSessionId, model, streamOptions?.reasoning, !alreadyBound,
-			session.lastModelId, session.lastThoughtLevel, signal,
-		);
-		session.lastModelId = applied.modelId;
-		session.lastThoughtLevel = applied.thoughtLevel;
-		return { transport, sessionId: session.acpSessionId, continuedFrom };
+			// Agy resets the model on session/resume.
+			const session = this.boundSession;
+			const applied = await applySessionModelAndThinking(
+				transport, sessionId, model, streamOptions?.reasoning, !alreadyBound,
+				session.lastModelId, session.lastThoughtLevel, signal,
+			);
+			session.lastModelId = applied.modelId;
+			session.lastThoughtLevel = applied.thoughtLevel;
+			return result;
+		} catch (error) {
+			this.scheduleIdleRelease();
+			throw error;
+		}
 	}
 
-	recordCheckpoint(sessionId: string, timestamp: number): void {
-		try {
-			this.store.recordCheckpoint(this.options.geminiDir, sessionId, timestamp);
-		} catch (error) {
-			this.options.log?.(`checkpoint skipped sid=${sessionId}: ${errorMessage(error)}`);
-		}
+	private clearIdleTimer(): void {
+		clearTimeout(this.idleTimer);
+		this.idleTimer = undefined;
+	}
+
+	scheduleIdleRelease(): void {
+		this.clearIdleTimer();
+		const delay = this.options.idleReleaseMs ?? (this.options.idleReleaseMinutes ?? 30) * 60_000;
+		if (!this.transport || delay <= 0) return;
+		this.idleTimer = setTimeout(() => {
+			if (this.options.isBusy?.() || this.temporarySessions.size > 0) {
+				this.scheduleIdleRelease();
+				return;
+			}
+			void this.dispose().catch((error) => this.options.log?.(`idle release failed: ${errorMessage(error)}`));
+		}, delay);
+		this.idleTimer.unref();
 	}
 
 	async dispose(): Promise<void> {
-		await this.closeBoundSession();
-		this.transport?.dispose();
+		this.clearIdleTimer();
+		const transport = this.transport;
+		const closing = this.closeBoundSession();
 		this.transport = undefined;
+		try {
+			await closing;
+		} finally {
+			transport?.dispose();
+		}
 	}
 }

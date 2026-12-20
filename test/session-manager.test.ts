@@ -1,0 +1,241 @@
+import assert from "node:assert/strict";
+import { test, type TestContext } from "node:test";
+import { setImmediate } from "node:timers/promises";
+import { createAssistantMessageEventStream, normalizeContext, type Message } from "@earendil-works/pi-ai";
+import type { AcpSessionForkOptions, AcpTransport, AcpUpdateListener } from "../src/acp-client.ts";
+import { parseSessionConfig, type AcpSessionUpdate } from "../src/acp-wire.ts";
+import { createTurnBridge, mergeToolUpdate } from "../src/bridge-turn.ts";
+import { BASELINE_MODELS } from "../src/models.ts";
+import { agyTurnMark, AgySessionDivergedError, SessionManager, type SessionManagerOptions } from "../src/session-manager.ts";
+import { createMessageWriter, newAssistantMessage } from "../src/stream-writer.ts";
+
+const model = BASELINE_MODELS[0];
+const noServers = async () => [];
+const mark = { acpSessionId: "parent", timestamp: 10 };
+const anchored = { ...mark, messageId: "step-3" };
+const info = {
+	protocolVersion: 1, name: "test", version: "1", authMethods: [], supportsResume: true,
+	supportsClose: true, supportsSystemPromptAppend: true, supportsFork: true,
+};
+
+function setup(t: TestContext, options: Partial<SessionManagerOptions> = {}) {
+	const forks: AcpSessionForkOptions[] = [];
+	const resumed: string[] = [];
+	const closed: string[] = [];
+	const workers: AcpTransport[] = [];
+	const disposed: AcpTransport[] = [];
+	const config = parseSessionConfig({});
+	let listener: AcpUpdateListener | undefined;
+	const emit = (update: AcpSessionUpdate) => listener?.(update, { update });
+	const sessions = new SessionManager({ geminiDir: "/tmp/agy", ...options }, async () => {
+		const transport: AcpTransport = {
+			ensureReady: async () => info,
+			agentInfo: () => info,
+			createSession: async () => ({ sessionId: "new", config }),
+			resumeSession: async ({ sessionId }) => {
+				resumed.push(sessionId);
+				return { sessionId, config };
+			},
+			forkSession: async (options) => {
+				forks.push(options);
+				return { sessionId: "child", config };
+			},
+			closeSession: async (id) => { closed.push(id); },
+			sessionConfig: () => config,
+			setConfigOption: async () => config,
+			setUpdateListener: (_, next) => { listener = next; },
+			prompt: async () => {
+				emit({ type: "agent_message_chunk", text: "hello" });
+				return { stopReason: "end_turn", usage: undefined };
+			},
+			cancel() {},
+			dispose() { disposed.push(transport); },
+		};
+		workers.push(transport);
+		return transport;
+	});
+	const bridge = createTurnBridge({ parkBatchMs: 0 }, sessions);
+	t.after(async () => {
+		bridge.abandonParkedTurn();
+		await sessions.dispose();
+		await bridge.dispose();
+	});
+	async function turn(messages: Message[] = []) {
+		const { transport, sessionId } = await sessions.acquireSession(noServers, messages, model);
+		const message = newAssistantMessage(model);
+		const writer = createMessageWriter(createAssistantMessageEventStream(), message);
+		const context = normalizeContext({ messages });
+		await bridge.startTurn({ model, message, writer, context }, transport, sessionId, [{ type: "text", text: "hi" }]);
+		return message;
+	}
+	return { sessions, bridge, turn, emit, forks, resumed, closed, workers, disposed };
+}
+
+test("Agy marks read legacy session IDs and step-keyed replies", () => {
+	const reply = { ...newAssistantMessage(model), timestamp: 10, responseId: "agy:parent" };
+	assert.deepEqual(agyTurnMark(reply), mark);
+	assert.deepEqual(agyTurnMark({ ...reply, responseId: "agy:parent@step-3" }), anchored);
+});
+
+test("a retired tip forks with the session options, with or without an anchor", async (t) => {
+	let branchMark = mark;
+	const { sessions, forks } = setup(t, {
+		getSystemPromptAppend: () => "role",
+		getSessionView: () => ({ branchMark, retired: new Set(["parent"]), latestTimestamp: () => 10 }),
+	});
+	sessions.cwd = "/work";
+	const signal = new AbortController().signal;
+	const mcpServers = [{ type: "http" as const, name: "host", url: "http://localhost", headers: [] }];
+	const start = { sessionId: "parent", cwd: "/work", systemPromptAppend: "role", signal, mcpServers };
+	for (branchMark of [mark, anchored]) {
+		const result = await sessions.acquireSession(async () => mcpServers, [], model, { signal });
+		assert.equal(result.sessionId, "child");
+		assert.deepEqual(result.continuedFrom, branchMark);
+	}
+	assert.deepEqual(forks, [start, { ...start, messageId: "step-3" }]);
+});
+
+test("a rewind forks at the kept message and never falls back to a tip fork", async (t) => {
+	let branchMark = mark;
+	const { sessions, forks, resumed } = setup(t, {
+		getSessionView: () => ({ branchMark, retired: new Set(), latestTimestamp: () => 20 }),
+	});
+	await assert.rejects(sessions.acquireSession(noServers, [], model), /could not fork.*\/new/i);
+	assert.deepEqual(forks, []);
+	branchMark = anchored;
+	const result = await sessions.acquireSession(noServers, [], model);
+	assert.equal(result.sessionId, "child");
+	assert.deepEqual(forks.map(({ sessionId, messageId }) => [sessionId, messageId]), [["parent", "step-3"]]);
+	assert.deepEqual(resumed, []);
+});
+
+test("unsupported or rejected ACP forks ask for /new instead of replaying", async (t) => {
+	const { sessions, forks } = setup(t, {
+		getSessionView: () => ({ branchMark: anchored, retired: new Set(), latestTimestamp: () => 20 }),
+	});
+	const transport = await sessions.getTransport();
+	transport.agentInfo = () => ({ ...info, supportsFork: false });
+	await assert.rejects(sessions.acquireSession(noServers, [], model), /could not fork.*\/new/i);
+	assert.deepEqual(forks, []);
+	transport.agentInfo = () => info;
+	delete transport.forkSession;
+	await assert.rejects(sessions.acquireSession(noServers, [], model), AgySessionDivergedError);
+	transport.forkSession = async () => { throw new Error("unknown step"); };
+	await assert.rejects(sessions.acquireSession(noServers, [], model), /could not fork.*\/new/i);
+});
+
+test("legacy replay is explicitly marked diverged when the transport predates fork capabilities", async (t) => {
+	const { sessions } = setup(t, {
+		getSessionView: () => ({ branchMark: mark, retired: new Set(), latestTimestamp: () => 20 }),
+	});
+	const transport = await sessions.getTransport();
+	transport.agentInfo = () => ({ ...info, supportsFork: undefined });
+	delete transport.forkSession;
+	const result = await sessions.acquireSession(noServers, [], model);
+	assert.equal(result.kind, "diverged");
+	assert.match(result.reason, /could not fork.*\/new/i);
+	assert.equal(result.continuedFrom, undefined);
+});
+
+test("turns keep the last chunk anchor and prefer per-turn usage over cumulative usage", async (t) => {
+	const { sessions, turn, emit } = setup(t);
+	const transport = await sessions.getTransport();
+	const usage = { inputTokens: 90, outputTokens: 9, totalTokens: 99, cachedReadTokens: 0, cachedWriteTokens: 0, thoughtTokens: 0 };
+	for (const type of ["agent_message_chunk", "agent_thought_chunk"] as const) {
+		transport.prompt = async () => {
+			emit({ type: "agent_message_chunk", text: "hello", messageId: "first" });
+			emit({ type, text: "more", messageId: "last" });
+			emit({ type: "agent_message_chunk", text: "!" });
+			emit({ type: "usage_update", used: 99, size: 500, turnUsage: { ...usage, inputTokens: 12 } });
+			return { stopReason: "end_turn", usage, turnUsage: type === "agent_message_chunk" ? { ...usage, inputTokens: 5 } : undefined };
+		};
+		const reply = await turn();
+		assert.equal(reply.responseId, "agy:new@last");
+		assert.equal(reply.usage.input, type === "agent_message_chunk" ? 5 : 12);
+	}
+});
+
+test("idle release waits for busy and temporary work, then restarts and resumes", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	let busy = true;
+	const { sessions, turn, workers, disposed, closed, resumed } = setup(t, { isBusy: () => busy });
+	const reply = await turn();
+	assert.equal(reply.responseId, "agy:new");
+	const minutes = (n: number) => t.mock.timers.tick(n * 60_000);
+	minutes(30);
+	assert.deepEqual(closed, []);
+	busy = false;
+	await sessions.withTemporarySession(undefined, () => {
+		minutes(30);
+		assert.deepEqual(closed, []);
+	});
+	minutes(29);
+	assert.equal(closed.length, 1);
+	minutes(1);
+	await setImmediate();
+	assert.equal(closed.length, 2);
+	assert.deepEqual(disposed, [workers[0]]);
+	await turn([reply]);
+	assert.equal(workers.length, 2);
+	assert.deepEqual(resumed, ["new"]);
+});
+
+test("a new turn cancels the old deadline and disposal cancels the next one", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const { sessions, turn, closed, disposed } = setup(t, { idleReleaseMs: 100 });
+	const reply = await turn();
+	t.mock.timers.tick(90);
+	const transport = await sessions.getTransport();
+	const prompt = transport.prompt;
+	transport.prompt = async (call) => {
+		t.mock.timers.tick(100);
+		return prompt(call);
+	};
+	await turn([reply]);
+	assert.deepEqual(closed, []);
+	await sessions.dispose();
+	const next = await sessions.getTransport();
+	t.mock.timers.tick(100);
+	await setImmediate();
+	assert.deepEqual(disposed, [transport]);
+	assert.equal(await sessions.getTransport(), next);
+});
+
+test("zero minutes keeps the worker warm", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const { turn, closed } = setup(t, { idleReleaseMinutes: 0 });
+	await turn();
+	t.mock.timers.tick(60 * 60_000);
+	assert.deepEqual(closed, []);
+});
+
+test("partial tool updates retain every omitted field and replace supplied fields", () => {
+	const call = {
+		type: "tool_call" as const, toolCallId: "call", title: "List", kind: "execute", status: "pending",
+		rawInput: { command: "ls" }, content: [{ type: "content", content: { text: "a" } }], rawOutput: { output: "a" },
+	};
+	const completed = mergeToolUpdate(call, {
+		type: "tool_call_update", toolCallId: "call", status: "completed", title: undefined, kind: undefined,
+		rawInput: undefined, content: undefined, rawOutput: undefined,
+	});
+	assert.deepEqual(completed, { ...call, type: "tool_call_update", status: "completed" });
+});
+
+test("approved tools retain output across partial in-progress and completion frames", async (t) => {
+	const { sessions, bridge, turn, emit } = setup(t);
+	const url = await bridge.gate.start();
+	const transport = await sessions.getTransport();
+	transport.prompt = async ({ sessionId }) => {
+		const toolCall = { id: "call", name: "run_command", args: { CommandLine: "echo hi" } };
+		emit({ type: "tool_call", toolCallId: "call", title: "echo", kind: "execute", status: "pending",
+			rawInput: toolCall.args, rawOutput: undefined, content: undefined });
+		const response = await fetch(url, { method: "POST", body: JSON.stringify({ toolCall, conversationId: sessionId }) });
+		await response.json();
+		const update = { type: "tool_call_update" as const, toolCallId: "call", title: undefined, content: undefined };
+		emit({ ...update, status: "in_progress", rawOutput: { output: "hi" } });
+		emit({ ...update, status: "completed", rawOutput: undefined });
+		return { stopReason: "end_turn", usage: undefined };
+	};
+	assert.equal((await turn()).stopReason, "toolUse");
+	assert.deepEqual(await bridge.runApprovedTool("call", undefined), { text: "hi", isError: false });
+});

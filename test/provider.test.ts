@@ -730,55 +730,47 @@ test("effort-suffixed model rosters select the matching variant and skip thought
 	}
 });
 
-test("a rewind or fork resumes a native SQLite fork when available, and falls back to replay if resume fails", async () => {
+test("ACP forks at the kept reply or retired tip, never at the tip after a rewind", async (t) => {
 	let view: SessionView | undefined;
-	const recorded: Array<{ sessionId: string; timestamp: number }> = [];
-	const deleted: string[] = [];
-	let nextForkId: string | undefined = "fork-acp-1";
-	const { transport, send, handle, notices } = setup({
-		getSessionView: () => view,
-		conversationStore: {
-			recordCheckpoint: (_dir, sessionId, timestamp) => {
-				recorded.push({ sessionId, timestamp });
-				return { steps: 1, generations: 1, executions: 1 };
-			},
-			forkConversation: () => nextForkId,
-			deleteConversation: (_dir, id) => {
-				deleted.push(id);
-			},
-		},
-	});
-	try {
-		transport.promptImpl = async (req) => {
-			transport.text(req.sessionId, "ok");
-			return { stopReason: "end_turn", usage: USAGE };
-		};
-		const first = user("hello", 1);
-		const reply = await send([first]);
-		assert.deepEqual(recorded, [{ sessionId: "acp-1", timestamp: reply.timestamp }]);
+	const { transport, send, handle, notices } = setup({ getSessionView: () => view });
+	t.after(() => handle.dispose());
+	const forks: Array<{ sessionId: string; messageId?: string }> = [];
+	const acp: AcpTransport = transport;
+	acp.forkSession = async (options) => {
+		forks.push(options);
+		return { sessionId: `fork-${forks.length}`, config: makeMockConfig() };
+	};
+	transport.promptImpl = async ({ sessionId }) => {
+		transport.emit(sessionId, { type: "agent_message_chunk", text: "ok", messageId: "chunk" });
+		return { stopReason: "end_turn", usage: USAGE, messageId: "step-1" };
+	};
+	const first = user("hello", 1);
+	const reply = await send([first]);
+	assert.equal(reply.responseId, "agy:acp-1@step-1");
+	const mark = { acpSessionId: "acp-1", timestamp: reply.timestamp };
+	const anchored = { ...mark, messageId: "step-1" };
+	view = { branchMark: anchored, latestTimestamp: () => reply.timestamp + 100, retired: new Set() };
+	await send([first, reply, user("branched question", reply.timestamp + 1)]);
+	assert.equal(forks[0].sessionId, "acp-1");
+	assert.equal(forks[0].messageId, "step-1");
+	assert.equal(transport.prompts[1].sessionId, "fork-1");
+	assert.equal(promptText(transport.prompts[1]), "branched question");
 
-		// Rewind: native fork succeeds -> session/resume on fork-acp-1, only new message sent, no replay notice.
-		const mark = { acpSessionId: "acp-1", timestamp: reply.timestamp };
-		view = { branchMark: mark, latestTimestamp: () => reply.timestamp + 100, retired: new Set() };
-		await send([first, reply, user("branched question", reply.timestamp + 1)]);
-		assert.equal(transport.createdSessions.length, 1);
-		assert.deepEqual(transport.resumedSessions.map((s) => s.sessionId), ["fork-acp-1"]);
-		assert.equal(promptText(transport.prompts[1]), "branched question");
-		assert.equal(notices.length, 0);
+	const legacy = { ...reply, responseId: "agy:acp-1" };
+	view = { branchMark: mark, latestTimestamp: () => reply.timestamp, retired: new Set(["acp-1"]) };
+	await send([first, legacy, user("tip", reply.timestamp + 2)]);
+	assert.equal(forks[1].sessionId, "acp-1");
+	assert.equal(forks[1].messageId, undefined);
+	assert.equal(transport.prompts[2].sessionId, "fork-2");
 
-		// If resumeSession rejects the fork, delete the orphaned fork and fall back cleanly to session/new + replay.
-		nextForkId = "fork-acp-bad";
-		transport.resumeSession = async () => {
-			throw new Error("corrupt fork");
-		};
-		await send([first, reply, user("fallback question", reply.timestamp + 2)]);
-		assert.deepEqual(deleted, ["fork-acp-bad"]);
-		assert.equal(transport.createdSessions.length, 2);
-		assert.match(promptText(transport.prompts[2]), /<conversation_history>[\s\S]*hello[\s\S]*<\/conversation_history>\nfallback question$/);
-		assert.equal(notices.length, 1);
-	} finally {
-		await handle.dispose();
-	}
+	view = { ...view, latestTimestamp: () => reply.timestamp + 100 };
+	const refused = await send([first, legacy, user("rewind", reply.timestamp + 3)]);
+	assert.match(refused.errorMessage ?? "", /could not fork.*\/new/i);
+	assert.equal(forks.length, 2);
+	assert.equal(transport.prompts.length, 3);
+	assert.equal(transport.createdSessions.length, 1);
+	assert.equal(transport.resumedSessions.length, 0);
+	assert.equal(notices.length, 0);
 });
 
 test("provider passes processPerSession and elicitation responses to the ACP subprocess", async (t) => {
