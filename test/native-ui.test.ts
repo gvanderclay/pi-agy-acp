@@ -1,0 +1,217 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test, type TestContext } from "node:test";
+import { stripVTControlCharacters } from "node:util";
+import type { ExtensionUIContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
+
+const home = mkdtempSync(join(tmpdir(), "pi-agy-ui-"));
+const agentDir = join(home, "agent");
+const binary = join(home, "agy.mjs");
+const previousEnv = process.env;
+after(() => {
+	process.env = previousEnv;
+	rmSync(home, { recursive: true, force: true });
+});
+// The extension uses getAgentDir(), independently of the SDK's agentDir option.
+process.env = {
+	PATH: previousEnv.PATH, HOME: home, PI_CODING_AGENT_DIR: agentDir,
+	PI_OFFLINE: "1", PI_AGY_ACP_LIVE: "0", PI_AGY_ACP_BIN: binary,
+};
+writeFileSync(binary, `#!/usr/bin/env node
+import { createInterface } from "node:readline";
+const send = (message) => console.log(JSON.stringify({ jsonrpc: "2.0", ...message }));
+const sessionId = "fake";
+const update = (sessionUpdate, fields) => send({ method: "session/update", params: { sessionId, update: { sessionUpdate, ...fields } } });
+let promptId;
+for await (const line of createInterface({ input: process.stdin })) {
+	const { id, method, result } = JSON.parse(line);
+	if (method === "initialize") send({ id, result: { protocolVersion: 1, agentCapabilities: {} } });
+	else if (method === "session/new") send({ id, result: { sessionId, configOptions: [] } });
+	else if (method === "session/prompt") {
+		promptId = id;
+		send({ id: 9001, method: "elicitation/create", params: {
+			sessionId, message: "Choose settings", mode: "form", requestedSchema: {
+				type: "object", required: ["mode", "note"],
+				properties: { mode: { type: "string", enum: ["fast", "safe"] }, note: { type: "string" } },
+			},
+		} });
+	} else if (id === 9001) {
+		update("agent_thought_chunk", { content: { type: "text", text: "Only reasoning." } });
+		const toolCallId = "edit-1";
+		update("tool_call", { toolCallId, kind: "edit", status: "pending", rawInput: { Path: "a.ts" } });
+		const response = await fetch(process.env.PI_AGY_GATE_URL, { method: "POST", body: JSON.stringify({
+			conversationId: sessionId, toolCall: { id: toolCallId, name: "edit_file", args: { Path: "a.ts" } },
+		}) });
+		const { decision } = await response.json();
+		update("tool_call_update", { toolCallId, status: "in_progress", content: [
+			{ type: "diff", path: "a.ts", oldText: "const x = 1;", newText: "const x = 2;" },
+		] });
+		update("tool_call_update", { toolCallId, status: "completed" });
+		const args = { CommandLine: "check", Cwd: "/work" };
+		update("tool_call", { toolCallId: "check", rawInput: args });
+		const gate = await fetch(process.env.PI_AGY_GATE_URL, { method: "POST", body: JSON.stringify({
+			conversationId: sessionId, toolCall: { id: "check", name: "run_command", args },
+		}) });
+		const command = await gate.json();
+		update("tool_call_update", { toolCallId: "check", status: "failed", rawOutput: { exit_code: 7, output: "check failed" } });
+		update("agent_message_chunk", { content: { type: "text", text: JSON.stringify({ result, decision, command }) } });
+		send({ id: promptId, result: { stopReason: "end_turn" } });
+	} else if (id !== undefined) send({ id, result: {} });
+}
+`, { mode: 0o755 });
+
+const { createAgentSession, DefaultResourceLoader, getAgentDir, initTheme, ModelRuntime, SessionManager, SettingsManager } =
+	await import("@earendil-works/pi-coding-agent");
+assert.equal(getAgentDir(), agentDir);
+const { default: extension } = await import("../src/index.ts");
+const { default: fakeModel } = await import("./fixtures/fake-model.ts");
+const { newAssistantMessage } = await import("../src/stream-writer.ts");
+const { AGY_TOOL_NAMES, renderToolUpdate } = await import("../src/approval.ts");
+const { BASELINE_MODELS } = await import("../src/models.ts");
+initTheme("dark");
+
+async function setup(t: TestContext, ui: Partial<ExtensionUIContext> = {}) {
+	const settingsManager = SettingsManager.inMemory();
+	const resourceLoader = new DefaultResourceLoader({
+		cwd: home, agentDir, settingsManager, extensionFactories: [extension, fakeModel],
+		noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
+	});
+	await resourceLoader.reload();
+	const { session } = await createAgentSession({
+		cwd: home, agentDir, settingsManager, resourceLoader, sessionManager: SessionManager.inMemory(home),
+		modelRuntime: await ModelRuntime.create({ refreshOnCreate: false, allowModelNetwork: false }),
+		model: BASELINE_MODELS[0],
+	});
+	t.after(async () => {
+		await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+		session.dispose();
+	});
+	const uiContext = { ...session.extensionRunner.getUIContext(), ...ui };
+	await session.bindExtensions({ mode: "rpc", uiContext });
+	const fake = session.modelRuntime.getModel("fake", "model");
+	const neon = session.modelRuntime.getModel("agy-native", "gemini-4-neon");
+	const carbon = session.modelRuntime.getModel("agy-native", "gemini-4-carbon");
+	assert.ok(fake && neon && carbon);
+	await session.setModel(neon);
+	return { session, fake, neon, carbon, theme: uiContext.theme };
+}
+
+function row(args: unknown, expanded = false, isError = false): Parameters<NonNullable<ToolDefinition["renderCall"]>>[2] {
+	return {
+		args, expanded, isError, cwd: home, toolCallId: "call", state: {}, lastComponent: undefined,
+		argsComplete: true, executionStarted: true, isPartial: false, showImages: false, outputPad: 1,
+		durationMs: undefined, invalidate() {}, keyHint: (_, action) => `ctrl+o ${action}`, keyText: () => "ctrl+o",
+	};
+}
+const plain = (lines: readonly string[]) => lines.map((line) => stripVTControlCharacters(line).trimEnd()).join("\n");
+
+test("Pi routes forms and approved edits through ACP, preserves highlighted diffs, and streams only thoughts as thinking", async (t) => {
+	const signals: Array<AbortSignal | undefined> = [];
+	const { session, theme } = await setup(t, {
+		select: async (title, choices, opts) => {
+			assert.match(title, /Choose settings/);
+			assert.deepEqual(choices, ["fast", "safe"]);
+			signals.push(opts?.signal);
+			return "safe";
+		},
+		input: async (title, _, opts) => {
+			assert.match(title, /note/);
+			signals.push(opts?.signal);
+			return "ship it";
+		},
+	});
+	await session.prompt("ask");
+	assert.ok(existsSync(join(agentDir, "agy-native/config/hooks.json")));
+	assert.ok(existsSync(join(agentDir, "cache/agy-native/pi-gate-hook.mjs")));
+	assert.deepEqual(JSON.parse(session.getLastAssistantText() ?? "null"), {
+		result: { action: "accept", content: { mode: "safe", note: "ship it" } },
+		decision: "auto_approve", command: { decision: "auto_approve" },
+	});
+	assert.ok(signals[0] instanceof AbortSignal && signals[0] === signals[1]);
+	assert.deepEqual(session.messages.flatMap((m) => m.role === "assistant" ?
+		m.content.flatMap((part) => part.type === "thinking" ? [part.thinking] : []) : []), ["Only reasoning."]);
+	const [result, command] = session.messages.filter((m) => m.role === "toolResult");
+	assert.ok(command?.isError);
+	assert.deepEqual(command.details, { command: "check", cwd: "/work", exitCode: 7, output: "check failed" });
+	assert.ok(result && result.toolName === "agy_edit" && !result.isError);
+	const render = session.getToolDefinition(result.toolName)?.renderResult;
+	assert.ok(render);
+	const lines = render({ content: result.content, details: result.details }, { expanded: true, isPartial: false }, theme, row({ path: "a.ts" }, true)).render(80);
+	assert.match(plain(lines), /a\.ts[\s\S]*-1 const x = 1;[\s\S]*\+1 const x = 2;/);
+	assert.ok(lines.some((line) => line.includes(theme.getFgAnsi("toolDiffAdded"))));
+	assert.ok(lines.some((line) => line.includes(theme.getFgAnsi("toolDiffRemoved"))));
+});
+
+test("Pi warns on selection only for an incompatible current branch, including turns hidden by compaction", async (t) => {
+	const warnings: string[] = [];
+	const { session, fake, neon, carbon } = await setup(t, {
+		notify: (message, type) => { if (type === "warning") warnings.push(message); },
+	});
+	const manager = session.sessionManager;
+	await session.setModel(fake);
+	await session.setModel(neon);
+	assert.equal(warnings.length, 0);
+	await session.setModel(fake);
+	const beforeForeign = manager.getLeafId()!;
+	manager.appendMessage({ ...newAssistantMessage(fake), timestamp: 1 });
+	await session.setModel(neon);
+	assert.match(warnings[0], /turns from another model.*\/new/);
+	warnings.length = 0;
+	manager.branch(beforeForeign);
+	const anchor = manager.appendMessage({ ...newAssistantMessage(neon), timestamp: 1, responseId: "agy:original" });
+	await session.setModel(carbon);
+	await session.setModel(fake);
+	manager.appendMessage({ ...newAssistantMessage(fake), timestamp: 2 });
+	manager.appendCompaction("summary", null, 100);
+	assert.ok(!manager.buildSessionContext().messages.some((m) => m.role === "assistant"));
+	assert.equal(warnings.length, 0);
+	await session.setModel(neon);
+	assert.match(warnings[0], /Another model answered after Antigravity.*\/new/);
+	await session.setModel(fake);
+	manager.branch(anchor);
+	await session.setModel(neon);
+	assert.equal(warnings.length, 1);
+});
+
+test("all six registered approval cards render partial, failed and expandable output within the available width", async (t) => {
+	const { session, theme } = await setup(t);
+	const calls = {
+		agy_command: { command: "echo hi", cwd: home }, agy_edit: { path: "a.ts" }, agy_search_web: { query: "天気" },
+		agy_invoke_subagent: { arguments: { Prompt: "research" } }, agy_send_message: { arguments: { Message: "hello" } },
+		agy_tool: { tool: "list_dir", arguments: { Path: "src" } },
+	};
+	for (const name of AGY_TOOL_NAMES) {
+		const def = session.getToolDefinition(name);
+		assert.ok(def?.renderCall && def.renderResult, name);
+		const args = calls[name];
+		const call = def.renderCall(args, theme, row(args));
+		assert.match(plain(call.render(80)), /echo hi|a\.ts|天気|research|hello|list_dir/);
+		const expanded = def.renderCall({ ...args, subagent: true }, theme, row(args, true));
+		assert.match(plain(expanded.render(80)), /\[subagent\]/);
+		const result = { content: [], details: undefined };
+		const compact = { expanded: false, isPartial: false };
+		assert.match(plain(def.renderResult(result, { ...compact, isPartial: true }, theme, row(args)).render(80)), /Running/);
+		assert.match(plain(def.renderResult(result, compact, theme, row(args)).render(80)), /No output/);
+		const error = { content: [{ type: "text" as const, text: "denied\n" + "x".repeat(200) + "\nlast line" }], details: { exitCode: 7 } };
+		const preview = def.renderResult(error, compact, theme, row(args, false, true));
+		assert.match(plain(preview.render(32)), /Failed[\s\S]*exit 7[\s\S]*denied[\s\S]*ctrl\+o/);
+		assert.doesNotMatch(plain(preview.render(32)), /last line/);
+		assert.ok(preview.render(12).every((line) => stripVTControlCharacters(line).length <= 12));
+		assert.match(plain(def.renderResult(error, { ...compact, expanded: true }, theme, row(args, true, true)).render(32)), /last line/);
+	}
+});
+
+test("ACP search, path, command and patch data survive alongside output and failure status", () => {
+	const result = renderToolUpdate({
+		type: "tool_call_update", toolCallId: "1", title: "Apply", status: "failed",
+		rawInput: { command: "apply", cwd: home, query: "term", path: "a.ts" },
+		rawOutput: { output: "conflict", exit_code: 1 }, content: [{ type: "diff", path: "a.ts", diff: "-one\n+two" }],
+	});
+	assert.equal(result.isError, true);
+	assert.deepEqual(result.details, {
+		command: "apply", cwd: home, path: "a.ts", query: "term", output: "conflict", exitCode: 1,
+		diffs: [{ path: "a.ts", diff: "-one\n+two" }],
+	});
+});

@@ -21,6 +21,17 @@ export const AGY_TOOL_NAMES = [
 export interface ApprovedToolResult {
 	text: string;
 	isError: boolean;
+	details?: ApprovedToolDetails;
+}
+
+export interface ApprovedToolDetails {
+	command?: string;
+	cwd?: string;
+	output?: string;
+	exitCode?: number;
+	path?: string;
+	query?: string;
+	diffs?: Array<{ path: string; oldText?: string; newText?: string; diff?: string }>;
 }
 
 export type ToolUpdate = Extract<AcpSessionUpdate, { type: "tool_call" | "tool_call_update" }>;
@@ -78,24 +89,54 @@ export function renderToolUpdate(update: ToolUpdate | undefined): ApprovedToolRe
 	if (!update) return { text: "Agy reported no output for this tool call.", isError: false };
 	const isError = update.status === "failed";
 	const raw = update.rawOutput;
-	if (isRecord(raw)) {
-		const lines: string[] = [];
-		if (typeof raw.output === "string") lines.push(raw.output);
-		if (typeof raw.exit_code === "number" && raw.exit_code !== 0) lines.push(`(exit code ${raw.exit_code})`);
-		if (lines.length > 0) return { text: lines.join("\n"), isError };
+	const input = isRecord(update.rawInput) ? update.rawInput : {};
+	const output = isRecord(raw) ? raw : {};
+	const details: ApprovedToolDetails = {};
+	const code = output.exit_code ?? output.exitCode;
+	if (typeof code === "number" && Number.isInteger(code)) details.exitCode = code;
+	const command = stringArg(input, "CommandLine", "command") ?? stringArg(output, "command") ??
+		(update.kind === "execute" || details.exitCode !== undefined ? update.title : undefined);
+	const cwd = stringArg(input, "Cwd", "cwd");
+	const path = stringArg(input, "Path", "AbsolutePath", "TargetFile", "path", "file_path") ?? stringArg(output, "path");
+	const query = stringArg(input, "query", "Query") ?? stringArg(output, "query");
+	if (command) details.command = command;
+	if (cwd) details.cwd = cwd;
+	if (path) details.path = path;
+	if (query) details.query = query;
+
+	const texts: string[] = [];
+	for (const item of Array.isArray(update.content) ? update.content : []) {
+		if (!isRecord(item)) continue;
+		if (item.type === "content" && isRecord(item.content) && typeof item.content.text === "string") {
+			texts.push(item.content.text);
+		} else if (item.type === "diff" && typeof item.path === "string") {
+			details.path ??= item.path;
+			const diff = stringArg(item, "diff", "unifiedDiff", "patch");
+			(details.diffs ??= []).push({
+				path: item.path,
+				...(typeof item.oldText === "string" ? { oldText: item.oldText } : {}),
+				...(typeof item.newText === "string" ? { newText: item.newText } : {}),
+				...(diff ? { diff } : {}),
+			});
+		}
 	}
-	if (Array.isArray(update.content)) {
-		const texts = update.content.flatMap((item: unknown) => {
-			if (!isRecord(item)) return [];
-			if (item.type === "content" && isRecord(item.content) && typeof item.content.text === "string") return [item.content.text];
-			if (item.type === "diff" && typeof item.path === "string") return [`Edited ${item.path}`];
-			return [];
-		});
-		if (texts.length > 0) return { text: texts.join("\n"), isError };
+	const patch = stringArg(output, "diff", "patch");
+	if (patch && !details.diffs) details.diffs = [{ path: path ?? "", diff: patch }];
+	if (typeof output.output === "string") details.output = output.output;
+	else if (texts.length) details.output = texts.join("\n");
+	else if (typeof raw === "string") details.output = raw;
+
+	const lines: string[] = [];
+	if (details.output) lines.push(details.output);
+	if (details.exitCode) lines.push(`(exit code ${details.exitCode})`);
+	if (!lines.length && details.diffs) {
+		for (const diff of details.diffs) lines.push(`${isError ? "Edit failed:" : "Edited"} ${diff.path}`);
 	}
-	if (typeof raw === "string" && raw) return { text: raw, isError };
-	if (raw !== undefined) return { text: JSON.stringify(raw), isError };
-	return { text: isError ? "Agy reported that the tool call failed." : "Done.", isError };
+	if (!lines.length && raw != null && details.output === undefined && details.exitCode === undefined) {
+		lines.push(JSON.stringify(raw));
+	}
+	const text = lines.join("\n") || (isError ? "Agy reported that the tool call failed." : "Done.");
+	return { text, isError, details };
 }
 
 const userText = (message: Message): string =>

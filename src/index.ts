@@ -11,11 +11,13 @@ import {
 	type BuildSystemPromptOptions,
 	type ExtensionAPI,
 	type ExtensionContext,
+	type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { resolveAgyBinary } from "./acp-client.ts";
 import { registerAgyCommands } from "./commands.ts";
 import { loadAgyNativeConfig, selectMcpTools } from "./config.ts";
+import { elicit } from "./elicitation.ts";
 import {
 	AGY_COMMAND_TOOL,
 	AGY_EDIT_TOOL,
@@ -39,6 +41,7 @@ import {
 	type AgyEntryLike,
 	type AgyTurnMark,
 } from "./session-manager.ts";
+import { approvalRenderers } from "./tool-renderers.ts";
 
 const COMPACTION_SUMMARY = "Pi compacted its copy of this conversation without a summary. Antigravity keeps the full conversation in its own session.";
 
@@ -68,6 +71,15 @@ function latestMark(entries: readonly AgyEntryLike[]): AgyTurnMark | undefined {
 		if (!latest || mark.timestamp >= latest.timestamp) latest = mark;
 	}
 	return latest;
+}
+
+function branchConversationMessages(entries: readonly SessionEntry[]): Message[] {
+	return entries.flatMap<Message>((entry) => {
+		if (entry.type !== "message") return [];
+		const { message } = entry;
+		return message.role === "system" || message.role === "user" || message.role === "assistant" || message.role === "toolResult"
+			? message : [];
+	});
 }
 
 export default function agyNativeExtension(pi: ExtensionAPI): void {
@@ -141,6 +153,7 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 		agyMode: config.agyMode,
 		contextWindow: config.contextWindow,
 		onPermissionRequest: promptAgyPermission,
+		onElicitationRequest: (request) => elicit(request, session),
 		getAvailableTools,
 		getSystemPromptAppend: () =>
 			promptOptions ? agyRoleInstructions(promptOptions, config.systemPromptSections) : undefined,
@@ -154,12 +167,7 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 				const previous = latest.get(mark.acpSessionId);
 				latest.set(mark.acpSessionId, previous === undefined ? mark.timestamp : Math.max(previous, mark.timestamp));
 			}
-			const messages = branch.flatMap<Message>((entry) => {
-				if (entry.type !== "message") return [];
-				const { message } = entry;
-				return message.role === "system" || message.role === "user" || message.role === "assistant" || message.role === "toolResult"
-					? message : [];
-			});
+			const messages = branchConversationMessages(branch);
 			const view = {
 				branchMark: latestMark(branch),
 				incompatibleReason: isSessionIncompatibleWithAgy(messages),
@@ -185,10 +193,11 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 	});
 
 	const run = (toolCallId: string, signal: AbortSignal | undefined) =>
-		handle.runApprovedTool(toolCallId, signal).then(({ text, isError }) => {
-			if (isError) throw new Error(text);
-			return { content: [{ type: "text" as const, text }], details: {} };
-		});
+		handle.runApprovedTool(toolCallId, signal).then((output) => ({
+			content: [{ type: "text" as const, text: output.text }],
+			details: output.details,
+			...(output.isError ? { isError: true } : {}),
+		}));
 	const subagent = Type.Optional(Type.Boolean({ description: "True when an Agy subagent made the call" }));
 	// A hidden tool is registered but never declared or callable. An inactive one is not enough: when an
 	// extension registers a tool, Pi re-activates every inactive tool a `--tools` allowlist names.
@@ -204,6 +213,7 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 			}),
 			defaultActive: false,
 			exposure,
+			...approvalRenderers(AGY_COMMAND_TOOL),
 			execute: (toolCallId, _params, signal) => run(toolCallId, signal),
 		});
 		pi.registerTool({
@@ -213,6 +223,7 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 			parameters: Type.Object({ path: Type.String({ description: "File path" }), subagent }),
 			defaultActive: false,
 			exposure,
+			...approvalRenderers(AGY_EDIT_TOOL),
 			execute: (toolCallId, _params, signal) => run(toolCallId, signal),
 		});
 		pi.registerTool({
@@ -222,6 +233,7 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 			parameters: Type.Object({ query: Type.String({ description: "Search query" }), subagent }),
 			defaultActive: false,
 			exposure,
+			...approvalRenderers(AGY_SEARCH_TOOL),
 			execute: (toolCallId, _params, signal) => run(toolCallId, signal),
 		});
 		const agyArguments = Type.Record(Type.String(), Type.Unknown(), { description: "Antigravity tool arguments" });
@@ -232,6 +244,7 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 			parameters: Type.Object({ arguments: agyArguments, subagent }),
 			defaultActive: false,
 			exposure,
+			...approvalRenderers(AGY_SUBAGENT_TOOL),
 			execute: (toolCallId, _params, signal) => run(toolCallId, signal),
 		});
 		pi.registerTool({
@@ -241,6 +254,7 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 			parameters: Type.Object({ arguments: agyArguments, subagent }),
 			defaultActive: false,
 			exposure,
+			...approvalRenderers(AGY_MESSAGE_TOOL),
 			execute: (toolCallId, _params, signal) => run(toolCallId, signal),
 		});
 		pi.registerTool({
@@ -255,6 +269,7 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 			}),
 			defaultActive: false,
 			exposure,
+			...approvalRenderers(AGY_OTHER_TOOL),
 			execute: (toolCallId, _params, signal) => run(toolCallId, signal),
 		});
 	};
@@ -317,8 +332,12 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 		handle.syncSession({ piSessionId: ctx.sessionManager.getSessionId(), cwd: ctx.cwd });
 	});
 
-	pi.on("model_select", (event) => {
+	pi.on("model_select", (event, ctx) => {
 		syncTools(event.model.provider === AGY_PROVIDER_ID);
+		if (event.model.provider !== AGY_PROVIDER_ID) return;
+		if (event.previousModel?.provider === AGY_PROVIDER_ID) return;
+		const reason = isSessionIncompatibleWithAgy(branchConversationMessages(ctx.sessionManager.getBranch()));
+		if (reason) ctx.ui.notify(reason, "warning");
 	});
 
 	// Agy keeps the full conversation, so it is not sent the fixed summary written below.
