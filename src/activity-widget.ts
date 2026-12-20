@@ -1,0 +1,514 @@
+/**
+ * Read-only Pi UI for Antigravity's running subagents and background work.
+ *
+ * The widget observes official ACP `session/update` notifications only. It
+ * never sends requests to Agy and never reads Agy's private state files.
+ */
+
+import type { ExtensionContext, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import { isRecord } from "./acp-wire.ts";
+
+export const ACTIVITY_WIDGET_KEY = "agy-activity";
+export const ACTIVITY_STATUS_KEY = "agy";
+
+const DEFAULT_REFRESH_MS = 1_000;
+const DEFAULT_MAX_ITEMS = 6;
+const MAX_TITLE_CHARS = 80;
+const TERMINAL_TOOL_STATUSES = new Set(["completed", "failed", "cancelled", "canceled"]);
+const SUBAGENT_TOOLS = ["invoke_subagent", "start_subagent"];
+const BACKGROUND_TOOLS = ["schedule", "manage_task", "run_workflow"];
+
+type ActivityKind = "subagent" | "task";
+type ActivityUi = Pick<ExtensionUIContext, "setWidget" | "setStatus">;
+
+interface ToolState {
+	id: string;
+	name?: string;
+	title?: string;
+	kind?: string;
+	status: string;
+	rawInput?: unknown;
+	startedAt: number;
+	updatedAt: number;
+	explicitKind?: ActivityKind;
+}
+
+interface SubagentState {
+	id: string;
+	title?: string;
+	description?: string;
+	state?: string;
+	active: boolean;
+	startedAt: number;
+	updatedAt: number;
+}
+
+interface TerminalState {
+	id: string;
+	command?: string;
+	startedAt: number;
+	updatedAt: number;
+}
+
+interface BackgroundSnapshotEntry {
+	type: string;
+	startedAt: number;
+}
+
+interface DisplayItem {
+	id: string;
+	kind: ActivityKind;
+	title: string;
+	status: string;
+	startedAt: number;
+}
+
+interface ParsedActivityUpdate {
+	data: Record<string, unknown>;
+	raw: boolean;
+	variant: string;
+}
+
+export interface ActivityWidgetOptions {
+	refreshMs?: number;
+	maxItems?: number;
+}
+
+function parseUpdate(input: unknown): ParsedActivityUpdate | undefined {
+	if (!isRecord(input)) return undefined;
+	const data = isRecord(input.update) ? input.update : input;
+	const raw = typeof data.sessionUpdate === "string";
+	const variant = raw
+		? data.sessionUpdate
+		: typeof data.type === "string"
+			? data.type
+			: undefined;
+	if (typeof variant !== "string") return undefined;
+	return { data, raw, variant };
+}
+
+function hasField(update: ParsedActivityUpdate, key: string): boolean {
+	return update.raw ? Object.prototype.hasOwnProperty.call(update.data, key) : update.data[key] !== undefined;
+}
+
+function textValue(value: unknown): string | undefined {
+	return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+}
+
+function nullableText(update: ParsedActivityUpdate, key: string): string | undefined {
+	const value = update.data[key];
+	return value === null ? undefined : textValue(value);
+}
+
+function compactTitle(text: string): string {
+	const single = text.replace(/\s+/g, " ").trim();
+	return single.length > MAX_TITLE_CHARS ? `${single.slice(0, MAX_TITLE_CHARS - 1)}…` : single;
+}
+
+function normalizeStatus(status: string | undefined): string {
+	const value = (status ?? "pending").trim().toLowerCase();
+	if (value === "in_progress" || value === "running") return "running";
+	if (value === "requires_action") return "waiting";
+	if (value === "pending" || value === "paused") return value;
+	return value || "pending";
+}
+
+function isTerminalToolStatus(status: string): boolean {
+	return TERMINAL_TOOL_STATUSES.has(status.trim().toLowerCase());
+}
+
+function isActiveSubagentState(state: string | undefined): boolean {
+	const value = state?.trim().toLowerCase();
+	return value === "running" || value === "requires_action";
+}
+
+function formatDuration(ms: number): string {
+	const seconds = Math.max(0, Math.floor(ms / 1000));
+	if (seconds < 60) return `${seconds}s`;
+	const minutes = Math.floor(seconds / 60);
+	if (minutes < 60) return `${minutes}m ${String(seconds % 60).padStart(2, "0")}s`;
+	return `${Math.floor(minutes / 60)}h ${String(minutes % 60).padStart(2, "0")}m`;
+}
+
+function rawInputString(rawInput: unknown, keys: readonly string[]): string | undefined {
+	if (!isRecord(rawInput)) return undefined;
+	for (const key of keys) {
+		const value = textValue(rawInput[key]);
+		if (value) return value;
+	}
+	return undefined;
+}
+
+function titleMatchesTool(title: string | undefined, names: readonly string[]): boolean {
+	if (!title) return false;
+	const lower = title.toLowerCase();
+	return names.some((name) => {
+		const spaced = name.replaceAll("_", " ");
+		const pattern = new RegExp(`\\b(?:${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}|${spaced.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")})\\b`, "i");
+		return pattern.test(lower);
+	});
+}
+
+function explicitToolKind(state: ToolState): ActivityKind | undefined {
+	const name = state.name?.trim().toLowerCase();
+	if (name && (SUBAGENT_TOOLS.includes(name) || titleMatchesTool(name, SUBAGENT_TOOLS))) return "subagent";
+	if (name && (BACKGROUND_TOOLS.includes(name) || titleMatchesTool(name, BACKGROUND_TOOLS))) return "task";
+	if (titleMatchesTool(state.title, SUBAGENT_TOOLS)) return "subagent";
+	if (titleMatchesTool(state.title, BACKGROUND_TOOLS)) return "task";
+	if (isRecord(state.rawInput)) {
+		if ("DurationSeconds" in state.rawInput || "CronExpression" in state.rawInput) return "task";
+		const flags = [
+			state.rawInput.IsDaemon,
+			state.rawInput.isDaemon,
+			state.rawInput.Background,
+			state.rawInput.background,
+			state.rawInput.RunInBackground,
+			state.rawInput.runInBackground,
+			state.rawInput.run_in_background,
+		];
+		if (flags.some((value) => value === true)) return "task";
+	}
+	return undefined;
+}
+
+function toolDisplayTitle(state: ToolState, kind: ActivityKind): string {
+	if (state.title) return compactTitle(state.title);
+	if (kind === "subagent") {
+		const subagent = rawInputString(state.rawInput, ["Role", "role", "Prompt", "prompt", "Description", "description"]);
+		if (subagent) return compactTitle(subagent);
+	}
+	const fallback = rawInputString(state.rawInput, [
+		"CommandLine", "command", "Prompt", "prompt", "CronExpression", "DurationSeconds", "Description", "description",
+	]);
+	if (fallback) return compactTitle(fallback);
+	if (state.name) return compactTitle(state.name);
+	return compactTitle(state.id);
+}
+
+function subagentDisplayTitle(state: SubagentState): string {
+	if (state.title) return compactTitle(state.title);
+	if (state.description) return compactTitle(state.description);
+	return compactTitle(state.id);
+}
+
+export class ActivityWidget {
+	private readonly refreshMs: number;
+	private readonly maxItems: number;
+	private ui: ActivityUi | undefined;
+	private activeSessionId: string | undefined;
+	private timer: NodeJS.Timeout | undefined;
+	private lastWidgetLines: string[] | undefined;
+	private lastStatusText: string | undefined;
+	private readonly toolStates = new Map<string, ToolState>();
+	private readonly subagentStates = new Map<string, SubagentState>();
+	private readonly terminalStates = new Map<string, TerminalState>();
+	private readonly finishedToolIds = new Set<string>();
+	private readonly background = new Map<string, BackgroundSnapshotEntry>();
+
+	constructor(options: ActivityWidgetOptions = {}) {
+		this.refreshMs = options.refreshMs ?? DEFAULT_REFRESH_MS;
+		this.maxItems = options.maxItems ?? DEFAULT_MAX_ITEMS;
+	}
+
+	/** Attaches the current Pi session UI; a new session starts with clean state. */
+	attach(ctx: Pick<ExtensionContext, "hasUI" | "ui">): void {
+		this.clearUi();
+		this.resetData();
+		this.ui = ctx.hasUI ? ctx.ui : undefined;
+		this.sync();
+	}
+
+	/** Clears the UI and state while keeping the current UI context for later updates. */
+	clear(): void {
+		this.resetData();
+		this.clearUi();
+	}
+
+	/** Cancels/clears observable work and its UI, e.g. when Pi aborts a turn. */
+	cancel(): void {
+		this.clear();
+	}
+
+	/** Detaches UI and releases all state, timers and references. */
+	dispose(): void {
+		this.clearUi();
+		this.resetData();
+		this.ui = undefined;
+	}
+
+	/** Binds updates to one Agy session; a different session starts clean. */
+	setSession(sessionId: string | undefined): void {
+		if (sessionId === this.activeSessionId) return;
+		this.resetData();
+		this.clearUi();
+		this.activeSessionId = sessionId;
+	}
+
+	/** True while observable subagent or background work is active. */
+	isBusy(): boolean {
+		return this.displayItems().length > 0;
+	}
+
+	/** Applies one raw ACP `session/update` payload (or its `params` envelope). */
+	handleUpdate(sessionId: string, input: unknown): void {
+		if (!this.activeSessionId) return;
+		const ownsSession = sessionId === this.activeSessionId || this.subagentStates.has(sessionId);
+		if (!ownsSession) return;
+		const update = parseUpdate(input);
+		if (!update) return;
+
+		const now = Date.now();
+		if (update.variant === "tool_call" || update.variant === "tool_call_update") {
+			if (sessionId !== this.activeSessionId) return;
+			this.applyToolUpdate(update, now);
+		} else if (update.variant === "subagent_update") {
+			if (sessionId !== this.activeSessionId) return;
+			this.applySubagentUpdate(update, now);
+		} else if (update.variant === "state_update") {
+			if (sessionId === this.activeSessionId) this.applyStateUpdate(update, now);
+			else this.applySubagentState(sessionId, update.data.state, now);
+		} else if (update.variant === "terminal_update") {
+			if (sessionId === this.activeSessionId) this.applyTerminalUpdate(update, now);
+		} else {
+			return;
+		}
+		this.sync();
+	}
+
+	private resetData(): void {
+		this.clearTimer();
+		this.activeSessionId = undefined;
+		this.toolStates.clear();
+		this.subagentStates.clear();
+		this.terminalStates.clear();
+		this.finishedToolIds.clear();
+		this.background.clear();
+	}
+
+	private applyToolUpdate(update: ParsedActivityUpdate, now: number): void {
+		const id = textValue(update.data.toolCallId);
+		if (!id || this.finishedToolIds.has(id)) return;
+		const previous = this.toolStates.get(id);
+		const next: ToolState = previous ?? {
+			id,
+			status: "pending",
+			startedAt: now,
+			updatedAt: now,
+		};
+		const state: ToolState = { ...next, updatedAt: now };
+
+		if (hasField(update, "status")) {
+			const rawStatus = update.data.status;
+			if (rawStatus === null) state.status = "pending";
+			else if (typeof rawStatus === "string") state.status = rawStatus;
+		}
+		if (hasField(update, "name")) state.name = nullableText(update, "name");
+		if (hasField(update, "title")) state.title = nullableText(update, "title");
+		if (hasField(update, "kind")) state.kind = nullableText(update, "kind");
+		if (hasField(update, "rawInput")) state.rawInput = update.data.rawInput === null ? undefined : update.data.rawInput;
+
+		if (isTerminalToolStatus(state.status)) {
+			this.toolStates.delete(id);
+			this.finishedToolIds.add(id);
+			if (this.finishedToolIds.size > 1_000) {
+				const oldest = this.finishedToolIds.values().next().value;
+				if (oldest !== undefined) this.finishedToolIds.delete(oldest);
+			}
+			this.background.delete(`tool:${id}`);
+			return;
+		}
+		state.explicitKind = explicitToolKind(state);
+		this.toolStates.set(id, state);
+	}
+
+	private applySubagentUpdate(update: ParsedActivityUpdate, now: number): void {
+		const childId = textValue(update.data.sessionId);
+		if (!childId) return;
+		const previous = this.subagentStates.get(childId);
+		const next: SubagentState = previous ?? {
+			id: childId,
+			active: false,
+			startedAt: now,
+			updatedAt: now,
+		};
+		const state: SubagentState = { ...next, updatedAt: now };
+		if (hasField(update, "title")) state.title = nullableText(update, "title");
+		if (hasField(update, "description")) state.description = nullableText(update, "description");
+		if (hasField(update, "state")) this.updateSubagentState(state, update.data.state, now);
+		this.subagentStates.set(childId, state);
+	}
+
+	private applySubagentState(childId: string, value: unknown, now: number): void {
+		const state = this.subagentStates.get(childId);
+		if (!state) return;
+		this.updateSubagentState(state, value, now);
+		state.updatedAt = now;
+	}
+
+	private updateSubagentState(state: SubagentState, value: unknown, now: number): void {
+		let nextState: string | undefined;
+		if (value === null) nextState = undefined;
+		else if (typeof value === "string") nextState = textValue(value);
+		else if (isRecord(value)) nextState = textValue(value.state);
+		state.state = nextState;
+		const active = isActiveSubagentState(nextState);
+		if (active && !state.active) state.startedAt = now;
+		state.active = active;
+	}
+
+	private applyStateUpdate(update: ParsedActivityUpdate, now: number): void {
+		if (!hasField(update, "background") || !Array.isArray(update.data.background)) return;
+		const previous = this.background;
+		const next = new Map<string, BackgroundSnapshotEntry>();
+		for (const item of update.data.background) {
+			if (!isRecord(item)) continue;
+			const type = textValue(item.type) ?? "unknown";
+			let key: string | undefined;
+			if (type === "tool_call" && textValue(item.toolCallId)) key = `tool:${textValue(item.toolCallId)}`;
+			else if (type === "subagent" && textValue(item.sessionId)) key = `subagent:${textValue(item.sessionId)}`;
+			else if (type === "terminal" && textValue(item.terminalId)) key = `terminal:${textValue(item.terminalId)}`;
+			else key = `unknown:${type}:${next.size}`;
+			if (!key || next.has(key)) continue;
+			next.set(key, previous.get(key) ?? { type, startedAt: now });
+		}
+		this.background.clear();
+		for (const [key, entry] of next) this.background.set(key, entry);
+	}
+
+	private applyTerminalUpdate(update: ParsedActivityUpdate, now: number): void {
+		const id = textValue(update.data.terminalId);
+		if (!id) return;
+		const exited = hasField(update, "exitStatus") && isRecord(update.data.exitStatus);
+		if (exited) {
+			this.terminalStates.delete(id);
+			this.background.delete(`terminal:${id}`);
+			return;
+		}
+		const previous = this.terminalStates.get(id);
+		const state: TerminalState = previous ?? { id, startedAt: now, updatedAt: now };
+		state.updatedAt = now;
+		if (hasField(update, "command")) state.command = nullableText(update, "command");
+		this.terminalStates.set(id, state);
+	}
+
+	private displayItems(): DisplayItem[] {
+		const items: DisplayItem[] = [];
+		const knownBackground = new Set<string>();
+
+		for (const tool of this.toolStates.values()) {
+			const backgroundKey = `tool:${tool.id}`;
+			const backgroundEntry = this.background.get(backgroundKey);
+			if (backgroundEntry) knownBackground.add(backgroundKey);
+			const kind = tool.explicitKind ?? (backgroundEntry ? "task" : undefined);
+			if (!kind) continue;
+			items.push({
+				id: backgroundKey,
+				kind,
+				title: toolDisplayTitle(tool, kind),
+				status: normalizeStatus(tool.status),
+				startedAt: tool.startedAt,
+			});
+		}
+
+		for (const subagent of this.subagentStates.values()) {
+			const backgroundKey = `subagent:${subagent.id}`;
+			const backgroundEntry = this.background.get(backgroundKey);
+			if (backgroundEntry) knownBackground.add(backgroundKey);
+			if (!subagent.active && !backgroundEntry) continue;
+			items.push({
+				id: backgroundKey,
+				kind: "subagent",
+				title: subagentDisplayTitle(subagent),
+				status: normalizeStatus(subagent.state ?? "running"),
+				startedAt: subagent.active ? subagent.startedAt : backgroundEntry?.startedAt ?? subagent.startedAt,
+			});
+		}
+
+		for (const terminal of this.terminalStates.values()) {
+			const backgroundKey = `terminal:${terminal.id}`;
+			const backgroundEntry = this.background.get(backgroundKey);
+			if (!backgroundEntry) continue;
+			knownBackground.add(backgroundKey);
+			items.push({
+				id: backgroundKey,
+				kind: "task",
+				title: compactTitle(terminal.command ?? terminal.id),
+				status: "running",
+				startedAt: backgroundEntry.startedAt,
+			});
+		}
+
+		for (const [key, entry] of this.background) {
+			if (knownBackground.has(key)) continue;
+			items.push({
+				id: key,
+				kind: "task",
+				title: compactTitle(`background ${entry.type}`),
+				status: "running",
+				startedAt: entry.startedAt,
+			});
+		}
+
+		return items.sort((a, b) => a.startedAt - b.startedAt || a.id.localeCompare(b.id));
+	}
+
+	private sync(): void {
+		const items = this.displayItems();
+		if (items.length === 0) {
+			this.clearTimer();
+			this.clearUi();
+			return;
+		}
+		this.ensureTimer();
+
+		const lines = this.renderLines(items);
+		const status = `agy ⏳ ${items.length}`;
+		if (!this.ui) return;
+		if (!sameLines(lines, this.lastWidgetLines)) {
+			this.ui.setWidget(ACTIVITY_WIDGET_KEY, lines);
+			this.lastWidgetLines = lines;
+		}
+		if (status !== this.lastStatusText) {
+			this.ui.setStatus(ACTIVITY_STATUS_KEY, status);
+			this.lastStatusText = status;
+		}
+	}
+
+	private renderLines(items: readonly DisplayItem[]): string[] {
+		const now = Date.now();
+		const shown = items.slice(0, this.maxItems);
+		const lines = [`Agy activity (${items.length})`];
+		for (const item of shown) {
+			const label = item.kind === "subagent" ? "subagent" : "task";
+			lines.push(`  ${label}: ${item.title} · ${item.status} · ${formatDuration(now - item.startedAt)}`);
+		}
+		if (items.length > shown.length) lines.push(`  +${items.length - shown.length} more`);
+		return lines;
+	}
+
+	private ensureTimer(): void {
+		if (!this.ui || this.timer) return;
+		this.timer = setInterval(() => this.sync(), this.refreshMs);
+		this.timer.unref();
+	}
+
+	private clearTimer(): void {
+		if (!this.timer) return;
+		clearInterval(this.timer);
+		this.timer = undefined;
+	}
+
+	private clearUi(): void {
+		if (this.ui) {
+			if (this.lastWidgetLines !== undefined) this.ui.setWidget(ACTIVITY_WIDGET_KEY, undefined);
+			if (this.lastStatusText !== undefined) this.ui.setStatus(ACTIVITY_STATUS_KEY, undefined);
+		}
+		this.lastWidgetLines = undefined;
+		this.lastStatusText = undefined;
+	}
+}
+
+function sameLines(a: readonly string[], b: readonly string[] | undefined): boolean {
+	if (!b || a.length !== b.length) return false;
+	return a.every((line, index) => line === b[index]);
+}

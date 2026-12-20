@@ -93,6 +93,9 @@ export interface AcpPromptCall {
 
 export type AcpUpdateListener = (update: AcpSessionUpdate, raw: unknown) => void;
 
+/** Observes every session update, including updates that arrive without an active turn listener. */
+export type AcpUpdateObserver = (sessionId: string, update: AcpSessionUpdate | undefined, raw: unknown) => void;
+
 /** Transport interface used by `provider.ts` (implemented by `AgyAcpClient` and test doubles). */
 export interface AcpTransport {
 	ensureReady(signal?: AbortSignal): Promise<AcpAgentInfo>;
@@ -108,6 +111,8 @@ export interface AcpTransport {
 	agentInfo?(): AcpAgentInfo | undefined;
 	/** Routes `session/update` notifications for one session; `undefined` removes the listener. */
 	setUpdateListener(sessionId: string, listener: AcpUpdateListener | undefined): void;
+	/** Observes all `session/update`s until unsubscribed or notified of disconnect, including on disposal. */
+	observeSessionUpdates?(observer: AcpUpdateObserver, onDisconnect?: () => void): () => void;
 	prompt(request: AcpPromptCall): Promise<AcpPromptResult>;
 	cancel(sessionId: string): void;
 	dispose(): void;
@@ -261,6 +266,7 @@ export class AgyAcpClient implements AcpTransport {
 	private nextId = 1;
 	private readonly pending = new Map<RpcId, PendingRequest>();
 	private readonly listeners = new Map<string, AcpUpdateListener>();
+	private readonly observers = new Set<{ observer: AcpUpdateObserver; onDisconnect?: () => void }>();
 	private draining: Promise<void> = Promise.resolve();
 
 	constructor(options: AgyAcpClientOptions) {
@@ -415,6 +421,27 @@ export class AgyAcpClient implements AcpTransport {
 		else this.listeners.delete(sessionId);
 	}
 
+	observeSessionUpdates(observer: AcpUpdateObserver, onDisconnect?: () => void): () => void {
+		if (this.disposed) return () => {};
+		const subscription = { observer, onDisconnect };
+		this.observers.add(subscription);
+		return () => {
+			this.observers.delete(subscription);
+		};
+	}
+
+	private disconnectObservers(): void {
+		const subscriptions = [...this.observers];
+		this.observers.clear();
+		for (const { onDisconnect } of subscriptions) {
+			try {
+				onDisconnect?.();
+			} catch (error) {
+				this.log(`disconnect observer failed: ${error instanceof Error ? error.message : String(error)}`);
+			}
+		}
+	}
+
 	async prompt(request: AcpPromptCall): Promise<AcpPromptResult> {
 		if (!request.steer) await this.draining;
 		if (request.signal?.aborted) return { stopReason: "cancelled", usage: undefined };
@@ -440,6 +467,7 @@ export class AgyAcpClient implements AcpTransport {
 	dispose(): void {
 		this.disposed = true;
 		if (this.conn) this.close(this.conn, new Error("AgyAcpClient was disposed"));
+		else this.disconnectObservers();
 	}
 
 	private requireConnection(): Connection {
@@ -530,6 +558,7 @@ export class AgyAcpClient implements AcpTransport {
 		for (const entry of [...this.pending.values()]) entry.reject(reason);
 		this.pending.clear();
 		terminateProcess(conn.proc);
+		this.disconnectObservers();
 	}
 
 	private write(message: object): boolean {
@@ -650,9 +679,15 @@ export class AgyAcpClient implements AcpTransport {
 			const nextConfig = existing && parseConfigOptionUpdate(params, existing);
 			if (existing && nextConfig) conn.sessions.set(sessionId, nextConfig);
 		}
+		const update = parseSessionUpdate(params) ?? undefined;
 		const listener = this.listeners.get(sessionId);
-		if (!listener) return;
-		const update = parseSessionUpdate(params);
-		if (update) listener(update, params);
+		if (listener && update) listener(update, params);
+		for (const { observer } of [...this.observers]) {
+			try {
+				observer(sessionId, update, params);
+			} catch (error) {
+				this.log(`update observer failed: ${error instanceof Error ? error.message : String(error)}`);
+			}
+		}
 	}
 }

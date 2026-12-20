@@ -30,6 +30,7 @@ import {
 	type SessionView,
 } from "./provider.ts";
 import { isSessionIncompatibleWithAgy } from "./tos-policy.ts";
+import { ActivityWidget } from "./activity-widget.ts";
 import { isRecord, type AcpPermissionRequest } from "./acp-wire.ts";
 import {
 	agyEntryMarks,
@@ -84,6 +85,8 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 	// The run's prompt options; handlers that run after this one still edit the same object.
 	let promptOptions: BuildSystemPromptOptions | undefined;
 
+	const activity = new ActivityWidget();
+
 	const promptAgyPermission = async (
 		request: AcpPermissionRequest,
 		signal: AbortSignal | undefined,
@@ -111,6 +114,10 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 		cacheDir,
 		geminiDir: join(getAgentDir(), "agy-native"),
 		log,
+		isBusy: () => activity.isBusy(),
+		onActivityUpdate: (sessionId, raw) => activity.handleUpdate(sessionId, raw),
+		onActivitySession: (sessionId) => activity.setSession(sessionId),
+		onActivityClear: () => activity.clear(),
 		notify: (message) => session?.ui.notify(message, "warning"),
 		mcpToolPatterns: config.mcpTools,
 		permissions: config.permissions,
@@ -296,6 +303,7 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 
 	pi.on("session_start", (event, ctx) => {
 		session = ctx;
+		activity.attach(ctx);
 		if (event.reason === "fork") {
 			const ids = [...new Set(agyEntryMarks(ctx.sessionManager.getEntries()).map((mark) => mark.acpSessionId))];
 			if (ids.length > 0) pi.appendEntry(RETIRED_SESSION_ENTRY_TYPE, { acpSessionIds: ids });
@@ -305,6 +313,7 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("session_tree", (_event, ctx) => {
+		activity.clear();
 		handle.syncSession({ piSessionId: ctx.sessionManager.getSessionId(), cwd: ctx.cwd });
 	});
 
@@ -343,13 +352,19 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 		handle.abandonParkedTurn();
 	});
 
-	pi.on("agent_settled", () => {
+	pi.on("agent_settled", (event) => {
+		if (event.aborted) {
+			handle.abandonParkedTurn("Pi cancelled the turn.");
+			activity.cancel();
+			return;
+		}
 		handle.abandonParkedTurn();
 	});
 
 	pi.on("session_shutdown", async () => {
 		session = undefined;
 		readySessions.clear();
+		activity.dispose();
 		await handle.dispose();
 	});
 }
