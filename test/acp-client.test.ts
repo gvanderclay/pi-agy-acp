@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { AgyAcpClient } from "../src/acp-client.ts";
+import type { AcpElicitationRequest } from "../src/acp-wire.ts";
 
 // Answers like agy 1.5.18 with no sign-in for its --gemini-dir: initialize succeeds and
 // session/new fails with ACP's auth_required error.
@@ -137,4 +138,474 @@ process.stdin.on("data", (chunk) => {
 	assert.deepEqual(seen, [{ title: "Run git push", optionIds: ["allow_once", "allow_always", "reject_once"] }]);
 	const argv = JSON.parse(readFileSync(argsOut, "utf8")) as string[];
 	assert.ok(argv.includes("--sandbox"), `expected --sandbox in ${JSON.stringify(argv)}`);
+});
+
+const MOCK_AGY = String.raw`#!/usr/bin/env node
+import { appendFileSync, writeFileSync } from "node:fs";
+
+const logPath = process.env.PI_AGY_TEST_LOG;
+const argsOut = process.env.PI_AGY_TEST_ARGS;
+if (argsOut) writeFileSync(argsOut, JSON.stringify(process.argv.slice(2)));
+
+const MODE_OPTIONS = [
+	{ value: "default", name: "Default", description: "Ask first" },
+	{ value: "plan", name: "Plan", description: "Plan first" },
+	{ value: "auto", name: "Auto", description: "Auto mode" },
+];
+
+function modeConfig(currentValue) {
+	return { id: "mode", name: "Mode", category: "mode", type: "select", currentValue, options: MODE_OPTIONS };
+}
+
+function modelConfig(currentValue = "gemini-4-neon") {
+	return {
+		id: "model",
+		name: "Model",
+		category: "model",
+		type: "select",
+		currentValue,
+		options: [
+			{ value: "gemini-4-neon", name: "Gemini Neon" },
+			{ value: "gemini-4-carbon", name: "Gemini Carbon" },
+		],
+	};
+}
+
+function configOptions(mode = "default", model = "gemini-4-neon") {
+	return [modelConfig(model), modeConfig(mode)];
+}
+
+function legacyModes() {
+	return {
+		currentModeId: "default",
+		availableModes: MODE_OPTIONS.map(({ value, name, description }) => ({ id: value, name, description })),
+	};
+}
+
+function log(message) {
+	if (logPath) appendFileSync(logPath, JSON.stringify(message) + "\n");
+}
+
+function send(message) {
+	process.stdout.write(JSON.stringify(message) + "\n");
+}
+
+let buffer = "";
+let promptSeq = 0;
+const pendingElicitations = new Map();
+
+process.stdin.on("data", (chunk) => {
+	buffer += chunk;
+	let end;
+	while ((end = buffer.indexOf("\n")) >= 0) {
+		const line = buffer.slice(0, end).trim();
+		buffer = buffer.slice(end + 1);
+		if (!line) continue;
+		const message = JSON.parse(line);
+		log(message);
+		if (message.method === undefined) {
+			const promptId = pendingElicitations.get(message.id);
+			if (promptId !== undefined) {
+				pendingElicitations.delete(message.id);
+				send({ jsonrpc: "2.0", id: promptId, result: { stopReason: "end_turn" } });
+			}
+			continue;
+		}
+		switch (message.method) {
+			case "initialize":
+				send({
+					jsonrpc: "2.0",
+					id: message.id,
+					result: {
+						protocolVersion: 1,
+						agentCapabilities: {
+							loadSession: true,
+							sessionCapabilities: {
+								resume: {},
+								close: {},
+								load: {},
+								list: {},
+								additionalDirectories: {},
+								fork: {},
+							},
+							_meta: {
+								antigravity: { tier: true, systemPrompt: { append: true }, autoReview: true, turnUsage: true },
+							},
+						},
+						agentInfo: { name: "Antigravity ACP Server", version: "1.6.1" },
+						authMethods: [{ id: "oauth-personal", name: "Continue with Google" }],
+					},
+				});
+				break;
+			case "session/new":
+				send({
+					jsonrpc: "2.0",
+					id: message.id,
+					result: {
+						sessionId: "sess-new",
+						configOptions: configOptions("default"),
+						modes: legacyModes(),
+					},
+				});
+				break;
+			case "session/fork":
+				send({
+					jsonrpc: "2.0",
+					id: message.id,
+					result: {
+						sessionId: "sess-fork",
+						configOptions: configOptions("auto"),
+						modes: { ...legacyModes(), currentModeId: "auto" },
+					},
+				});
+				break;
+			case "session/list":
+				send({
+					jsonrpc: "2.0",
+					id: message.id,
+					result: {
+						sessions: [
+							{
+								sessionId: "sess-new",
+								cwd: message.params?.cwd ?? "/work",
+								title: "New Session",
+								updatedAt: "2026-12-20T05:00:00Z",
+							},
+							{ broken: true },
+						],
+					},
+				});
+				break;
+			case "session/load":
+				if (message.params?.sessionId === "sess-legacy") {
+					send({
+						jsonrpc: "2.0",
+						id: message.id,
+						result: {
+							sessionId: "sess-legacy",
+							configOptions: [modelConfig()],
+							modes: legacyModes(),
+						},
+					});
+				} else {
+					send({
+						jsonrpc: "2.0",
+						id: message.id,
+						result: {
+							sessionId: message.params.sessionId,
+							configOptions: configOptions("plan", "gemini-4-carbon"),
+						},
+					});
+				}
+				break;
+			case "session/set_config_option": {
+				const options = configOptions("default").map((option) =>
+					option.id === message.params.configId ? { ...option, currentValue: message.params.value } : option,
+				);
+				send({ jsonrpc: "2.0", id: message.id, result: { configOptions: options } });
+				break;
+			}
+			case "session/set_mode":
+			case "session/close":
+				send({ jsonrpc: "2.0", id: message.id, result: {} });
+				break;
+			case "session/prompt": {
+				const id = 9000 + ++promptSeq;
+				pendingElicitations.set(id, message.id);
+				send({
+					jsonrpc: "2.0",
+					id,
+					method: process.env.PI_AGY_TEST_ELICIT_METHOD || "elicitation/create",
+					params: {
+						sessionId: message.params.sessionId,
+						toolCallId: "tc-elicit",
+						mode: "form",
+						message: "Which strategy?",
+						requestedSchema: {
+							type: "object",
+							properties: { strategy: { type: "string", enum: ["conservative", "balanced"] } },
+							required: ["strategy"],
+						},
+					},
+				});
+				break;
+			}
+			default:
+				send({
+					jsonrpc: "2.0",
+					id: message.id,
+					error: { code: -32601, message: "unknown method " + message.method },
+				});
+		}
+	}
+});
+`;
+
+type LoggedMessage = {
+	jsonrpc?: string;
+	id?: number | string;
+	method?: string;
+	params?: Record<string, unknown>;
+	result?: unknown;
+	error?: { code: number; message: string };
+};
+
+function writeMockAgy(dir: string): string {
+	const binaryPath = join(dir, "agy-mock.mjs");
+	writeFileSync(binaryPath, MOCK_AGY);
+	chmodSync(binaryPath, 0o755);
+	return binaryPath;
+}
+
+function readMessages(path: string): LoggedMessage[] {
+	return readFileSync(path, "utf8")
+		.trim()
+		.split("\n")
+		.filter((line) => line.length > 0)
+		.map((line) => JSON.parse(line) as LoggedMessage);
+}
+
+test("process-per-session is passed by default and omitted when disabled", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-agy-acp-ppsession-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const binaryPath = writeMockAgy(dir);
+
+	const argsDefault = join(dir, "args-default.json");
+	const clientDefault = new AgyAcpClient({
+		binaryPath,
+		geminiDir: join(dir, "agy-default"),
+		env: { PI_AGY_TEST_ARGS: argsDefault },
+	});
+	t.after(() => clientDefault.dispose());
+	await clientDefault.ensureReady();
+	const defaultArgs = JSON.parse(readFileSync(argsDefault, "utf8")) as string[];
+	assert.ok(
+		defaultArgs.includes("--process-per-session"),
+		`expected --process-per-session in ${JSON.stringify(defaultArgs)}`,
+	);
+
+	const argsOff = join(dir, "args-off.json");
+	const clientOff = new AgyAcpClient({
+		binaryPath,
+		geminiDir: join(dir, "agy-off"),
+		processPerSession: false,
+		env: { PI_AGY_TEST_ARGS: argsOff },
+	});
+	t.after(() => clientOff.dispose());
+	await clientOff.ensureReady();
+	const offArgs = JSON.parse(readFileSync(argsOff, "utf8")) as string[];
+	assert.ok(
+		!offArgs.includes("--process-per-session"),
+		`unexpected --process-per-session in ${JSON.stringify(offArgs)}`,
+	);
+});
+
+test("fork, list, load, setMode, and cached agentInfo speak ACP v1.6 methods", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-agy-acp-v16-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const logPath = join(dir, "requests.jsonl");
+	const binaryPath = writeMockAgy(dir);
+	const client = new AgyAcpClient({
+		binaryPath,
+		geminiDir: join(dir, "agy-v16"),
+		env: { PI_AGY_TEST_LOG: logPath },
+	});
+	t.after(() => client.dispose());
+
+	assert.equal(client.agentInfo(), undefined);
+	const info = await client.ensureReady();
+	assert.equal(info.version, "1.6.1");
+	assert.equal(info.supportsFork, true);
+	assert.equal(info.supportsList, true);
+	assert.equal(info.supportsLoad, true);
+	assert.equal(info.supportsAdditionalDirectories, true);
+	assert.deepEqual(client.agentInfo(), info);
+
+	const created = await client.createSession({ cwd: dir });
+	assert.equal(created.sessionId, "sess-new");
+	assert.equal(created.config.mode?.configId, "mode");
+	assert.equal(created.config.mode?.currentValue, "default");
+
+	const forked = await client.forkSession({
+		sessionId: "sess-new",
+		cwd: dir,
+		systemPromptAppend: "append me",
+		messageId: "msg-7",
+	});
+	assert.equal(forked.sessionId, "sess-fork");
+	assert.equal(forked.config.mode?.configId, "mode");
+	assert.equal(forked.config.mode?.currentValue, "auto");
+	assert.equal(client.sessionConfig("sess-fork")?.mode?.currentValue, "auto");
+
+	const plainFork = await client.forkSession({ sessionId: "sess-new", cwd: dir });
+	assert.equal(plainFork.sessionId, "sess-fork");
+
+	const sessions = await client.listSessions({ cwd: dir });
+	assert.deepEqual(sessions, [{
+		sessionId: "sess-new",
+		cwd: dir,
+		title: "New Session",
+		updatedAt: "2026-12-20T05:00:00Z",
+	}]);
+	const allSessions = await client.listSessions();
+	assert.deepEqual(allSessions, [{
+		sessionId: "sess-new",
+		cwd: "/work",
+		title: "New Session",
+		updatedAt: "2026-12-20T05:00:00Z",
+	}]);
+
+	const loaded = await client.loadSession({ sessionId: "sess-load", cwd: dir, systemPromptAppend: "loaded prompt" });
+	assert.equal(loaded.sessionId, "sess-load");
+	assert.equal(loaded.config.model?.currentValue, "gemini-4-carbon");
+	assert.equal(loaded.config.mode?.configId, "mode");
+	assert.equal(loaded.config.mode?.currentValue, "plan");
+	assert.equal(client.sessionConfig("sess-load")?.mode?.currentValue, "plan");
+
+	const mode = await client.setMode("sess-new", "plan");
+	assert.equal(mode.mode?.currentValue, "plan");
+	assert.equal(client.sessionConfig("sess-new")?.mode?.currentValue, "plan");
+
+	const legacy = await client.loadSession({ sessionId: "sess-legacy", cwd: dir });
+	assert.equal(legacy.config.mode?.configId, null);
+	assert.equal(legacy.config.mode?.currentValue, "default");
+	const legacyMode = await client.setMode("sess-legacy", "auto");
+	assert.equal(legacyMode.mode?.currentValue, "auto");
+	assert.equal(legacyMode.mode?.choices.length, 3);
+	assert.equal(client.sessionConfig("sess-legacy")?.mode?.currentValue, "auto");
+
+	const messages = readMessages(logPath);
+	const requestsFor = (method: string) => messages.filter((message) => message.method === method);
+	assert.deepEqual(requestsFor("session/fork")[0]?.params, {
+		sessionId: "sess-new",
+		cwd: dir,
+		mcpServers: [],
+		_meta: {
+			antigravity: { systemPrompt: { append: "append me" } },
+			jetbrains: { air: { fork: { messageId: "msg-7" } } },
+		},
+	});
+	assert.deepEqual(requestsFor("session/fork")[1]?.params, {
+		sessionId: "sess-new",
+		cwd: dir,
+		mcpServers: [],
+	});
+	assert.deepEqual(requestsFor("session/list")[0]?.params, { cwd: dir });
+	assert.deepEqual(requestsFor("session/list")[1]?.params, {});
+	assert.deepEqual(requestsFor("session/load")[0]?.params, {
+		sessionId: "sess-load",
+		cwd: dir,
+		mcpServers: [],
+		_meta: { antigravity: { systemPrompt: { append: "loaded prompt" } } },
+	});
+	assert.deepEqual(requestsFor("session/load")[1]?.params, {
+		sessionId: "sess-legacy",
+		cwd: dir,
+		mcpServers: [],
+	});
+	assert.deepEqual(requestsFor("session/set_config_option")[0]?.params, {
+		sessionId: "sess-new",
+		configId: "mode",
+		value: "plan",
+	});
+	assert.deepEqual(requestsFor("session/set_mode")[0]?.params, {
+		sessionId: "sess-legacy",
+		modeId: "auto",
+	});
+
+	client.dispose();
+	assert.equal(client.agentInfo(), undefined);
+});
+
+test("elicitation/create requests reach onElicitationRequest and accept content is returned", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-agy-acp-elicit-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const logPath = join(dir, "elicit.jsonl");
+	const binaryPath = writeMockAgy(dir);
+	const seen: AcpElicitationRequest[] = [];
+	const client = new AgyAcpClient({
+		binaryPath,
+		geminiDir: join(dir, "agy-elicit"),
+		env: { PI_AGY_TEST_LOG: logPath },
+		onElicitationRequest: async (request) => {
+			seen.push(request);
+			await new Promise((resolve) => setTimeout(resolve, 5));
+			return { action: "accept", content: { strategy: "balanced" } };
+		},
+	});
+	t.after(() => client.dispose());
+
+	const { sessionId } = await client.createSession({ cwd: dir });
+	const result = await client.prompt({ sessionId, prompt: [{ type: "text", text: "go" }] });
+	assert.equal(result.stopReason, "end_turn");
+	assert.equal(seen.length, 1);
+	assert.deepEqual(seen[0], {
+		sessionId: "sess-new",
+		toolCallId: "tc-elicit",
+		requestId: undefined,
+		mode: "form",
+		message: "Which strategy?",
+		requestedSchema: {
+			type: "object",
+			properties: { strategy: { type: "string", enum: ["conservative", "balanced"] } },
+			required: ["strategy"],
+		},
+		url: undefined,
+		elicitationId: undefined,
+	});
+
+	const messages = readMessages(logPath);
+	const init = messages.find((message) => message.method === "initialize");
+	const capabilities = init?.params?.clientCapabilities as { elicitation?: unknown } | undefined;
+	assert.deepEqual(capabilities?.elicitation, { form: {} });
+	const response = messages.find((message) => message.id === 9001 && message.method === undefined);
+	assert.deepEqual(response?.result, { action: "accept", content: { strategy: "balanced" } });
+});
+
+test("omitted or throwing elicitation handlers cancel without method-not-found errors", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-agy-acp-elicit-cancel-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const binaryPath = writeMockAgy(dir);
+
+	const omittedLog = join(dir, "omitted.jsonl");
+	const omitted = new AgyAcpClient({
+		binaryPath,
+		geminiDir: join(dir, "agy-omitted"),
+		env: { PI_AGY_TEST_LOG: omittedLog, PI_AGY_TEST_ELICIT_METHOD: "session/elicit" },
+	});
+	t.after(() => omitted.dispose());
+	const first = await omitted.createSession({ cwd: dir });
+	const firstResult = await omitted.prompt({ sessionId: first.sessionId, prompt: [{ type: "text", text: "go" }] });
+	assert.equal(firstResult.stopReason, "end_turn");
+	const omittedMessages = readMessages(omittedLog);
+	const omittedInit = omittedMessages.find((message) => message.method === "initialize");
+	const omittedCapabilities = omittedInit?.params?.clientCapabilities as { elicitation?: unknown } | undefined;
+	assert.equal(omittedCapabilities?.elicitation, undefined);
+	assert.deepEqual(
+		omittedMessages.find((message) => message.id === 9001 && message.method === undefined)?.result,
+		{ action: "cancel" },
+	);
+	assert.ok(!omittedMessages.some((message) => message.error?.code === -32601));
+
+	const failingLog = join(dir, "failing.jsonl");
+	const failing = new AgyAcpClient({
+		binaryPath,
+		geminiDir: join(dir, "agy-failing"),
+		env: { PI_AGY_TEST_LOG: failingLog },
+		onElicitationRequest: () => {
+			throw new Error("boom");
+		},
+	});
+	t.after(() => failing.dispose());
+	const second = await failing.createSession({ cwd: dir });
+	const secondResult = await failing.prompt({ sessionId: second.sessionId, prompt: [{ type: "text", text: "go" }] });
+	assert.equal(secondResult.stopReason, "end_turn");
+	const failingMessages = readMessages(failingLog);
+	const failingInit = failingMessages.find((message) => message.method === "initialize");
+	const failingCapabilities = failingInit?.params?.clientCapabilities as { elicitation?: unknown } | undefined;
+	assert.deepEqual(failingCapabilities?.elicitation, { form: {} });
+	assert.deepEqual(
+		failingMessages.find((message) => message.id === 9001 && message.method === undefined)?.result,
+		{ action: "cancel" },
+	);
 });

@@ -76,6 +76,49 @@ function oneOf<T extends string>(allowed: readonly T[], value: unknown): T | und
 	return allowed.includes(value as T) ? (value as T) : undefined;
 }
 
+// --- Elicitation ------------------------------------------------------------
+
+export type AcpElicitationAction = "accept" | "decline" | "cancel";
+
+export interface AcpElicitationRequest {
+	sessionId: string | undefined;
+	toolCallId: string | undefined;
+	requestId: number | string | undefined;
+	mode: string | undefined;
+	message: string | undefined;
+	requestedSchema: unknown;
+	url: string | undefined;
+	elicitationId: string | undefined;
+}
+
+export interface AcpElicitationResponse {
+	action: AcpElicitationAction;
+	content?: Record<string, unknown>;
+}
+
+export function parseElicitationRequest(params: unknown): AcpElicitationRequest {
+	const record = isRecord(params) ? params : {};
+	const requestId = typeof record.requestId === "number" || typeof record.requestId === "string"
+		? record.requestId
+		: undefined;
+	return {
+		sessionId: optionalString(record.sessionId),
+		toolCallId: optionalString(record.toolCallId),
+		requestId,
+		mode: optionalString(record.mode),
+		message: optionalString(record.message),
+		requestedSchema: record.requestedSchema,
+		url: optionalString(record.url),
+		elicitationId: optionalString(record.elicitationId),
+	};
+}
+
+export function elicitationOutcome(response: AcpElicitationResponse | null | undefined): AcpElicitationResponse {
+	const action = oneOf(["accept", "decline", "cancel"] as const, response?.action) ?? "cancel";
+	if (action === "accept" && isRecord(response?.content)) return { action, content: response.content };
+	return { action };
+}
+
 // --- JSON-RPC 2.0 envelopes -------------------------------------------------
 
 export type RpcId = number | string;
@@ -133,10 +176,13 @@ export type AcpSessionUpdate =
 			type: "tool_call" | "tool_call_update";
 			toolCallId: string;
 			title: string | undefined;
+			kind?: string | undefined;
 			status: string | undefined;
+			rawInput?: unknown;
 			rawOutput: unknown;
 			content: unknown;
-	  };
+	  }
+	| { type: "session_info_update"; title: string | undefined; updatedAt: string | undefined };
 
 const updateOf = (params: unknown): Record<string, unknown> | undefined =>
 	isRecord(params) && isRecord(params.update) ? params.update : undefined;
@@ -164,9 +210,17 @@ export function parseSessionUpdate(params: unknown): AcpSessionUpdate | null {
 				type: update.sessionUpdate,
 				toolCallId: update.toolCallId,
 				title: optionalString(update.title),
+				kind: optionalString(update.kind),
 				status: optionalString(update.status),
+				rawInput: update.rawInput,
 				rawOutput: update.rawOutput,
 				content: update.content,
+			};
+		case "session_info_update":
+			return {
+				type: "session_info_update",
+				title: optionalString(update.title),
+				updatedAt: optionalString(update.updatedAt),
 			};
 		default:
 			return null;
@@ -188,6 +242,10 @@ export interface AcpAgentInfo {
 	authMethods: AcpAuthMethod[];
 	supportsResume: boolean;
 	supportsClose: boolean;
+	supportsFork?: boolean;
+	supportsList?: boolean;
+	supportsLoad?: boolean;
+	supportsAdditionalDirectories?: boolean;
 	supportsSystemPromptAppend: boolean;
 }
 
@@ -204,7 +262,10 @@ export function parseInitializeResult(result: unknown): AcpAgentInfo {
 	const record = isRecord(result) ? result : {};
 	const info = isRecord(record.agentInfo) ? record.agentInfo : {};
 	const caps = isRecord(record.agentCapabilities) ? record.agentCapabilities : {};
-	const sessionCaps = isRecord(caps.sessionCapabilities) ? caps.sessionCapabilities : {};
+	const sessionCaps = {
+		...(isRecord(caps.session_capabilities) ? caps.session_capabilities : {}),
+		...(isRecord(caps.sessionCapabilities) ? caps.sessionCapabilities : {}),
+	};
 	const meta = isRecord(caps._meta) ? caps._meta : {};
 	const agyMeta = isRecord(meta.antigravity) ? meta.antigravity : {};
 	const sysPromptMeta = isRecord(agyMeta.systemPrompt) ? agyMeta.systemPrompt : {};
@@ -215,6 +276,11 @@ export function parseInitializeResult(result: unknown): AcpAgentInfo {
 		authMethods: parseAuthMethods(record.authMethods),
 		supportsResume: "resume" in sessionCaps,
 		supportsClose: "close" in sessionCaps,
+		supportsFork: "fork" in sessionCaps,
+		supportsList: "list" in sessionCaps,
+		supportsLoad: "load" in sessionCaps || caps.loadSession === true || caps.load_session === true,
+		supportsAdditionalDirectories:
+			"additionalDirectories" in sessionCaps || "additional_directories" in sessionCaps,
 		supportsSystemPromptAppend: sysPromptMeta.append === true,
 	};
 }
@@ -236,6 +302,7 @@ export interface AcpSelect {
 export interface AcpSessionConfig {
 	model: AcpSelect | undefined;
 	thoughtLevel: AcpSelect | undefined;
+	mode?: AcpSelect | undefined;
 	/** Raw flattened `models.availableModels` entries (e.g. `gemini-4-neon-xhigh`) for per-model thinking discovery. */
 	availableModelVariants: AcpChoice[];
 }
@@ -243,6 +310,7 @@ export interface AcpSessionConfig {
 const emptySessionConfig = (): AcpSessionConfig => ({
 	model: undefined,
 	thoughtLevel: undefined,
+	mode: undefined,
 	availableModelVariants: [],
 });
 
@@ -281,28 +349,80 @@ function parseLegacyModels(value: unknown): AcpSelect | undefined {
 	return { configId: null, currentValue: optionalString(value.currentModelId), choices };
 }
 
+function parseLegacyModes(value: unknown): AcpSelect | undefined {
+	if (!isRecord(value) || !Array.isArray(value.availableModes)) return undefined;
+	const choices = value.availableModes.flatMap((mode): AcpChoice[] =>
+		isRecord(mode) && typeof mode.id === "string" ? [parseChoice(mode, mode.id)] : [],
+	);
+	return { configId: null, currentValue: optionalString(value.currentModeId), choices };
+}
+
 export function parseSessionConfig(result: unknown, previous: AcpSessionConfig = emptySessionConfig()): AcpSessionConfig {
 	if (!isRecord(result)) return previous;
 	const hasConfigOptions = Array.isArray(result.configOptions);
 	const legacy = parseLegacyModels(result.models);
+	const legacyModes = parseLegacyModes(result.modes);
 	const keptModel = !hasConfigOptions || previous.model?.configId === null ? previous.model : undefined;
+	const keptMode = !hasConfigOptions || previous.mode?.configId === null ? previous.mode : undefined;
 	return {
 		model: findSelect(result.configOptions, "model") ?? legacy ?? keptModel,
 		thoughtLevel: hasConfigOptions ? findSelect(result.configOptions, "thought_level") : previous.thoughtLevel,
+		mode: findSelect(result.configOptions, "mode") ?? legacyModes ?? keptMode,
 		availableModelVariants: legacy ? legacy.choices : previous.availableModelVariants,
 	};
 }
 
 export function parseConfigOptionUpdate(params: unknown, previous: AcpSessionConfig): AcpSessionConfig | null {
 	const update = updateOf(params);
+	if (update?.sessionUpdate === "current_mode_update" && typeof update.currentModeId === "string") {
+		const mode = previous.mode ?? { configId: null, currentValue: undefined, choices: [] };
+		return { ...previous, mode: { ...mode, currentValue: update.currentModeId } };
+	}
 	return update?.sessionUpdate === "config_option_update" ? parseSessionConfig(update, previous) : null;
 }
 
-export function parseNewSessionResult(result: unknown): { sessionId: string; config: AcpSessionConfig } {
+function parseSessionIdResult(
+	result: unknown,
+	method: string,
+): { sessionId: string; config: AcpSessionConfig } {
 	if (!isRecord(result) || typeof result.sessionId !== "string" || result.sessionId.length === 0) {
-		throw new Error("session/new did not return a sessionId");
+		throw new Error(`${method} did not return a sessionId`);
 	}
 	return { sessionId: result.sessionId, config: parseSessionConfig(result) };
+}
+
+export function parseNewSessionResult(result: unknown): { sessionId: string; config: AcpSessionConfig } {
+	return parseSessionIdResult(result, "session/new");
+}
+
+export function parseForkSessionResult(result: unknown): { sessionId: string; config: AcpSessionConfig } {
+	return parseSessionIdResult(result, "session/fork");
+}
+
+export interface AcpSessionSummary {
+	sessionId: string;
+	cwd?: string;
+	title?: string;
+	updatedAt?: string;
+}
+
+export function parseListSessionsResult(result: unknown): AcpSessionSummary[] {
+	const rawSessions = Array.isArray(result)
+		? result
+		: isRecord(result) && Array.isArray(result.sessions)
+			? result.sessions
+			: [];
+	return rawSessions.flatMap((item): AcpSessionSummary[] => {
+		if (!isRecord(item) || typeof item.sessionId !== "string" || item.sessionId.length === 0) return [];
+		const summary: AcpSessionSummary = { sessionId: item.sessionId };
+		const cwd = optionalString(item.cwd);
+		const title = optionalString(item.title);
+		const updatedAt = optionalString(item.updatedAt);
+		if (cwd !== undefined) summary.cwd = cwd;
+		if (title !== undefined) summary.title = title;
+		if (updatedAt !== undefined) summary.updatedAt = updatedAt;
+		return [summary];
+	});
 }
 
 // --- session/prompt result & usage ------------------------------------------
