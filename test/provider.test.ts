@@ -465,33 +465,18 @@ test("a hook call with no Pi turn running is denied", async () => {
 	}
 });
 
-test("a side request runs on its own Agy session with its instructions, without tools, and leaves the conversation's session alone", async () => {
-	const { transport, send, handle, model } = setup();
-	let sideHook: { decision: string; reason?: string } | undefined;
+test("a side request without sideRequestModel is refused without creating an Agy session", async () => {
+	const { transport, handle, model } = setup();
 	try {
-		const first = user("hello", 1);
-		const reply = await send([first]);
-		transport.promptImpl = async (req) => {
-			sideHook = await transport.hook({ id: "side-1", name: "run_command", args: { CommandLine: "ls" } }, req.sessionId);
-			transport.text(req.sessionId, "the summary");
-			return { stopReason: "end_turn", usage: USAGE };
-		};
 		const sideContext = {
 			messages: [createInitialSystemMessage("Summarize the conversation.", [])!, user("<conversation>hello</conversation>", 5)],
 		} as TranscriptContext;
 		const side = await handle.provider.streamSimple(model, sideContext, { signal: new AbortController().signal }).result();
-		assert.equal(side.stopReason, "stop", side.errorMessage);
-		assert.equal(textOf(side), "the summary");
-		assert.equal(sideHook?.decision, "deny");
-		const sideCall = transport.prompts[1];
-		assert.notEqual(sideCall.sessionId, "acp-1");
-		assert.match(promptText(sideCall), /Summarize the conversation\.[\s\S]*<conversation>hello<\/conversation>/);
-		assert.equal(transport.sessionConfig(sideCall.sessionId), undefined);
-
-		transport.promptImpl = async () => ({ stopReason: "end_turn", usage: USAGE });
-		await send([first, reply, user("next", reply.timestamp + 1)]);
-		assert.equal(transport.prompts[2].sessionId, "acp-1");
-		assert.equal(promptText(transport.prompts[2]), "next");
+		assert.equal(side.stopReason, "error");
+		assert.match(side.errorMessage ?? "", /Antigravity does not serve stateless side requests/);
+		assert.match(side.errorMessage ?? "", /sideRequestModel/);
+		assert.equal(transport.createdSessions.length, 0);
+		assert.equal(transport.prompts.length, 0);
 	} finally {
 		await handle.dispose();
 	}
