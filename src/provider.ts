@@ -9,6 +9,7 @@
 import {
 	createAssistantMessageEventStream,
 	type Api,
+	type AssistantMessage,
 	type AssistantMessageEventStream,
 	type Model,
 	type Provider,
@@ -18,10 +19,10 @@ import {
 } from "@earendil-works/pi-ai";
 import { join } from "node:path";
 import { AgyAcpClient, resolveAgyBinary, type AcpTransport, type AgyAcpClientOptions } from "./acp-client.ts";
-import type { AcpPromptBlock } from "./acp-wire.ts";
+import { isRecord, type AcpAgentInfo, type AcpPromptBlock, type AcpSessionSummary } from "./acp-wire.ts";
 import { forwardable, type ApprovedToolResult } from "./approval.ts";
 import { createTurnBridge, type TurnBridgeOptions } from "./bridge-turn.ts";
-import { DEFAULT_SYSTEM_PROMPT_SECTIONS, type AgyPermissionsMode } from "./config.ts";
+import { DEFAULT_SYSTEM_PROMPT_SECTIONS, type AgyMode, type AgyPermissionsMode } from "./config.ts";
 import { GATE_URL_ENV, installHook, type GateServer } from "./hook-gate.ts";
 import { AGY_API, AGY_PROVIDER_ID, createModelCatalog } from "./models.ts";
 import { userMessagesToPromptBlocks } from "./prompt.ts";
@@ -94,6 +95,14 @@ export interface AgyNativeProviderHandle {
 	/** Lets the Agy tool call behind a Pi approval tool call run, and returns its output. */
 	runApprovedTool(toolCallId: string, signal: AbortSignal | undefined): Promise<ApprovedToolResult>;
 	abandonParkedTurn(reason?: string): void;
+	isTurnActive(): boolean;
+	getSessionStatus(): { sessionId?: string; mode?: string; configuredMode?: AgyMode };
+	setMode(mode: AgyMode, signal?: AbortSignal): Promise<{ sessionId?: string; mode: string }>;
+	listSessions(options: { cwd: string; signal?: AbortSignal }): Promise<AcpSessionSummary[]>;
+	loadSession(sessionId: string, options: { cwd: string; signal?: AbortSignal }): Promise<{ sessionId: string; mode?: string }>;
+	probeAgentInfo(signal?: AbortSignal): Promise<AcpAgentInfo>;
+	probeAuth(signal?: AbortSignal): Promise<void>;
+	probeMcpServers(): Promise<{ configured: boolean; tools: string[]; ok: boolean; detail?: string }>;
 	dispose(): Promise<void>;
 }
 
@@ -103,6 +112,13 @@ export function createAgyNativeProvider(options: AgyNativeProviderOptions): AgyN
 	const bridge = createTurnBridge(options, sessions);
 	let activePiSessionId: string | undefined;
 	let pendingLiveSignal: AbortSignal | undefined;
+	let turnActive = false;
+	let activeTurnMessage: AssistantMessage | undefined;
+	const isTurnActive = (): boolean =>
+		turnActive && (activeTurnMessage?.stopReason === "pending" || activeTurnMessage?.stopReason === "toolUse");
+	const assertIdleForMutation = (): void => {
+		if (isTurnActive()) throw new Error("Cannot change Antigravity session state while a turn is active.");
+	};
 
 	const checkAvailable = (): boolean =>
 		options.checkAvailable ? options.checkAvailable() : resolveAgyBinary(options.binaryPath) !== undefined;
@@ -157,6 +173,7 @@ export function createAgyNativeProvider(options: AgyNativeProviderOptions): AgyN
 	};
 
 	const abandonParkedTurn = (reason?: string): void => {
+		turnActive = false;
 		pendingLiveSignal = undefined;
 		bridge.abandonParkedTurn(reason);
 	};
@@ -173,41 +190,47 @@ export function createAgyNativeProvider(options: AgyNativeProviderOptions): AgyN
 		const turn = { writer, message, context, model, streamOptions };
 		let session;
 		let finalPrompt: AcpPromptBlock[];
+		turnActive = true;
+		activeTurnMessage = message;
 		try {
-			const view = options.getSessionView?.();
-			if (view?.incompatibleReason) {
-				writer.fail("error", view.incompatibleReason);
-				return;
-			}
-			const conversation = forwardable(context.messages, context.messages);
-			const mark = view ? view.branchMark : latestAgyTurnMark(conversation);
-			const continuity = validateTurnContinuity({ warm: mark !== undefined, conversation, mark });
-			if (!continuity.ok) {
-				writer.fail("error", continuity.reason);
-				return;
-			}
-			if (await bridge.resumeParkedTurn(turn)) return;
-			const promptBlocks = userMessagesToPromptBlocks(continuity.unseenUsers, options);
-			if (promptBlocks.length === 0) {
-				writer.fail("error", "No prompt content found to send to Antigravity.");
+			try {
+				const view = options.getSessionView?.();
+				if (view?.incompatibleReason) {
+					writer.fail("error", view.incompatibleReason);
+					return;
+				}
+				const conversation = forwardable(context.messages, context.messages);
+				const mark = view ? view.branchMark : latestAgyTurnMark(conversation);
+				const continuity = validateTurnContinuity({ warm: mark !== undefined, conversation, mark });
+				if (!continuity.ok) {
+					writer.fail("error", continuity.reason);
+					return;
+				}
+				if (await bridge.resumeParkedTurn(turn)) return;
+				const promptBlocks = userMessagesToPromptBlocks(continuity.unseenUsers, options);
+				if (promptBlocks.length === 0) {
+					writer.fail("error", "No prompt content found to send to Antigravity.");
+					return;
+				}
+
+				session = await sessions.acquireSession(bridge.ensureMcpServers, context.messages, model, streamOptions, view ?? null);
+				const rewritten = (await streamOptions?.onPayload?.({ sessionId: session.sessionId, prompt: promptBlocks }, model)) as
+					| { prompt?: AcpPromptBlock[] }
+					| undefined;
+				finalPrompt = rewritten?.prompt ?? promptBlocks;
+			} catch (error) {
+				if (session) sessions.scheduleIdleRelease();
+				if (signal?.aborted) writer.fail("aborted", "Request was aborted");
+				else writer.fail("error", errorMessage(error));
 				return;
 			}
 
-			session = await sessions.acquireSession(bridge.ensureMcpServers, context.messages, model, streamOptions, view ?? null);
-			const rewritten = (await streamOptions?.onPayload?.({ sessionId: session.sessionId, prompt: promptBlocks }, model)) as
-				| { prompt?: AcpPromptBlock[] }
-				| undefined;
-			finalPrompt = rewritten?.prompt ?? promptBlocks;
-		} catch (error) {
-			if (session) sessions.scheduleIdleRelease();
-			if (signal?.aborted) writer.fail("aborted", "Request was aborted");
-			else writer.fail("error", errorMessage(error));
-			return;
+			const { transport, sessionId, continuedFrom } = session;
+			log(`prompt sid=${sessionId} warm=${!!continuedFrom} blocks=${finalPrompt.length}`);
+			await bridge.startTurn(turn, transport, sessionId, finalPrompt);
+		} finally {
+			if (message.stopReason !== "toolUse") turnActive = false;
 		}
-
-		const { transport, sessionId, continuedFrom } = session;
-		log(`prompt sid=${sessionId} warm=${!!continuedFrom} blocks=${finalPrompt.length}`);
-		await bridge.startTurn(turn, transport, sessionId, finalPrompt);
 	}
 
 	const stream = (
@@ -246,6 +269,34 @@ export function createAgyNativeProvider(options: AgyNativeProviderOptions): AgyN
 		streamSimple: stream,
 	};
 
+	const probeMcpServers = async (): Promise<{ configured: boolean; tools: string[]; ok: boolean; detail?: string }> => {
+		const configured = (options.mcpToolPatterns?.length ?? 0) > 0;
+		if (!configured) return { configured: false, tools: [], ok: true };
+		try {
+			const servers = await bridge.ensureMcpServers();
+			if (servers.length === 0) {
+				return { configured: true, tools: [], ok: true, detail: "no matching Pi tools available to project" };
+			}
+			const server = servers[0];
+			const headers: Record<string, string> = { "content-type": "application/json" };
+			for (const header of server.headers) headers[header.name] = header.value;
+			const response = await fetch(server.url, {
+				method: "POST",
+				headers,
+				body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+				signal: AbortSignal.timeout(5_000),
+			});
+			if (!response.ok) return { configured: true, tools: [], ok: false, detail: `MCP server answered HTTP ${response.status}` };
+			const payload: unknown = await response.json();
+			const result = isRecord(payload) && isRecord(payload.result) ? payload.result : undefined;
+			const rawTools = result && Array.isArray(result.tools) ? result.tools : [];
+			const tools = rawTools.flatMap((tool) => (isRecord(tool) && typeof tool.name === "string" ? [tool.name] : []));
+			return { configured: true, tools, ok: true };
+		} catch (error) {
+			return { configured: true, tools: [], ok: false, detail: errorMessage(error) };
+		}
+	};
+
 	return {
 		provider,
 		gate: bridge.gate,
@@ -259,7 +310,50 @@ export function createAgyNativeProvider(options: AgyNativeProviderOptions): AgyN
 		},
 		runApprovedTool: bridge.runApprovedTool,
 		abandonParkedTurn,
+		isTurnActive,
+		getSessionStatus: () => sessions.getSessionStatus(),
+		async setMode(mode: AgyMode, signal?: AbortSignal): Promise<{ sessionId?: string; mode: string }> {
+			assertIdleForMutation();
+			return sessions.changeMode(mode, signal);
+		},
+		async listSessions({ cwd, signal }: { cwd: string; signal?: AbortSignal }): Promise<AcpSessionSummary[]> {
+			try {
+				return await sessions.listSessions(cwd, signal);
+			} finally {
+				if (!turnActive) sessions.scheduleIdleRelease();
+			}
+		},
+		async loadSession(
+			sessionId: string,
+			{ cwd, signal }: { cwd: string; signal?: AbortSignal },
+		): Promise<{ sessionId: string; mode?: string }> {
+			assertIdleForMutation();
+			const mcpServers = await bridge.ensureMcpServers();
+			return sessions.loadSession(sessionId, {
+				cwd,
+				mcpServers,
+				systemPromptAppend: options.getSystemPromptAppend?.(),
+				signal,
+			});
+		},
+		async probeAgentInfo(signal?: AbortSignal): Promise<AcpAgentInfo> {
+			const transport = await sessions.getTransport();
+			const info = await transport.ensureReady(signal);
+			if (!turnActive) sessions.scheduleIdleRelease();
+			return info;
+		},
+		async probeAuth(signal?: AbortSignal): Promise<void> {
+			assertIdleForMutation();
+			try {
+				await sessions.probeSession(signal);
+			} finally {
+				if (!turnActive) sessions.scheduleIdleRelease();
+			}
+		},
+		probeMcpServers,
 		async dispose(): Promise<void> {
+			turnActive = false;
+			activeTurnMessage = undefined;
 			abandonParkedTurn("Pi session shutting down.");
 			await sessions.dispose();
 			await bridge.dispose();

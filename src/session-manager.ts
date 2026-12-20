@@ -1,18 +1,32 @@
 import type { Api, Message, Model, SimpleStreamOptions } from "@earendil-works/pi-ai";
+import { resolve } from "node:path";
 import type { AcpMcpServerHttp, AcpSessionStartOptions, AcpTransport } from "./acp-client.ts";
-import type { AcpSessionConfig } from "./acp-wire.ts";
+import { isRecord, type AcpSessionConfig, type AcpSessionSummary } from "./acp-wire.ts";
 import type { AgyMode } from "./config.ts";
 import { AGY_PROVIDER_ID, applySessionModelAndThinking } from "./models.ts";
 import { errorMessage } from "./stream-writer.ts";
 
 /** `responseId` prefix naming the Agy session that produced a reply. */
 export const SESSION_RESPONSE_PREFIX = "agy:";
+/** Custom entry recording an Agy session loaded into a fresh Pi branch. */
+export const LOADED_SESSION_ENTRY_TYPE = "agy-native-loaded";
+/** Loaded-session markers sort before every real message timestamp (including 0 in tests). */
+export const LOADED_SESSION_MARK_TIMESTAMP = -1;
+/** Custom entry recording Agy sessions a forked Pi session must not continue. */
+export const RETIRED_SESSION_ENTRY_TYPE = "agy-native-retired";
 
 /** An Agy reply on the Pi branch and its optional ACP fork point. */
 export interface AgyTurnMark {
 	acpSessionId: string;
 	timestamp: number;
 	messageId?: string;
+}
+
+export interface AgyEntryLike {
+	type: string;
+	message?: unknown;
+	customType?: string;
+	data?: unknown;
 }
 
 export function agyTurnMark(message: Message): AgyTurnMark | undefined {
@@ -24,6 +38,40 @@ export function agyTurnMark(message: Message): AgyTurnMark | undefined {
 	const acpSessionId = separator < 0 ? value : value.slice(0, separator);
 	const messageId = separator < 0 ? undefined : value.slice(separator + 1);
 	return { acpSessionId, timestamp: message.timestamp, ...(messageId ? { messageId } : {}) };
+}
+
+/** Agy replies and loaded-session markers on a Pi branch, in entry order. */
+export function agyEntryMarks(entries: readonly AgyEntryLike[]): AgyTurnMark[] {
+	const marks: AgyTurnMark[] = [];
+	for (const entry of entries) {
+		if (entry.type === "message" && isRecord(entry.message)) {
+			const mark = agyTurnMark(entry.message as unknown as Message);
+			if (mark) marks.push(mark);
+		} else if (
+			entry.type === "custom" &&
+			entry.customType === LOADED_SESSION_ENTRY_TYPE &&
+			isRecord(entry.data) &&
+			typeof entry.data.acpSessionId === "string" &&
+			entry.data.acpSessionId.length > 0
+		) {
+			const timestamp = typeof entry.data.timestamp === "number" && Number.isFinite(entry.data.timestamp)
+				? entry.data.timestamp
+				: LOADED_SESSION_MARK_TIMESTAMP;
+			marks.push({ acpSessionId: entry.data.acpSessionId, timestamp });
+		}
+	}
+	return marks;
+}
+
+/** Agy sessions a forked Pi session must not continue. */
+export function retiredAgySessions(entries: readonly AgyEntryLike[]): Set<string> {
+	const retired = new Set<string>();
+	for (const entry of entries) {
+		if (entry.type !== "custom" || entry.customType !== RETIRED_SESSION_ENTRY_TYPE || !isRecord(entry.data)) continue;
+		const ids = entry.data.acpSessionIds;
+		if (Array.isArray(ids)) for (const id of ids) if (typeof id === "string") retired.add(id);
+	}
+	return retired;
 }
 
 /** What the Pi session file says about Agy sessions, beyond the messages in the request. */
@@ -89,10 +137,12 @@ export class SessionManager {
 	private boundSession: BoundSession | undefined;
 	private transport: AcpTransport | undefined;
 	private idleTimer: NodeJS.Timeout | undefined;
+	private agyMode: AgyMode | undefined;
 	cwd = process.cwd();
 
 	constructor(options: SessionManagerOptions, createTransport: () => Promise<AcpTransport>) {
 		this.options = options;
+		this.agyMode = options.agyMode;
 		this.createTransport = createTransport;
 	}
 
@@ -119,7 +169,7 @@ export class SessionManager {
 			const { sessionId, config } = await transport.createSession({ cwd: this.cwd, signal });
 			temporary.sessionId = sessionId;
 			try {
-				await this.setMode(transport, sessionId, signal);
+				await this.applyMode(transport, sessionId, signal);
 				return await run({ transport, sessionId, config });
 			} finally {
 				transport.setUpdateListener(sessionId, undefined);
@@ -130,8 +180,100 @@ export class SessionManager {
 		}
 	}
 
-	private async setMode(transport: AcpTransport, sessionId: string, signal?: AbortSignal): Promise<void> {
-		if (this.options.agyMode) await transport.setMode?.(sessionId, this.options.agyMode, signal);
+	private async applyMode(transport: AcpTransport, sessionId: string, signal?: AbortSignal): Promise<void> {
+		if (!this.agyMode) return;
+		if (!transport.setMode) throw new Error("agy acp does not support session modes.");
+		await transport.setMode(sessionId, this.agyMode, signal);
+	}
+
+	getSessionStatus(): { sessionId?: string; mode?: string; configuredMode?: AgyMode } {
+		const session = this.boundSession;
+		const liveMode = session ? this.transport?.sessionConfig(session.acpSessionId)?.mode?.currentValue : undefined;
+		const mode = liveMode ?? this.agyMode;
+		return {
+			...(session ? { sessionId: session.acpSessionId } : {}),
+			...(mode ? { mode } : {}),
+			...(this.agyMode ? { configuredMode: this.agyMode } : {}),
+		};
+	}
+
+	/** Switches the bound session through ACP when present, and keeps the default for future sessions. */
+	async changeMode(mode: AgyMode, signal?: AbortSignal): Promise<{ sessionId?: string; mode: string }> {
+		const session = this.boundSession;
+		const transport = this.transport;
+		if (session && transport) {
+			if (!transport.setMode) throw new Error("agy acp does not support session modes.");
+			const config = await transport.setMode(session.acpSessionId, mode, signal);
+			this.agyMode = mode;
+			return { sessionId: session.acpSessionId, mode: config?.mode?.currentValue ?? mode };
+		}
+		this.agyMode = mode;
+		return { mode };
+	}
+
+	async listSessions(cwd: string, signal?: AbortSignal): Promise<AcpSessionSummary[]> {
+		const transport = await this.getTransport();
+		const info = transport.agentInfo?.() ?? await transport.ensureReady(signal);
+		if (info.supportsList === false || !transport.listSessions) {
+			throw new Error("agy acp does not support session/list.");
+		}
+		const sessions = await transport.listSessions({ cwd, signal });
+		return sessions.filter(
+			(session) => session.cwd !== undefined && (session.cwd === cwd || resolve(session.cwd) === resolve(cwd)),
+		);
+	}
+
+	/** Creates and closes a temporary session to verify Pi's Agy sign-in without sending a prompt. */
+	async probeSession(signal?: AbortSignal): Promise<void> {
+		const temporary: { sessionId?: string } = {};
+		this.temporarySessions.add(temporary);
+		try {
+			const transport = await this.getTransport();
+			const { sessionId } = await transport.createSession({ cwd: this.cwd, signal });
+			temporary.sessionId = sessionId;
+			transport.setUpdateListener(sessionId, undefined);
+			await transport.closeSession(sessionId);
+		} finally {
+			this.temporarySessions.delete(temporary);
+		}
+	}
+
+	/** Opens an Agy conversation and binds it for the next Pi prompt without creating a new session. */
+	async loadSession(
+		sessionId: string,
+		options: { cwd: string; systemPromptAppend?: string; mcpServers?: AcpMcpServerHttp[]; signal?: AbortSignal },
+	): Promise<{ sessionId: string; mode?: string }> {
+		this.clearIdleTimer();
+		try {
+			const transport = await this.getTransport();
+			const info = transport.agentInfo?.() ?? await transport.ensureReady(options.signal);
+			if (info.supportsLoad === false || !transport.loadSession) {
+				throw new Error("agy acp does not support session/load.");
+			}
+			await this.closeBoundSession();
+			const loaded = await transport.loadSession({
+				sessionId,
+				cwd: options.cwd,
+				systemPromptAppend: options.systemPromptAppend,
+				mcpServers: options.mcpServers,
+				signal: options.signal,
+			});
+			this.boundSession = { acpSessionId: loaded.sessionId };
+			try {
+				await this.applyMode(transport, loaded.sessionId, options.signal);
+			} catch (error) {
+				this.boundSession = undefined;
+				await transport.closeSession(loaded.sessionId);
+				throw error;
+			}
+			const mode = transport.sessionConfig(loaded.sessionId)?.mode?.currentValue ?? this.agyMode;
+			const result = { sessionId: loaded.sessionId, ...(mode ? { mode } : {}) };
+			this.scheduleIdleRelease();
+			return result;
+		} catch (error) {
+			this.scheduleIdleRelease();
+			throw error;
+		}
 	}
 
 	private async closeBoundSession(): Promise<void> {
@@ -205,7 +347,7 @@ export class SessionManager {
 			const alreadyBound = this.boundSession !== undefined;
 			if (!this.boundSession) {
 				try {
-					await this.setMode(transport, sessionId, signal);
+					await this.applyMode(transport, sessionId, signal);
 				} catch (error) {
 					await transport.closeSession(sessionId);
 					throw error;
