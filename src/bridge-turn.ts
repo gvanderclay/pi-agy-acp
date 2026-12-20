@@ -1,0 +1,577 @@
+import type { Api, AssistantMessage, Model, StreamOptions, Tool, TranscriptContext } from "@earendil-works/pi-ai";
+import { estimateTokens } from "@earendil-works/pi-coding-agent";
+import type { AcpMcpServerHttp, AcpTransport } from "./acp-client.ts";
+import type { AcpPermissionRequest, AcpPromptBlock, AcpPromptResult, AcpSessionUpdate } from "./acp-wire.ts";
+import { approvalToolCall, renderToolUpdate, toolResultText, type ApprovedToolResult, type ToolUpdate } from "./approval.ts";
+import { selectMcpTools } from "./config.ts";
+import { blankAcpTurnError, terminalAcpError, WarningLineFilter } from "./errors.ts";
+import { GateServer, type GateRequest, type HookDecision, type HookToolCall } from "./hook-gate.ts";
+import {
+	isOwnMcpToolName,
+	MCP_SERVER_NAME,
+	MCP_TOKEN_HEADER,
+	McpBridgeServer,
+	type ParkedMcpCall,
+} from "./mcp-server.ts";
+import { normalizeTurnUsage } from "./models.ts";
+import { extractPostAssistantTail } from "./prompt.ts";
+import { SESSION_RESPONSE_PREFIX, type SessionManager } from "./session-manager.ts";
+import { errorMessage, finishFromStopReason, type MessageWriter } from "./stream-writer.ts";
+import { projectPiTools } from "./tools.ts";
+
+const DEFAULT_PARK_BATCH_MS = 10;
+/** Below the hook's one-hour timeout, so Agy gets Pi's reason instead of a hook timeout. */
+const DEFAULT_HOOK_DEADLINE_MS = 55 * 60_000;
+
+export interface TurnBridgeOptions {
+	parkBatchMs?: number;
+	hookDeadlineMs?: number;
+	log?: (message: string) => void;
+	/** Optional glob patterns of Pi tools to project to Agy over MCP (empty by default). */
+	mcpToolPatterns?: readonly string[];
+	/** Returns active Pi tools eligible for selective MCP projection. */
+	getAvailableTools?: () => readonly Tool[];
+	mcpPreDetachMs?: number;
+	mcpProgressIntervalMs?: number;
+	mcpServer?: McpBridgeServer;
+	/** Handles Agy's `session/request_permission` prompts when `permissions === "agy"`. */
+	onPermissionRequest?: (
+		request: AcpPermissionRequest,
+		signal: AbortSignal | undefined,
+	) => boolean | string | Promise<boolean | string>;
+}
+
+interface Turn {
+	writer: MessageWriter;
+	message: AssistantMessage;
+	context: TranscriptContext;
+	model: Model<Api>;
+	streamOptions?: StreamOptions;
+}
+
+/** An Agy tool call waiting in the `pi-gate` hook for Pi's decision. */
+interface ParkedHook {
+	id: string;
+	call: HookToolCall;
+	subagent: boolean;
+	answered: boolean;
+	answer(decision: HookDecision): void;
+}
+
+type PhaseEnd =
+	| { kind: "parked"; hooks: ParkedHook[]; mcpCalls: ParkedMcpCall[] }
+	| { kind: "done"; result: AcpPromptResult }
+	| { kind: "error"; error: Error }
+	| { kind: "aborted" };
+
+interface ActiveBridge {
+	transport: AcpTransport;
+	sessionId: string;
+	model: Model<Api>;
+	promptController: AbortController;
+	/** Bumped by a steering prompt; Agy resolves the earlier prompt at once. */
+	promptGeneration: number;
+	writer: MessageWriter | null;
+	onRawUpdate?: (params: unknown) => void;
+	detachSignal: (() => void) | null;
+	bufferedUpdates: AcpSessionUpdate[];
+	pendingParks: ParkedHook[];
+	awaitingResults: Map<string, ParkedHook>;
+	pendingMcpParks: ParkedMcpCall[];
+	awaitingMcpResults: Map<string, ParkedMcpCall>;
+	parkBatchTimer: NodeJS.Timeout | null;
+	phaseResolve: ((end: PhaseEnd) => void) | null;
+	terminalOutcome: { kind: "done"; result: AcpPromptResult } | { kind: "error"; error: Error } | null;
+	latestUsageUpdate: { used: number; size: number } | null;
+	stepCount: number;
+	aborted: boolean;
+	finishedTools: Map<string, ToolUpdate>;
+	toolWaiters: Map<string, Array<(update: ToolUpdate | undefined) => void>>;
+	warningFilter: WarningLineFilter;
+}
+
+/** Pi's own transcript size, so Pi's context meter and compaction ignore Agy's separate history. */
+function piTranscriptTokens(context: TranscriptContext, message: AssistantMessage): number {
+	let total = estimateTokens(message);
+	for (const entry of context.messages) if (entry.role !== "system") total += estimateTokens(entry);
+	return total;
+}
+
+export type TurnBridge = ReturnType<typeof createTurnBridge>;
+
+export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionManager) {
+	const log = options.log ?? (() => {});
+	const parkBatchMs = options.parkBatchMs ?? DEFAULT_PARK_BATCH_MS;
+	const hookDeadlineMs = options.hookDeadlineMs ?? DEFAULT_HOOK_DEADLINE_MS;
+	const mcpPatterns = options.mcpToolPatterns ?? [];
+	let activeBridge: ActiveBridge | null = null;
+	let mcpServer: McpBridgeServer | null = options.mcpServer ?? null;
+	let hookSeq = 0;
+	/** Agy tool calls Pi approved; Agy's own permission prompt for them is answered with allow. */
+	const approvedToolCalls = new Set<string>();
+
+	const allowPiGatePermission = (toolCallId: string | undefined) =>
+		toolCallId !== undefined && approvedToolCalls.has(toolCallId);
+	const handleAgyPermission = async (request: AcpPermissionRequest): Promise<boolean | string> => {
+		if (request.sessionId !== undefined && sessions.isTemporary(request.sessionId)) return false;
+		const current = activeBridge;
+		if (!current || (request.sessionId && request.sessionId !== current.sessionId)) return false;
+		if (!options.onPermissionRequest) return false;
+		return await options.onPermissionRequest(request, current.promptController.signal);
+	};
+
+	const deny = (reason: string): HookDecision => ({ decision: "deny", reason });
+
+	const onGateRequest = ({ call, closed }: GateRequest): Promise<HookDecision> => {
+		if (call.conversationId !== undefined && sessions.isTemporary(call.conversationId)) {
+			log(`hook ${call.toolName} denied: side request`);
+			return Promise.resolve(deny("Tools are not available for this request."));
+		}
+		const bridge = activeBridge;
+		if (!bridge || bridge.aborted) {
+			log(`hook ${call.toolName} denied: no Pi turn running`);
+			return Promise.resolve(deny("No Pi turn is running, so Pi cannot approve this tool call."));
+		}
+		if (mcpServer && isOwnMcpToolName(call.toolName)) {
+			log(`hook ${call.toolName} -> auto_approve (own MCP tool)`);
+			return Promise.resolve({ decision: "auto_approve" });
+		}
+		return new Promise<HookDecision>((resolvePromise) => {
+			const park: ParkedHook = {
+				id: call.toolCallId ?? `agy-hook-${++hookSeq}`,
+				call,
+				subagent: call.conversationId !== undefined && call.conversationId !== bridge.sessionId,
+				answered: false,
+				answer(decision) {
+					if (park.answered) return;
+					park.answered = true;
+					clearTimeout(timer);
+					if (decision.decision === "auto_approve") approvedToolCalls.add(park.id);
+					log(`hook ${call.toolName} ${park.id} -> ${decision.decision}`);
+					resolvePromise(decision);
+				},
+			};
+			const timer = setTimeout(
+				() => park.answer(deny(`Pi did not answer within ${Math.round(hookDeadlineMs / 60_000)} minutes.`)),
+				hookDeadlineMs,
+			);
+			timer.unref();
+			void closed.then(() => {
+				if (park.answered) return;
+				park.answered = true;
+				clearTimeout(timer);
+				bridge.pendingParks = bridge.pendingParks.filter((pending) => pending !== park);
+			});
+			bridge.pendingParks.push(park);
+			if (!bridge.parkBatchTimer) {
+				bridge.parkBatchTimer = setTimeout(() => flushPendingParks(bridge), parkBatchMs);
+				bridge.parkBatchTimer.unref();
+			}
+		});
+	};
+
+	const gate = new GateServer(onGateRequest);
+
+	const onMcpPark = (call: ParkedMcpCall): boolean => {
+		const bridge = activeBridge;
+		if (!bridge || bridge.aborted) {
+			log(`mcp ${call.piName} rejected: no Pi turn running`);
+			return false;
+		}
+		log(`mcp park ${call.piName} ${call.callId}`);
+		bridge.pendingMcpParks.push(call);
+		if (!bridge.parkBatchTimer) {
+			bridge.parkBatchTimer = setTimeout(() => flushPendingParks(bridge), parkBatchMs);
+			bridge.parkBatchTimer.unref();
+		}
+		return true;
+	};
+
+	const onMcpCancel = (callId: string): void => {
+		const bridge = activeBridge;
+		if (!bridge) return;
+		bridge.pendingMcpParks = bridge.pendingMcpParks.filter((call) => call.callId !== callId);
+		bridge.awaitingMcpResults.delete(callId);
+	};
+
+	const ensureMcpServers = async (): Promise<AcpMcpServerHttp[]> => {
+		if (mcpPatterns.length === 0) return [];
+		const selected = selectMcpTools(options.getAvailableTools?.() ?? [], mcpPatterns);
+		const projected = projectPiTools(selected);
+		if (projected.length === 0 && !mcpServer) return [];
+		mcpServer ??= new McpBridgeServer({
+			preDetachMs: options.mcpPreDetachMs,
+			progressIntervalMs: options.mcpProgressIntervalMs,
+		});
+		mcpServer.setParkHandler(onMcpPark, onMcpCancel);
+		await mcpServer.start();
+		await mcpServer.updateTools(projected);
+		return [
+			{
+				type: "http",
+				name: MCP_SERVER_NAME,
+				url: mcpServer.url,
+				headers: [{ name: MCP_TOKEN_HEADER, value: mcpServer.authToken }],
+			},
+		];
+	};
+
+	const releaseToolWaiters = (bridge: ActiveBridge): void => {
+		for (const waiters of bridge.toolWaiters.values()) for (const wake of waiters) wake(undefined);
+		bridge.toolWaiters.clear();
+	};
+
+	const clearBridge = (bridge: ActiveBridge, cancelRemote: boolean, reason: string): void => {
+		if (bridge.parkBatchTimer) {
+			clearTimeout(bridge.parkBatchTimer);
+			bridge.parkBatchTimer = null;
+		}
+		bridge.detachSignal?.();
+		bridge.detachSignal = null;
+		bridge.writer = null;
+		bridge.onRawUpdate = undefined;
+		releaseToolWaiters(bridge);
+
+		if (cancelRemote) {
+			bridge.aborted = true;
+			for (const park of bridge.pendingParks) park.answer(deny(reason));
+			bridge.pendingParks = [];
+			for (const park of bridge.awaitingResults.values()) park.answer(deny(reason));
+			bridge.awaitingResults.clear();
+			for (const mcpCall of bridge.pendingMcpParks) mcpCall.reject(reason);
+			bridge.pendingMcpParks = [];
+			for (const mcpCall of bridge.awaitingMcpResults.values()) mcpCall.reject(reason);
+			bridge.awaitingMcpResults.clear();
+			bridge.promptController.abort();
+		}
+
+		if (activeBridge === bridge) {
+			activeBridge = null;
+			bridge.transport.setUpdateListener(bridge.sessionId, undefined);
+		}
+	};
+
+	const abandonParkedTurn = (reason = "Pi ended the turn before deciding on this tool call."): void => {
+		if (!activeBridge) return;
+		const bridge = activeBridge;
+		const resolve = bridge.phaseResolve;
+		bridge.phaseResolve = null;
+		clearBridge(bridge, true, reason);
+		resolve?.({ kind: "aborted" });
+	};
+
+	const failBridgeRateLimit = (bridge: ActiveBridge, reason: string): void => {
+		const outcome: PhaseEnd = { kind: "error", error: new Error(reason) };
+		const resolve = bridge.phaseResolve;
+		bridge.phaseResolve = null;
+		if (!resolve) bridge.terminalOutcome = outcome;
+		clearBridge(bridge, true, reason);
+		resolve?.(outcome);
+	};
+
+	const routeUpdate = (bridge: ActiveBridge, update: AcpSessionUpdate): void => {
+		if (update.type === "usage_update") {
+			bridge.latestUsageUpdate = { used: update.used, size: update.size };
+			return;
+		}
+		if (update.type === "tool_call" || update.type === "tool_call_update") {
+			if (update.status !== "completed" && update.status !== "failed") return;
+			bridge.finishedTools.set(update.toolCallId, update);
+			const waiters = bridge.toolWaiters.get(update.toolCallId);
+			bridge.toolWaiters.delete(update.toolCallId);
+			for (const wake of waiters ?? []) wake(update);
+			return;
+		}
+		if (update.type !== "agent_message_chunk" && update.type !== "agent_thought_chunk") return;
+		if (!bridge.writer || bridge.writer.isSettled) {
+			bridge.bufferedUpdates.push(update);
+			return;
+		}
+		const writer = bridge.writer;
+		const kind = update.type === "agent_message_chunk" ? "text" : "thinking";
+		const quotaError = bridge.warningFilter.push(kind, update.text, (streamKind, text) => writer.append(streamKind, text));
+		if (quotaError) failBridgeRateLimit(bridge, quotaError);
+	};
+
+	const flushBufferedUpdates = (bridge: ActiveBridge): void => {
+		if (!bridge.writer || bridge.bufferedUpdates.length === 0) return;
+		const queued = bridge.bufferedUpdates;
+		bridge.bufferedUpdates = [];
+		for (const update of queued) routeUpdate(bridge, update);
+	};
+
+	const attachSignalToBridge = (bridge: ActiveBridge, signal: AbortSignal | undefined): void => {
+		bridge.detachSignal?.();
+		bridge.detachSignal = null;
+		if (!signal) return;
+		const onAbort = () => {
+			const resolve = bridge.phaseResolve;
+			bridge.phaseResolve = null;
+			clearBridge(bridge, true, "Request was aborted");
+			resolve?.({ kind: "aborted" });
+		};
+		if (signal.aborted) {
+			onAbort();
+			return;
+		}
+		signal.addEventListener("abort", onAbort, { once: true });
+		bridge.detachSignal = () => signal.removeEventListener("abort", onAbort);
+	};
+
+	const takePendingParks = (bridge: ActiveBridge): ParkedHook[] => {
+		const hooks = bridge.pendingParks.filter((park) => !park.answered);
+		bridge.pendingParks = [];
+		for (const park of hooks) bridge.awaitingResults.set(park.id, park);
+		return hooks;
+	};
+
+	const takePendingMcpParks = (bridge: ActiveBridge): ParkedMcpCall[] => {
+		const calls = bridge.pendingMcpParks;
+		bridge.pendingMcpParks = [];
+		for (const call of calls) bridge.awaitingMcpResults.set(call.callId, call);
+		return calls;
+	};
+
+	const flushPendingParks = (bridge: ActiveBridge): void => {
+		if (bridge.parkBatchTimer) {
+			clearTimeout(bridge.parkBatchTimer);
+			bridge.parkBatchTimer = null;
+		}
+		if ((bridge.pendingParks.length === 0 && bridge.pendingMcpParks.length === 0) || !bridge.phaseResolve) return;
+		const resolve = bridge.phaseResolve;
+		bridge.phaseResolve = null;
+		resolve({ kind: "parked", hooks: takePendingParks(bridge), mcpCalls: takePendingMcpParks(bridge) });
+	};
+
+	const awaitBridgePhase = (bridge: ActiveBridge): Promise<PhaseEnd> => {
+		if (bridge.terminalOutcome) {
+			const outcome = bridge.terminalOutcome;
+			bridge.terminalOutcome = null;
+			return Promise.resolve(outcome);
+		}
+		if (bridge.aborted) return Promise.resolve({ kind: "aborted" });
+		if (bridge.pendingParks.some((park) => !park.answered) || bridge.pendingMcpParks.length > 0) {
+			return Promise.resolve({ kind: "parked", hooks: takePendingParks(bridge), mcpCalls: takePendingMcpParks(bridge) });
+		}
+		return new Promise<PhaseEnd>((resolve) => {
+			bridge.phaseResolve = resolve;
+		});
+	};
+
+	const sendPrompt = (bridge: ActiveBridge, prompt: AcpPromptBlock[], steer: boolean): void => {
+		const generation = ++bridge.promptGeneration;
+		void bridge.transport
+			.prompt({ sessionId: bridge.sessionId, prompt, signal: bridge.promptController.signal, steer })
+			.then(
+				(result): PhaseEnd => {
+					log(`raw ACP usage sid=${bridge.sessionId}: ${JSON.stringify(result.usage ?? null)}`);
+					return { kind: "done", result };
+				},
+				(error: unknown): PhaseEnd => ({ kind: "error", error: error instanceof Error ? error : new Error(String(error)) }),
+			)
+			.then((outcome) => {
+				if (bridge.aborted || generation !== bridge.promptGeneration || outcome.kind === "parked" || outcome.kind === "aborted") return;
+				releaseToolWaiters(bridge);
+				const resolve = bridge.phaseResolve;
+				bridge.phaseResolve = null;
+				if (resolve) resolve(outcome);
+				else bridge.terminalOutcome = outcome;
+			});
+	};
+
+	const settlePhase = (
+		bridge: ActiveBridge,
+		phase: PhaseEnd,
+		writer: MessageWriter,
+		message: AssistantMessage,
+		context: TranscriptContext,
+	): void => {
+		bridge.detachSignal?.();
+		bridge.detachSignal = null;
+		bridge.writer = null;
+		bridge.onRawUpdate = undefined;
+		message.usage.totalTokens = piTranscriptTokens(context, message);
+
+		if (phase.kind === "parked") {
+			bridge.warningFilter.flush((kind, text) => writer.append(kind, text));
+			bridge.stepCount += 1;
+			for (const park of phase.hooks) {
+				const call = approvalToolCall(park.call, park.subagent, sessions.cwd);
+				writer.emitToolCall(park.id, call.name, call.arguments);
+			}
+			for (const mcpCall of phase.mcpCalls) {
+				writer.emitToolCall(mcpCall.callId, mcpCall.piName, mcpCall.args);
+			}
+			writer.done("toolUse");
+			return;
+		}
+
+		clearBridge(bridge, false, "");
+
+		if (phase.kind === "aborted") {
+			writer.fail("aborted", "Request was aborted");
+			return;
+		}
+		if (phase.kind === "error") {
+			writer.fail("error", errorMessage(phase.error));
+			return;
+		}
+
+		const { result } = phase;
+		const heldQuotaError = bridge.warningFilter.finish((kind, text) => writer.append(kind, text));
+		message.usage = normalizeTurnUsage(bridge.model, result.usage, bridge.latestUsageUpdate);
+		message.usage.totalTokens = piTranscriptTokens(context, message);
+		if (heldQuotaError) {
+			writer.fail("error", heldQuotaError);
+			return;
+		}
+		const terminalError = terminalAcpError(message, result) ?? blankAcpTurnError(message, result, bridge.stepCount);
+		if (terminalError) {
+			writer.fail("error", terminalError);
+			return;
+		}
+		if (result.stopReason === "end_turn") sessions.recordCheckpoint(bridge.sessionId, message.timestamp);
+		finishFromStopReason(writer, result.stopReason);
+	};
+
+	const rawListener = ({ model, streamOptions }: Turn) =>
+		streamOptions?.onProviderStreamEvent
+			? (raw: unknown) => {
+					void Promise.resolve(streamOptions.onProviderStreamEvent?.(raw, model)).catch((err) =>
+						log(`onProviderStreamEvent failed: ${errorMessage(err)}`),
+					);
+				}
+			: undefined;
+
+	/** Answers parked hooks from Pi's tool results; returns false if the results do not match. */
+	const resumeParkedTurn = async (turn: Turn): Promise<boolean> => {
+		const bridge = activeBridge;
+		if (!bridge) return false;
+		const { writer, message, context, model, streamOptions } = turn;
+		const tail = extractPostAssistantTail(context.messages);
+		const resultById = new Map((tail?.toolResults ?? []).map((result) => [result.toolCallId, result]));
+		if (
+			(bridge.awaitingResults.size === 0 && bridge.awaitingMcpResults.size === 0) ||
+			!tail ||
+			bridge.model.id !== model.id ||
+			![...bridge.awaitingResults.keys()].every((id) => resultById.has(id)) ||
+			![...bridge.awaitingMcpResults.keys()].every((id) => resultById.has(id))
+		) {
+			abandonParkedTurn("Pi transcript changed before deciding on this tool call.");
+			return false;
+		}
+		message.responseId = `${SESSION_RESPONSE_PREFIX}${bridge.sessionId}`;
+		writer.ensureStarted();
+		bridge.writer = writer;
+		bridge.onRawUpdate = rawListener(turn);
+		attachSignalToBridge(bridge, streamOptions?.signal);
+
+		const hooks = [...bridge.awaitingResults.values()];
+		bridge.awaitingResults.clear();
+		for (const park of hooks) {
+			const result = resultById.get(park.id)!;
+			if (result.isError) park.answer(deny(toolResultText(result) || "Pi blocked this tool call."));
+			else park.answer({ decision: "auto_approve" });
+		}
+		const mcpCalls = [...bridge.awaitingMcpResults.values()];
+		bridge.awaitingMcpResults.clear();
+		for (const mcpCall of mcpCalls) {
+			const result = resultById.get(mcpCall.callId)!;
+			mcpCall.resolve({ content: result.content, isError: result.isError });
+		}
+		if (tail.steeringTexts.length > 0 || tail.steeringImages.length > 0) {
+			const steering: AcpPromptBlock[] = [
+				...tail.steeringTexts.map((text): AcpPromptBlock => ({ type: "text", text })),
+				...tail.steeringImages.map((image): AcpPromptBlock => ({ type: "image", data: image.data, mimeType: image.mimeType })),
+			];
+			log(`steering prompt sid=${bridge.sessionId}`);
+			sendPrompt(bridge, steering, true);
+		}
+		flushBufferedUpdates(bridge);
+		const phase = await awaitBridgePhase(bridge);
+		settlePhase(bridge, phase, writer, message, context);
+		return true;
+	};
+
+	const startTurn = async (turn: Turn, transport: AcpTransport, sessionId: string, prompt: AcpPromptBlock[]): Promise<void> => {
+		const { writer, message, context, model, streamOptions } = turn;
+		message.responseId = `${SESSION_RESPONSE_PREFIX}${sessionId}`;
+		writer.ensureStarted();
+
+		const bridge: ActiveBridge = {
+			transport,
+			sessionId,
+			model,
+			promptController: new AbortController(),
+			promptGeneration: 0,
+			writer,
+			onRawUpdate: rawListener(turn),
+			detachSignal: null,
+			bufferedUpdates: [],
+			pendingParks: [],
+			awaitingResults: new Map(),
+			pendingMcpParks: [],
+			awaitingMcpResults: new Map(),
+			parkBatchTimer: null,
+			phaseResolve: null,
+			terminalOutcome: null,
+			latestUsageUpdate: null,
+			stepCount: 1,
+			aborted: false,
+			finishedTools: new Map(),
+			toolWaiters: new Map(),
+			warningFilter: new WarningLineFilter(),
+		};
+		activeBridge = bridge;
+		transport.setUpdateListener(sessionId, (update, raw) => {
+			bridge.onRawUpdate?.(raw);
+			routeUpdate(bridge, update);
+		});
+		attachSignalToBridge(bridge, streamOptions?.signal);
+		const phasePromise = awaitBridgePhase(bridge);
+		sendPrompt(bridge, prompt, false);
+		const phase = await phasePromise;
+		settlePhase(bridge, phase, writer, message, context);
+	};
+
+	const runApprovedTool = async (toolCallId: string, signal: AbortSignal | undefined): Promise<ApprovedToolResult> => {
+		const bridge = activeBridge;
+		const park = bridge?.awaitingResults.get(toolCallId);
+		if (!bridge || !park || park.answered) {
+			return { text: "Agy is no longer waiting for this tool call.", isError: true };
+		}
+		park.answer({ decision: "auto_approve" });
+		if (park.subagent) return { text: "Approved. Pi cannot see the output of Agy subagent tool calls.", isError: false };
+		const finished = bridge.finishedTools.get(toolCallId);
+		if (finished) return renderToolUpdate(finished);
+		const update = await new Promise<ToolUpdate | undefined>((resolvePromise) => {
+			const waiters = bridge.toolWaiters.get(toolCallId) ?? [];
+			const onAbort = () => resolvePromise(undefined);
+			signal?.addEventListener("abort", onAbort, { once: true });
+			waiters.push((value) => {
+				signal?.removeEventListener("abort", onAbort);
+				resolvePromise(value);
+			});
+			bridge.toolWaiters.set(toolCallId, waiters);
+		});
+		if (signal?.aborted) return { text: "Aborted while Agy ran this tool call.", isError: true };
+		return renderToolUpdate(update);
+	};
+
+	return {
+		gate,
+		allowPiGatePermission,
+		handleAgyPermission,
+		ensureMcpServers,
+		resumeParkedTurn,
+		startTurn,
+		abandonParkedTurn,
+		runApprovedTool,
+		async dispose(): Promise<void> {
+			mcpServer?.setParkHandler(undefined);
+			await mcpServer?.stop();
+			mcpServer = null;
+			await gate.stop();
+		},
+	};
+}

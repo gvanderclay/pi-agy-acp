@@ -1,0 +1,299 @@
+import {
+	calculateCost,
+	type Api,
+	type Model,
+	type ModelThinkingLevel,
+	type RefreshModelsContext,
+	type ThinkingLevelMap,
+	type Usage,
+} from "@earendil-works/pi-ai";
+import type { AcpTransport } from "./acp-client.ts";
+import type { AcpChoice, AcpSessionConfig, AcpUsage } from "./acp-wire.ts";
+import { errorMessage, zeroUsage } from "./stream-writer.ts";
+
+export const AGY_PROVIDER_ID = "agy-native";
+export const AGY_API = "agy-native";
+
+const EFFORT_LEVELS = ["none", "low", "medium", "high", "xhigh", "max"] as const;
+
+function defaultContextWindow(modelId: string): number {
+	const lowered = modelId.toLowerCase();
+	if (lowered.includes("claude")) return 200_000;
+	if (lowered.includes("gpt")) return 128_000;
+	// Leave headroom before Agy compacts Gemini sessions at roughly 500k tokens.
+	return 450_000;
+}
+
+function buildThinkingLevelMap(supported: ReadonlySet<string>): ThinkingLevelMap | undefined {
+	if (supported.size === 0) return undefined;
+	return {
+		off: supported.has("none") ? "none" : null,
+		minimal: null,
+		low: supported.has("low") ? "low" : null,
+		medium: supported.has("medium") ? "medium" : null,
+		high: supported.has("high") ? "high" : null,
+		xhigh: supported.has("xhigh") ? "xhigh" : null,
+		max: supported.has("max") ? "max" : null,
+	};
+}
+
+function inferSupportedEfforts(baseId: string, variants: readonly AcpChoice[], defaultSelect?: AcpChoice[]): Set<string> {
+	const found = new Set<string>();
+	const prefix = `${baseId}-`;
+	for (const variant of variants) {
+		if (!variant.value.startsWith(prefix)) continue;
+		const suffix = variant.value.slice(prefix.length).toLowerCase();
+		if ((EFFORT_LEVELS as readonly string[]).includes(suffix)) {
+			found.add(suffix);
+		}
+	}
+	if (found.size > 0) return found;
+	// If the model appears verbatim as a variant with no effort suffix (e.g. `gpt-oss-120b-medium`,
+	// `gemini-pro-orchestrator`), it does not support configurable thought_level.
+	if (variants.some((v) => v.value === baseId)) return found;
+	// Fallback when no flattened variants list was returned: use session thought_level choices.
+	for (const choice of defaultSelect ?? []) {
+		const lower = choice.value.toLowerCase();
+		if ((EFFORT_LEVELS as readonly string[]).includes(lower)) found.add(lower);
+	}
+	return found;
+}
+
+function toPiModel(
+	id: string,
+	name: string,
+	thinkingMap: ThinkingLevelMap | undefined,
+	contextWindow?: number,
+): Model<typeof AGY_API> {
+	return {
+		id,
+		name,
+		api: AGY_API,
+		provider: AGY_PROVIDER_ID,
+		baseUrl: `acp://${AGY_PROVIDER_ID}`,
+		reasoning: thinkingMap !== undefined,
+		...(thinkingMap ? { thinkingLevelMap: thinkingMap } : {}),
+		input: ["text", "image"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: contextWindow ?? defaultContextWindow(id),
+		maxTokens: 65_536,
+	};
+}
+
+/** Converts an `agy acp` `session/new` config snapshot into Pi `Model` records. */
+export function modelsFromSessionConfig(config: AcpSessionConfig, contextWindow?: number): Model<typeof AGY_API>[] {
+	const choices = config.model?.choices ?? [];
+	const variants = config.availableModelVariants;
+	const defaultThoughtChoices = config.thoughtLevel?.choices;
+	return choices.map((choice) => {
+		const supported = inferSupportedEfforts(choice.value, variants, defaultThoughtChoices);
+		const thinkingMap = buildThinkingLevelMap(supported);
+		return toPiModel(choice.value, choice.name, thinkingMap, contextWindow);
+	});
+}
+
+const STANDARD_THINKING = buildThinkingLevelMap(new Set(["low", "medium", "high"]));
+const EXTENDED_THINKING = buildThinkingLevelMap(new Set(["low", "medium", "high", "xhigh"]));
+
+export const BASELINE_MODELS: readonly Model<typeof AGY_API>[] = [
+	toPiModel("gemini-4-neon", "Gemini 4 Neon", EXTENDED_THINKING),
+	toPiModel("gemini-4-carbon", "Gemini 4 Carbon", STANDARD_THINKING),
+	toPiModel("gemini-4-hydrogen", "Gemini 4 Hydrogen", EXTENDED_THINKING),
+	toPiModel("claude-opus-5-5", "Claude Opus 5.5", STANDARD_THINKING),
+	toPiModel("claude-sonnet-5-5", "Claude Sonnet 5.5", STANDARD_THINKING),
+];
+
+export function createModelCatalog(
+	contextWindow: number | undefined,
+	checkAvailable: () => boolean,
+	probe: (signal: AbortSignal) => Promise<AcpSessionConfig>,
+	log: (message: string) => void,
+) {
+	const withContextWindow = (model: Model<typeof AGY_API>): Model<typeof AGY_API> => ({
+		...model,
+		contextWindow: contextWindow ?? defaultContextWindow(model.id),
+	});
+	let models = BASELINE_MODELS.map(withContextWindow);
+
+	const refreshModels = async (context: RefreshModelsContext): Promise<void> => {
+		const storedModels = (context.stored?.models ?? []).filter(
+			(m): m is Model<typeof AGY_API> => m.provider === AGY_PROVIDER_ID && m.api === AGY_API,
+		);
+		if (storedModels.length > 0) {
+			await context.publish({
+				update: () => {
+					models = storedModels.map(withContextWindow);
+				},
+			});
+		}
+
+		if (!context.allowNetwork || context.signal.aborted || !checkAvailable()) return;
+
+		try {
+			const discovered = modelsFromSessionConfig(await probe(context.signal), contextWindow);
+			if (discovered.length > 0) {
+				await context.publish({
+					persist: { models: discovered, checkedAt: Date.now() },
+					update: () => {
+						models = discovered;
+					},
+				});
+			}
+		} catch (error) {
+			log(`model discovery failed: ${errorMessage(error)}`);
+		}
+	};
+
+	return { getModels: () => models, refreshModels };
+}
+
+/**
+ * Maps `agy acp` turn usage to Pi's `Usage` shape.
+ *
+ * When a single ACP `session/prompt` spans multiple internal tool-call steps,
+ * `result.usage` is cumulative across all steps while `latestUsageUpdate.used`
+ * reflects the actual final context window occupancy. Scaling `input`/`cacheRead`
+ * proportionally to `latestUsageUpdate.used` preserves the exact cache-hit ratio
+ * while preventing Pi's context-window meter and auto-compaction from over-counting.
+ */
+export function normalizeTurnUsage(
+	model: Model<Api>,
+	raw: AcpUsage | undefined,
+	latestUsageUpdate: { used: number; size: number } | null,
+	_stepCount?: number,
+): Usage {
+	if (!raw) return zeroUsage();
+
+	let input = Math.max(0, raw.inputTokens);
+	let cacheRead = Math.max(0, raw.cachedReadTokens);
+	let cacheWrite = Math.max(0, raw.cachedWriteTokens);
+	const output = Math.max(0, raw.outputTokens);
+	const reasoning = raw.thoughtTokens > 0 ? Math.min(raw.thoughtTokens, output || raw.thoughtTokens) : undefined;
+
+	if (latestUsageUpdate && latestUsageUpdate.used > 0) {
+		const rawPromptTotal = input + cacheRead + cacheWrite;
+		const targetContext = Math.max(0, latestUsageUpdate.used - output);
+		if (rawPromptTotal > targetContext * 1.2 && rawPromptTotal > 0) {
+			const ratio = targetContext / rawPromptTotal;
+			input = Math.round(input * ratio);
+			cacheRead = Math.round(cacheRead * ratio);
+			cacheWrite = Math.round(cacheWrite * ratio);
+		}
+	}
+
+	const totalTokens = input + output + cacheRead + cacheWrite;
+	const usage: Usage = {
+		input,
+		output,
+		cacheRead,
+		cacheWrite,
+		...(reasoning !== undefined ? { reasoning } : {}),
+		totalTokens,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+	};
+	usage.cost = calculateCost(model, usage);
+	return usage;
+}
+
+function pickThoughtLevel(
+	model: Model<Api>,
+	thoughtConfig: AcpSessionConfig["thoughtLevel"],
+	requested: ModelThinkingLevel | undefined,
+): string | undefined {
+	if (!thoughtConfig || thoughtConfig.choices.length === 0) return undefined;
+	const available = new Set(thoughtConfig.choices.map((c) => c.value.toLowerCase()));
+	const findExact = (level: string): string | undefined =>
+		thoughtConfig.choices.find((c) => c.value.toLowerCase() === level.toLowerCase())?.value;
+
+	const level = requested ?? "off";
+	const mapped = model.thinkingLevelMap?.[level];
+	if (typeof mapped === "string") {
+		const match = findExact(mapped);
+		if (match) return match;
+	}
+	const direct = findExact(level);
+	if (direct) return direct;
+
+	// If Pi passed `off` (`undefined`) or an unsupported tier, pick the lowest available effort.
+	for (const fallback of ["low", "medium", "high"]) {
+		if (available.has(fallback)) return findExact(fallback);
+	}
+	return undefined;
+}
+
+/**
+ * Resolves the `model` config value `agy acp` expects for a Pi model.
+ * Depending on account/CLI version, `agy` advertises either bare IDs with a
+ * separate `thought_level` select or effort-suffixed IDs such as
+ * `gemini-4-hydrogen-high`.
+ */
+export function resolveAgyModelValue(
+	model: Model<Api>,
+	reasoning: ModelThinkingLevel | undefined,
+	choices: readonly AcpChoice[],
+): { value: string; pinsEffort: boolean } | undefined {
+	if (choices.some((c) => c.value === model.id)) {
+		return { value: model.id, pinsEffort: false };
+	}
+	const mapped = model.thinkingLevelMap?.[reasoning ?? "off"];
+	const candidates = [
+		typeof mapped === "string" ? mapped : undefined,
+		reasoning,
+		"medium",
+		"high",
+		"low",
+	].filter((level, index, all): level is string => typeof level === "string" && all.indexOf(level) === index);
+	for (const level of candidates) {
+		const suffixed = `${model.id}-${level}`;
+		const match = choices.find((c) => c.value.toLowerCase() === suffixed.toLowerCase());
+		if (match) return { value: match.value, pinsEffort: true };
+	}
+	return undefined;
+}
+
+export async function applySessionModelAndThinking(
+	transport: AcpTransport,
+	sessionId: string,
+	model: Model<Api>,
+	reasoning: ModelThinkingLevel | undefined,
+	force: boolean,
+	lastModelId: string | undefined,
+	lastThoughtLevel: string | undefined,
+	signal?: AbortSignal,
+): Promise<{ modelId: string | undefined; thoughtLevel: string | undefined }> {
+	let config = transport.sessionConfig(sessionId);
+	let appliedModel = lastModelId;
+	let appliedThought = lastThoughtLevel;
+	let pinsEffort = false;
+
+	const modelSelect = config?.model;
+	if (modelSelect?.configId) {
+		const resolved = resolveAgyModelValue(model, reasoning, modelSelect.choices);
+		if (!resolved) {
+			const offered = modelSelect.choices.map((c) => c.value).join(", ");
+			throw new Error(`agy acp does not offer model '${model.id}'. Available: ${offered || "none"}.`);
+		}
+		pinsEffort = resolved.pinsEffort;
+		if (force || modelSelect.currentValue !== resolved.value || appliedModel !== resolved.value) {
+			config = await transport.setConfigOption(sessionId, modelSelect.configId, resolved.value, signal);
+			appliedModel = resolved.value;
+		}
+	}
+
+	if (pinsEffort) {
+		return { modelId: appliedModel, thoughtLevel: undefined };
+	}
+
+	const thoughtSelect = config?.thoughtLevel;
+	const wantedThought = pickThoughtLevel(model, thoughtSelect, reasoning);
+	if (
+		thoughtSelect?.configId &&
+		wantedThought !== undefined &&
+		(force || thoughtSelect.currentValue !== wantedThought || appliedThought !== wantedThought)
+	) {
+		await transport.setConfigOption(sessionId, thoughtSelect.configId, wantedThought, signal);
+		appliedThought = wantedThought;
+	}
+
+	return { modelId: appliedModel, thoughtLevel: appliedThought };
+}

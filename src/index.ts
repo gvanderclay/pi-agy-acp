@@ -106,6 +106,11 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 		mcpToolPatterns: config.mcpTools,
 		permissions: config.permissions,
 		sandbox: config.sandbox,
+		processPerSession: config.processPerSession,
+		mcpPreDetachMs: config.mcpPreDetachMs,
+		mcpProgressIntervalMs: config.mcpProgressIntervalMs,
+		agyMode: config.agyMode,
+		contextWindow: config.contextWindow,
 		onPermissionRequest: promptAgyPermission,
 		getAvailableTools: () => {
 			const active = new Set(pi.getActiveTools());

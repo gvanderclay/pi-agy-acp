@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import {
 	createInitialSystemMessage,
@@ -21,6 +24,7 @@ import { GATE_URL_ENV, type HookToolCall } from "../src/hook-gate.ts";
 import {
 	agyRoleInstructions,
 	approvalToolCall,
+	BASELINE_MODELS,
 	createAgyNativeProvider,
 	modelsFromSessionConfig,
 	normalizeTurnUsage,
@@ -111,6 +115,12 @@ class MockAcpTransport implements AcpTransport {
 
 	sessionConfig(sessionId: string) {
 		return this.configs.get(sessionId);
+	}
+
+	async setMode(sessionId: string, modeId: string) {
+		const config = this.configs.get(sessionId)!;
+		config.mode = { configId: "mode", currentValue: modeId, choices: [] };
+		return config;
 	}
 
 	async setConfigOption(sessionId: string, configId: string, value: string) {
@@ -212,7 +222,8 @@ test("modelsFromSessionConfig maps per-model thinking levels and context windows
 
 	assert.equal(byId.get("gemini-4-neon")?.reasoning, true);
 	assert.equal(byId.get("gemini-4-neon")?.thinkingLevelMap?.xhigh, "xhigh");
-	assert.equal(byId.get("gemini-4-neon")?.contextWindow, 1_048_576);
+	assert.equal(byId.get("gemini-4-neon")?.contextWindow, 450_000);
+	assert.equal(byId.get("gemini-4-neon")?.thinkingLevelMap?.off, null);
 
 	assert.equal(byId.get("claude-opus-5-5")?.reasoning, true);
 	assert.equal(byId.get("claude-opus-5-5")?.thinkingLevelMap?.xhigh, null);
@@ -221,6 +232,51 @@ test("modelsFromSessionConfig maps per-model thinking levels and context windows
 	assert.equal(byId.get("gpt-oss-120b-medium")?.reasoning, false);
 	assert.equal(byId.get("gpt-oss-120b-medium")?.thinkingLevelMap, undefined);
 	assert.equal(byId.get("gpt-oss-120b-medium")?.contextWindow, 128_000);
+});
+
+test("the offline roster contains only active baseline models", () => {
+	assert.deepEqual(BASELINE_MODELS.map((model) => model.id).sort(), [
+		"claude-opus-5-5", "claude-sonnet-5-5", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-4-neon",
+	]);
+	assert.equal(BASELINE_MODELS.find((model) => model.id === "gemini-4-neon")?.contextWindow, 450_000);
+});
+
+test("contextWindow overrides baseline, cached, and newly discovered models", async (t) => {
+	const { handle, model } = setup({ contextWindow: 320_000 });
+	t.after(() => handle.dispose());
+	assert.equal(model.contextWindow, 320_000);
+	const { provider } = handle;
+	assert.ok(provider.refreshModels);
+	for (const allowNetwork of [false, true]) {
+		await provider.refreshModels({
+			stored: { models: [{ ...model, contextWindow: 1_048_576 }] },
+			allowNetwork,
+			signal: new AbortController().signal,
+			publish: async ({ update }) => {
+				update?.();
+				return true;
+			},
+		});
+		assert.equal(provider.getModels().length, allowNetwork ? 4 : 1);
+		assert.equal(provider.getModels().find((entry) => entry.id === model.id)?.contextWindow, 320_000);
+	}
+});
+
+test("an advertised none effort enables Pi's off level", () => {
+	const config = makeMockConfig();
+	config.availableModelVariants.push({ value: "gemini-4-neon-none", name: "Neon None", description: undefined });
+	const models = modelsFromSessionConfig(config);
+	assert.equal(models.find((model) => model.id === "gemini-4-neon")?.thinkingLevelMap?.off, "none");
+});
+
+test("usage is scaled even when Agy runs tools without Pi approval steps", () => {
+	for (const steps of [0, 1]) {
+		const usage = normalizeTurnUsage(BASELINE_MODELS[0], { ...USAGE, inputTokens: 40_000, cachedReadTokens: 60_000 },
+			{ used: 10_020, size: 450_000 }, steps);
+		assert.equal(usage.input, 4_000);
+		assert.equal(usage.cacheRead, 6_000);
+		assert.equal(usage.totalTokens, 10_020);
+	}
 });
 
 test("normalizeTurnUsage scales multi-step cumulative usage to final context occupancy while preserving cache ratio", () => {
@@ -479,9 +535,10 @@ test("a branch that dropped Agy's last reply starts a fresh Agy session with the
 	}
 });
 
-test("the Pi session's role instructions are appended to Agy's prompt when its session starts or resumes", async () => {
-	const fresh = setup({ getSystemPromptAppend: () => "ROLE" });
+test("role instructions and configured Agy mode apply to new and resumed sessions", async () => {
+	const fresh = setup({ getSystemPromptAppend: () => "ROLE", agyMode: "plan" });
 	const resumed = setup({
+		agyMode: "accept-edits",
 		getSystemPromptAppend: () => "ROLE",
 		getSessionView: () => ({ branchMark: { acpSessionId: "old-acp", timestamp: 10 }, latestTimestamp: () => 10, retired: new Set() }),
 	});
@@ -491,10 +548,26 @@ test("the Pi session's role instructions are appended to Agy's prompt when its s
 		const earlier: AssistantMessage = { role: "assistant", content: [{ type: "text", text: "old" }], api: "agy-native", provider: "agy-native", model: "gemini-4-neon", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "stop", timestamp: 10 };
 		await resumed.send([user("hello", 1), earlier, user("still there?", 11)]);
 		assert.deepEqual(resumed.transport.resumedSessions.map((s) => s.systemPromptAppend), ["ROLE"]);
+		assert.equal(fresh.transport.sessionConfig("acp-1")?.mode?.currentValue, "plan");
+		assert.equal(resumed.transport.sessionConfig("old-acp")?.mode?.currentValue, "accept-edits");
 	} finally {
 		await fresh.handle.dispose();
 		await resumed.handle.dispose();
 	}
+});
+
+test("a failed mode change cannot leave a resumed session running in the wrong mode", async (t) => {
+	const { transport, send, handle } = setup({
+		agyMode: "plan",
+		getSessionView: () => ({ branchMark: { acpSessionId: "old-acp", timestamp: 10 }, latestTimestamp: () => 10, retired: new Set() }),
+	});
+	t.after(() => handle.dispose());
+	transport.setMode = async () => { throw new Error("mode unavailable"); };
+	for (const text of ["plan", "retry"]) {
+		const reply = await send([user(text, 11)]);
+		assert.equal(reply.errorMessage, "mode unavailable");
+	}
+	assert.equal(transport.prompts.length, 0);
 });
 
 test("Agy gets the appended system prompt and Squire's delegate section, not the rest of Pi's prompt", () => {
@@ -705,6 +778,83 @@ test("a rewind or fork resumes a native SQLite fork when available, and falls ba
 		assert.equal(notices.length, 1);
 	} finally {
 		await handle.dispose();
+	}
+});
+
+test("provider passes processPerSession and elicitation responses to the ACP subprocess", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-agy-provider-"));
+	const binaryPath = join(dir, "fake-agy.mjs");
+	writeFileSync(binaryPath, `#!/usr/bin/env node
+import { createInterface } from "node:readline";
+const send = (message) => console.log(JSON.stringify({ jsonrpc: "2.0", ...message }));
+let promptId;
+for await (const line of createInterface({ input: process.stdin })) {
+	const { id, method, result } = JSON.parse(line);
+	if (method === "initialize") send({ id, result: { protocolVersion: 1, agentCapabilities: {} } });
+	else if (method === "session/new") send({ id, result: { sessionId: "fake", configOptions: [] } });
+	else if (method === "session/prompt") {
+		promptId = id;
+		send({ id: 99, method: "elicitation/create", params: { sessionId: "fake", message: "Continue?" } });
+	} else if (id === 99) {
+		const text = JSON.stringify({ worker: process.argv.includes("--process-per-session"), action: result.action });
+		send({ method: "session/update", params: { sessionId: "fake", update: {
+			sessionUpdate: "agent_message_chunk", content: { type: "text", text }
+		} } });
+		send({ id: promptId, result: { stopReason: "end_turn" } });
+	} else send({ id, result: {} });
+}
+`, { mode: 0o755 });
+	const handle = createAgyNativeProvider({
+		cacheDir: dir, geminiDir: dir, binaryPath, processPerSession: false,
+		permissions: "agy", uninstallGate: () => {},
+		onElicitationRequest: (request) => ({ action: request.message === "Continue?" ? "accept" : "decline" }),
+	});
+	t.after(async () => {
+		await handle.dispose();
+		rmSync(dir, { recursive: true, force: true });
+	});
+	handle.syncSession({ piSessionId: "pi-1", cwd: dir });
+	const reply = await handle.provider.streamSimple(BASELINE_MODELS[0], makeContext([user("hi", 1)]), live(handle)).result();
+	assert.equal(reply.stopReason, "stop", reply.errorMessage);
+	assert.deepEqual(JSON.parse(textOf(reply)), { worker: false, action: "accept" });
+});
+
+test("provider MCP timers emit progress and detach a slow projected tool", async (t) => {
+	const { transport, send, handle } = setup({
+		mcpToolPatterns: ["delegate"],
+		getAvailableTools: () => [{ name: "delegate", description: "Delegate", parameters: { type: "object", properties: {} } }],
+		mcpProgressIntervalMs: 20,
+		mcpPreDetachMs: 200,
+	});
+	t.after(() => handle.dispose());
+	const started = deferred<void>();
+	const finished = deferred<void>();
+	transport.promptImpl = async () => {
+		started.resolve();
+		await finished.promise;
+		return { stopReason: "end_turn", usage: USAGE };
+	};
+	const parked = send([user("delegate", 1)]);
+	await started.promise;
+	const mcp = transport.createdSessions[0].mcpServers?.[0];
+	assert.ok(mcp);
+	const headers = { "content-type": "application/json", [mcp.headers[0].name]: mcp.headers[0].value };
+	const signal = AbortSignal.timeout(3_000);
+	const events = await fetch(mcp.url, { headers, signal });
+	const reader = events.body!.getReader();
+	try {
+		const call = fetch(mcp.url, {
+			method: "POST", headers, signal,
+			body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call",
+				params: { name: "delegate", arguments: {}, _meta: { progressToken: "pending" } } }),
+		});
+		assert.equal((await parked).stopReason, "toolUse");
+		const [progress, response] = await Promise.all([reader.read(), call]);
+		assert.match(new TextDecoder().decode(progress.value), /notifications\/progress/);
+		assert.match(await response.text(), /synchronous MCP window \(200ms\)/);
+	} finally {
+		finished.resolve();
+		await reader.cancel();
 	}
 });
 
