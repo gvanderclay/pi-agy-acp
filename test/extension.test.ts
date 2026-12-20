@@ -5,7 +5,6 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
 import { promisify } from "node:util";
-import { AGY_TOOL_NAMES } from "../src/provider.ts";
 
 const root = resolve(import.meta.dirname, "..");
 
@@ -13,6 +12,7 @@ test("a session on another model is never sent the Agy approval tools, even when
 	const dir = mkdtempSync(join(tmpdir(), "pi-agy-extension-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const out = join(dir, "tools.jsonl");
+	const approvalTools = ["agy_command", "agy_edit", "agy_search_web", "agy_invoke_subagent", "agy_send_message", "agy_tool"];
 	const run = promisify(execFile)(
 		join(root, "node_modules/.bin/pi"),
 		[
@@ -20,10 +20,10 @@ test("a session on another model is never sent the Agy approval tools, even when
 			"-e", join(root, "src/index.ts"),
 			"-e", join(root, "test/fixtures/fake-model.ts"),
 			"--model", "fake/model",
-			"--tools", ["read", "late_tool", ...AGY_TOOL_NAMES].join(","),
+			"--tools", ["read", "late_tool", ...approvalTools].join(","),
 			"hi",
 		],
-		{ cwd: dir, env: { ...process.env, PI_CODING_AGENT_DIR: join(dir, "agent"), FAKE_MODEL_TOOLS_OUT: out, PI_AGY_ACP_BIN: process.execPath, PI_OFFLINE: "1" } },
+		{ cwd: dir, env: { PATH: process.env.PATH, HOME: dir, PI_CODING_AGENT_DIR: join(dir, "agent"), FAKE_MODEL_TOOLS_OUT: out, PI_AGY_ACP_BIN: process.execPath, PI_OFFLINE: "1" } },
 	);
 	// Print mode reads a piped stdin before it starts.
 	run.child.stdin?.end();
@@ -37,6 +37,7 @@ import { writeFileSync } from "node:fs";
 
 let buffer = "";
 let mcpServer;
+const form = Promise.withResolvers();
 const logPath = process.env.FAKE_AGY_MCP_OUT;
 
 function send(message) {
@@ -77,7 +78,14 @@ async function handle(message) {
 		});
 		return;
 	}
+	if (message.id === 9001 && !message.method) {
+		form.resolve(message.result);
+		return;
+	}
 	if (message.method === "session/prompt") {
+		send({ jsonrpc: "2.0", id: 9001, method: "elicitation/create", params: {
+			mode: "form", message: "Choose a name", requestedSchema: { type: "object", properties: { name: { type: "string" } } },
+		} });
 		const headers = { "content-type": "application/json" };
 		for (const header of mcpServer?.headers ?? []) headers[header.name] = header.value;
 		const listRes = await fetch(mcpServer.url, {
@@ -103,7 +111,7 @@ async function handle(message) {
 				id: "headless", name: "run_command", args: { CommandLine: "echo test" }
 			} }),
 		});
-		writeFileSync(logPath, JSON.stringify({ listJson, callJson, decision: (await gate.json()).decision, prompt: message.params.prompt }));
+		writeFileSync(logPath, JSON.stringify({ listJson, callJson, form: await form.promise, decision: (await gate.json()).decision, prompt: message.params.prompt }));
 		const text = callJson?.result?.content?.[0]?.text ?? "missing";
 		send({
 			jsonrpc: "2.0",
@@ -178,7 +186,7 @@ export default function (pi) {
 		"-p", "--no-session", "--no-extensions", "--no-skills", "--no-context-files",
 		"-e", join(root, "src/index.ts"), "-e", join(root, "test/fixtures/fake-model.ts"),
 		"-e", probe, "--model", "fake/model", "hello",
-	], { cwd: dir, env: { ...process.env, PI_CODING_AGENT_DIR: dir, PI_AGY_ACP_BIN: process.execPath,
+	], { cwd: dir, env: { PATH: process.env.PATH, HOME: dir, PI_CODING_AGENT_DIR: dir, PI_AGY_ACP_BIN: process.execPath,
 		FAKE_MODEL_TOOLS_OUT: join(dir, "tools"), PI_OFFLINE: "1" } });
 	run.child.stdin?.end();
 	await run;
@@ -262,7 +270,8 @@ async function checkHeadlessGate(t: TestContext, readiness: string) {
 		{
 			cwd: dir,
 			env: {
-				...process.env,
+				PATH: process.env.PATH,
+				HOME: dir,
 				PI_CODING_AGENT_DIR: agentDir,
 				PI_AGY_ACP_BIN: fakeAgy,
 				FAKE_AGY_MCP_OUT: mcpOut,
@@ -276,6 +285,7 @@ async function checkHeadlessGate(t: TestContext, readiness: string) {
 	const recorded = JSON.parse(readFileSync(mcpOut, "utf8")) as {
 		prompt: Array<{ type: string; text: string }>;
 		decision: string;
+		form: unknown;
 		listJson: { result: { tools: Array<{ name: string }> } };
 		callJson: { result: { content: Array<{ type: string; text: string }>; isError?: boolean } };
 	};
@@ -283,6 +293,7 @@ async function checkHeadlessGate(t: TestContext, readiness: string) {
 		recorded.listJson.result.tools.map((tool) => tool.name),
 		["deferred_lookup"],
 	);
+	assert.deepEqual(recorded.form, { action: "cancel" });
 	assert.equal(recorded.decision, readiness === "current" ? "auto_approve" : "deny");
 	assert.deepEqual(recorded.prompt.map((block) => block.text), ["/new mail", "look up alpha"]);
 	assert.equal(recorded.callJson.result.isError, undefined);

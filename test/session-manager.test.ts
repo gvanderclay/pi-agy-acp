@@ -234,5 +234,8 @@ test("approved tools retain output across partial in-progress and completion fra
 		return { stopReason: "end_turn", usage: undefined };
 	};
 	assert.equal((await turn()).stopReason, "toolUse");
-	assert.deepEqual(await bridge.runApprovedTool("call", undefined), { text: "hi", isError: false });
+	assert.deepEqual(await bridge.runApprovedTool("call", undefined), {
+		text: "hi", isError: false,
+		details: { command: "echo hi", output: "hi" },
+	});
 });

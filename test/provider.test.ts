@@ -349,7 +349,10 @@ test("an allowed Agy command runs and its output becomes the Pi tool result", as
 		assert.deepEqual(call.arguments, { command: "echo hi", cwd: "/work" });
 
 		const output = await handle.runApprovedTool(call.id, undefined);
-		assert.deepEqual(output, { text: "hi\n", isError: false });
+		assert.deepEqual(output, {
+			text: "hi\n", isError: false,
+			details: { command: "echo hi", output: "hi\n", exitCode: 0 },
+		});
 		assert.deepEqual(decisions, [{ decision: "auto_approve" }]);
 		assert.equal(transport.allowPermission("tc-1"), true);
 		assert.equal(transport.allowPermission("tc-other"), false);
