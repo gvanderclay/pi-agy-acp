@@ -13,7 +13,10 @@ import {
 	RPC_METHOD_NOT_FOUND,
 	isRecord,
 	parseConfigOptionUpdate,
+	parseElicitationRequest,
+	parseForkSessionResult,
 	parseInitializeResult,
+	parseListSessionsResult,
 	parseNewSessionResult,
 	parsePermissionRequest,
 	parsePromptResult,
@@ -21,11 +24,15 @@ import {
 	parseSessionConfig,
 	parseSessionUpdate,
 	permissionOutcome,
+	elicitationOutcome,
 	type AcpAgentInfo,
+	type AcpElicitationRequest,
+	type AcpElicitationResponse,
 	type AcpPermissionRequest,
 	type AcpPromptBlock,
 	type AcpPromptResult,
 	type AcpSessionConfig,
+	type AcpSessionSummary,
 	type AcpSessionUpdate,
 	type RpcId,
 } from "./acp-wire.ts";
@@ -63,6 +70,19 @@ export interface AcpSessionResumeOptions extends AcpSessionStartOptions {
 	sessionId: string;
 }
 
+export interface AcpSessionForkOptions extends AcpSessionResumeOptions {
+	/** Message from an earlier turn to fork after; branches after the turn containing it. */
+	messageId?: string;
+}
+
+function forkSessionMeta(options: AcpSessionForkOptions): { _meta?: Record<string, unknown> } {
+	const append = options.systemPromptAppend?.trim();
+	const meta: Record<string, unknown> = {};
+	if (append) meta.antigravity = { systemPrompt: { append } };
+	if (options.messageId) meta.jetbrains = { air: { fork: { messageId: options.messageId } } };
+	return Object.keys(meta).length > 0 ? { _meta: meta } : {};
+}
+
 export interface AcpPromptCall {
 	sessionId: string;
 	prompt: AcpPromptBlock[];
@@ -78,9 +98,14 @@ export interface AcpTransport {
 	ensureReady(signal?: AbortSignal): Promise<AcpAgentInfo>;
 	createSession(options: AcpSessionStartOptions): Promise<{ sessionId: string; config: AcpSessionConfig }>;
 	resumeSession(options: AcpSessionResumeOptions): Promise<{ sessionId: string; config: AcpSessionConfig }>;
+	forkSession?(options: AcpSessionForkOptions): Promise<{ sessionId: string; config: AcpSessionConfig }>;
+	listSessions?(options?: { cwd?: string; signal?: AbortSignal }): Promise<AcpSessionSummary[]>;
+	loadSession?(options: AcpSessionResumeOptions): Promise<{ sessionId: string; config: AcpSessionConfig }>;
 	closeSession(sessionId: string): Promise<void>;
 	sessionConfig(sessionId: string): AcpSessionConfig | undefined;
 	setConfigOption(sessionId: string, configId: string, value: string, signal?: AbortSignal): Promise<AcpSessionConfig>;
+	setMode?(sessionId: string, modeId: string, signal?: AbortSignal): Promise<AcpSessionConfig>;
+	agentInfo?(): AcpAgentInfo | undefined;
 	/** Routes `session/update` notifications for one session; `undefined` removes the listener. */
 	setUpdateListener(sessionId: string, listener: AcpUpdateListener | undefined): void;
 	prompt(request: AcpPromptCall): Promise<AcpPromptResult>;
@@ -104,10 +129,14 @@ export interface AgyAcpClientOptions {
 	geminiDir?: string;
 	/** Pass `--sandbox` to `agy acp` to run terminal commands inside Agy's OS sandbox. */
 	sandbox?: boolean;
+	/** Pass `--process-per-session` to `agy acp` so each session runs in its own worker process (default true). */
+	processPerSession?: boolean;
 	/** Added to the environment `agy acp` and its hooks inherit. */
 	env?: Record<string, string>;
 	/** Decides Agy's `session/request_permission` requests; returns an optionId or boolean (true to allow once). */
 	onPermissionRequest?: (request: AcpPermissionRequest) => boolean | string | Promise<boolean | string>;
+	/** Answers ACP elicitation requests; omitted or failing requests cancel cleanly. */
+	onElicitationRequest?: (request: AcpElicitationRequest) => AcpElicitationResponse | Promise<AcpElicitationResponse>;
 	handshakeTimeoutMs?: number;
 	log?: (message: string) => void;
 }
@@ -227,6 +256,7 @@ export class AgyAcpClient implements AcpTransport {
 	private readonly log: (message: string) => void;
 	private conn: Connection | null = null;
 	private ready: Promise<AcpAgentInfo> | null = null;
+	private info: AcpAgentInfo | undefined;
 	private disposed = false;
 	private nextId = 1;
 	private readonly pending = new Map<RpcId, PendingRequest>();
@@ -243,6 +273,10 @@ export class AgyAcpClient implements AcpTransport {
 		if (this.disposed) return Promise.reject(new Error("AgyAcpClient was disposed"));
 		this.ready ??= this.handshake();
 		return abortable(this.ready, signal);
+	}
+
+	agentInfo(): AcpAgentInfo | undefined {
+		return this.info;
 	}
 
 	async createSession(options: AcpSessionStartOptions): Promise<{ sessionId: string; config: AcpSessionConfig }> {
@@ -277,6 +311,55 @@ export class AgyAcpClient implements AcpTransport {
 		return { sessionId: options.sessionId, config };
 	}
 
+	async forkSession(options: AcpSessionForkOptions): Promise<{ sessionId: string; config: AcpSessionConfig }> {
+		await this.ensureReady(options.signal);
+		const conn = this.requireConnection();
+		const raw = await abortable(
+			this.request(
+				"session/fork",
+				{
+					sessionId: options.sessionId,
+					cwd: options.cwd,
+					mcpServers: options.mcpServers ?? [],
+					...forkSessionMeta(options),
+				},
+				this.handshakeTimeoutMs,
+			),
+			options.signal,
+		);
+		const parsed = parseForkSessionResult(raw);
+		conn.sessions.set(parsed.sessionId, parsed.config);
+		return parsed;
+	}
+
+	async listSessions(options: { cwd?: string; signal?: AbortSignal } = {}): Promise<AcpSessionSummary[]> {
+		await this.ensureReady(options.signal);
+		const raw = await abortable(
+			this.request("session/list", options.cwd ? { cwd: options.cwd } : {}, this.handshakeTimeoutMs),
+			options.signal,
+		);
+		return parseListSessionsResult(raw);
+	}
+
+	async loadSession(options: AcpSessionResumeOptions): Promise<{ sessionId: string; config: AcpSessionConfig }> {
+		await this.ensureReady(options.signal);
+		const conn = this.requireConnection();
+		const raw = await abortable(
+			this.request(
+				"session/load",
+				{ sessionId: options.sessionId, cwd: options.cwd, mcpServers: options.mcpServers ?? [], ...systemPromptMeta(options) },
+				this.handshakeTimeoutMs,
+			),
+			options.signal,
+		);
+		const config = parseSessionConfig(raw);
+		const sessionId = isRecord(raw) && typeof raw.sessionId === "string" && raw.sessionId.length > 0
+			? raw.sessionId
+			: options.sessionId;
+		conn.sessions.set(sessionId, config);
+		return { sessionId, config };
+	}
+
 	async closeSession(sessionId: string): Promise<void> {
 		this.listeners.delete(sessionId);
 		const conn = this.conn;
@@ -306,6 +389,23 @@ export class AgyAcpClient implements AcpTransport {
 			signal,
 		);
 		const nextConfig = parseSessionConfig(raw, existing);
+		conn?.sessions.set(sessionId, nextConfig);
+		return nextConfig;
+	}
+
+	async setMode(sessionId: string, modeId: string, signal?: AbortSignal): Promise<AcpSessionConfig> {
+		await this.ensureReady(signal);
+		const conn = this.conn;
+		const existing = conn?.sessions.get(sessionId);
+		const modeConfigId = existing?.mode?.configId;
+		if (modeConfigId) return await this.setConfigOption(sessionId, modeConfigId, modeId, signal);
+		const raw = await abortable(
+			this.request("session/set_mode", { sessionId, modeId }, this.handshakeTimeoutMs),
+			signal,
+		);
+		const parsed = parseSessionConfig(raw, existing);
+		const mode = parsed.mode ?? existing?.mode ?? { configId: null, currentValue: undefined, choices: [] };
+		const nextConfig: AcpSessionConfig = { ...parsed, mode: { ...mode, currentValue: modeId } };
 		conn?.sessions.set(sessionId, nextConfig);
 		return nextConfig;
 	}
@@ -357,6 +457,7 @@ export class AgyAcpClient implements AcpTransport {
 					clientCapabilities: {
 						fs: { readTextFile: false, writeTextFile: false },
 						terminal: false,
+						...(this.options.onElicitationRequest ? { elicitation: { form: {} } } : {}),
 					},
 					clientInfo: { name: CLIENT_NAME, version: CLIENT_VERSION },
 				},
@@ -368,6 +469,7 @@ export class AgyAcpClient implements AcpTransport {
 					`agy acp speaks ACP v${info.protocolVersion}; ${CLIENT_NAME} supports v${ACP_PROTOCOL_VERSION}.`,
 				);
 			}
+			this.info = info;
 			return info;
 		} catch (error) {
 			this.close(conn, error instanceof Error ? error : new Error(String(error)));
@@ -383,6 +485,7 @@ export class AgyAcpClient implements AcpTransport {
 			);
 		}
 		const args = ["acp"];
+		if (this.options.processPerSession !== false) args.push("--process-per-session");
 		if (this.options.geminiDir) args.push("--gemini-dir", this.options.geminiDir);
 		if (this.options.sandbox) args.push("--sandbox");
 		const proc = spawn(binary, args, {
@@ -422,6 +525,7 @@ export class AgyAcpClient implements AcpTransport {
 		this.log(`closing connection: ${reason.message}`);
 		this.conn = null;
 		this.ready = null;
+		this.info = undefined;
 		this.draining = Promise.resolve();
 		for (const entry of [...this.pending.values()]) entry.reject(reason);
 		this.pending.clear();
@@ -492,6 +596,20 @@ export class AgyAcpClient implements AcpTransport {
 						const label = typeof decision === "string" ? decision : decision ? "allow" : "reject";
 						this.log(`permission request ${request.toolCallId ?? "?"} (${request.title ?? "?"}) -> ${label}`);
 						this.write({ jsonrpc: "2.0", id: message.id, result: permissionOutcome(message.params, decision) });
+					});
+				return;
+			}
+			if (message.method === "elicitation/create" || message.method === "session/elicit") {
+				const request = parseElicitationRequest(message.params);
+				const conn = this.conn;
+				void Promise.resolve()
+					.then(() => this.options.onElicitationRequest?.(request))
+					.catch(() => undefined)
+					.then((response) => {
+						if (this.conn !== conn) return;
+						const outcome = elicitationOutcome(response);
+						this.log(`elicitation request ${request.sessionId ?? request.requestId ?? "?"} -> ${outcome.action}`);
+						this.write({ jsonrpc: "2.0", id: message.id, result: outcome });
 					});
 				return;
 			}

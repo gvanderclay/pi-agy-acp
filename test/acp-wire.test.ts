@@ -1,10 +1,16 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+	elicitationOutcome,
+	parseConfigOptionUpdate,
+	parseElicitationRequest,
+	parseForkSessionResult,
 	parseInitializeResult,
+	parseListSessionsResult,
 	parseNewSessionResult,
 	parsePromptResult,
 	parseRpcMessage,
+	parseSessionConfig,
 	parseSessionUpdate,
 	permissionOutcome,
 } from "../src/acp-wire.ts";
@@ -60,8 +66,63 @@ test("parseInitializeResult extracts capabilities and systemPrompt append suppor
 	assert.equal(info.version, "1.5.17");
 	assert.equal(info.supportsResume, true);
 	assert.equal(info.supportsClose, true);
+	assert.equal(info.supportsFork, false);
+	assert.equal(info.supportsList, false);
+	assert.equal(info.supportsLoad, false);
+	assert.equal(info.supportsAdditionalDirectories, false);
 	assert.equal(info.supportsSystemPromptAppend, true);
 	assert.equal(info.authMethods.length, 1);
+});
+
+test("parseInitializeResult reads v1.6 session capabilities from camelCase and snake_case", () => {
+	const info = parseInitializeResult({
+		protocolVersion: 1,
+		agentInfo: { name: "Antigravity ACP Server", version: "1.6.1" },
+		agentCapabilities: {
+			loadSession: true,
+			sessionCapabilities: {
+				resume: {},
+				close: {},
+				load: {},
+				list: {},
+				additionalDirectories: {},
+				fork: {},
+			},
+			session_capabilities: {
+				resume: {},
+				close: {},
+				load: {},
+				list: {},
+				additionalDirectories: {},
+				fork: {},
+			},
+		},
+	});
+	assert.equal(info.version, "1.6.1");
+	assert.equal(info.supportsResume, true);
+	assert.equal(info.supportsClose, true);
+	assert.equal(info.supportsFork, true);
+	assert.equal(info.supportsList, true);
+	assert.equal(info.supportsLoad, true);
+	assert.equal(info.supportsAdditionalDirectories, true);
+
+	const snakeOnly = parseInitializeResult({
+		agentCapabilities: {
+			session_capabilities: { fork: {}, list: {}, additionalDirectories: {} },
+			load_session: true,
+		},
+	});
+	assert.equal(snakeOnly.name, "agy-acp");
+	assert.equal(snakeOnly.version, "0.0.0");
+	assert.equal(snakeOnly.supportsResume, false);
+	assert.equal(snakeOnly.supportsFork, true);
+	assert.equal(snakeOnly.supportsList, true);
+	assert.equal(snakeOnly.supportsLoad, true);
+	assert.equal(snakeOnly.supportsAdditionalDirectories, true);
+	assert.equal(snakeOnly.supportsSystemPromptAppend, false);
+
+	assert.equal(parseInitializeResult({ agentCapabilities: { session_capabilities: { load: {} } } }).supportsLoad, true);
+	assert.equal(parseInitializeResult({ agentCapabilities: { loadSession: true } }).supportsLoad, true);
 });
 
 test("parseNewSessionResult parses configOptions and flattened model variants", () => {
@@ -104,6 +165,169 @@ test("parseNewSessionResult parses configOptions and flattened model variants", 
 	assert.equal(parsed.config.availableModelVariants.length, 3);
 });
 
+test("parseSessionConfig and parseConfigOptionUpdate parse execution modes", () => {
+	const configured = parseSessionConfig({
+		configOptions: [
+			{
+				id: "mode",
+				category: "mode",
+				type: "select",
+				currentValue: "plan",
+				options: [
+					{ value: "default", name: "Default", description: "Ask before edits" },
+					{ value: "plan", name: "Plan", description: "Plan before executing" },
+				],
+			},
+		],
+		modes: {
+			currentModeId: "default",
+			availableModes: [{ id: "default", name: "Default" }],
+		},
+	});
+	assert.deepEqual(configured.mode, {
+		configId: "mode",
+		currentValue: "plan",
+		choices: [
+			{ value: "default", name: "Default", description: "Ask before edits" },
+			{ value: "plan", name: "Plan", description: "Plan before executing" },
+		],
+	});
+
+	const legacy = parseSessionConfig({
+		modes: {
+			currentModeId: "auto",
+			availableModes: [
+				{ id: "default", name: "Default" },
+				{ id: "auto", name: "Auto", description: "Approve safe commands" },
+			],
+		},
+	});
+	assert.deepEqual(legacy.mode, {
+		configId: null,
+		currentValue: "auto",
+		choices: [
+			{ value: "default", name: "Default", description: undefined },
+			{ value: "auto", name: "Auto", description: "Approve safe commands" },
+		],
+	});
+
+	const optionUpdate = parseConfigOptionUpdate({
+		sessionId: "s1",
+		update: {
+			sessionUpdate: "config_option_update",
+			configOptions: [{
+				id: "mode",
+				category: "mode",
+				type: "select",
+				currentValue: "auto",
+				options: [{ value: "auto", name: "Auto" }],
+			}],
+		},
+	}, configured);
+	assert.equal(optionUpdate?.mode?.configId, "mode");
+	assert.equal(optionUpdate?.mode?.currentValue, "auto");
+	assert.equal(optionUpdate?.mode?.choices.length, 1);
+
+	const currentMode = parseConfigOptionUpdate({
+		sessionId: "s1",
+		update: { sessionUpdate: "current_mode_update", currentModeId: "plan" },
+	}, legacy);
+	assert.equal(currentMode?.mode?.currentValue, "plan");
+	assert.equal(currentMode?.mode?.configId, null);
+	assert.deepEqual(currentMode?.mode?.choices, legacy.mode?.choices);
+	assert.equal(parseConfigOptionUpdate({
+		sessionId: "s1",
+		update: { sessionUpdate: "usage_update", used: 1, size: 2 },
+	}, configured), null);
+});
+
+test("parseForkSessionResult shares session parsing and rejects missing ids", () => {
+	const parsed = parseForkSessionResult({
+		sessionId: "fork-1",
+		configOptions: [{
+			id: "mode",
+			category: "mode",
+			type: "select",
+			currentValue: "auto",
+			options: [{ value: "auto", name: "Auto" }],
+		}],
+	});
+	assert.equal(parsed.sessionId, "fork-1");
+	assert.equal(parsed.config.mode?.configId, "mode");
+	assert.equal(parsed.config.mode?.currentValue, "auto");
+	assert.throws(() => parseForkSessionResult({}), /session\/fork did not return a sessionId/);
+	assert.throws(() => parseForkSessionResult({ sessionId: "" }), /session\/fork did not return a sessionId/);
+});
+
+test("parseListSessionsResult returns valid session summaries defensively", () => {
+	assert.deepEqual(parseListSessionsResult({
+		sessions: [
+			{ sessionId: "s1", cwd: "/work", title: "Fix bug", updatedAt: "2026-12-20T00:00:00Z" },
+			{ sessionId: "s2" },
+			{ title: "missing id" },
+			"nope",
+		],
+	}), [
+		{ sessionId: "s1", cwd: "/work", title: "Fix bug", updatedAt: "2026-12-20T00:00:00Z" },
+		{ sessionId: "s2" },
+	]);
+	assert.deepEqual(parseListSessionsResult(null), []);
+	assert.deepEqual(parseListSessionsResult({ sessions: "nope" }), []);
+	assert.deepEqual(parseListSessionsResult([{ sessionId: "s3", title: "Raw" }]), [{ sessionId: "s3", title: "Raw" }]);
+});
+
+test("parseElicitationRequest and elicitationOutcome cover form and cancel fallback", () => {
+	const requestedSchema = {
+		type: "object",
+		properties: { strategy: { type: "string", enum: ["conservative", "balanced"] } },
+		required: ["strategy"],
+	};
+	const form = parseElicitationRequest({
+		sessionId: "s1",
+		toolCallId: "tc-1",
+		mode: "form",
+		message: "Pick a strategy",
+		requestedSchema,
+	});
+	assert.deepEqual(form, {
+		sessionId: "s1",
+		toolCallId: "tc-1",
+		requestId: undefined,
+		mode: "form",
+		message: "Pick a strategy",
+		requestedSchema,
+		url: undefined,
+		elicitationId: undefined,
+	});
+	const url = parseElicitationRequest({
+		requestId: 12,
+		mode: "url",
+		elicitationId: "oauth-1",
+		url: "https://example.com/connect",
+		message: "Authorize access",
+	});
+	assert.equal(url.sessionId, undefined);
+	assert.equal(url.requestId, 12);
+	assert.equal(url.mode, "url");
+	assert.equal(url.elicitationId, "oauth-1");
+	assert.equal(url.url, "https://example.com/connect");
+
+	const malformed = parseElicitationRequest(null);
+	assert.equal(malformed.sessionId, undefined);
+	assert.equal(malformed.message, undefined);
+	assert.equal(malformed.requestedSchema, undefined);
+
+	assert.deepEqual(elicitationOutcome({ action: "accept", content: { strategy: "balanced" } }), {
+		action: "accept",
+		content: { strategy: "balanced" },
+	});
+	assert.deepEqual(elicitationOutcome({ action: "accept" }), { action: "accept" });
+	assert.deepEqual(elicitationOutcome({ action: "decline", content: { strategy: "balanced" } }), { action: "decline" });
+	assert.deepEqual(elicitationOutcome({ action: "cancel" }), { action: "cancel" });
+	assert.deepEqual(elicitationOutcome(undefined), { action: "cancel" });
+	assert.deepEqual(elicitationOutcome({ action: "bogus" as never }), { action: "cancel" });
+});
+
 test("parseSessionUpdate and parsePromptResult extract chunks, usage_update, and turn usage", () => {
 	assert.deepEqual(
 		parseSessionUpdate({
@@ -139,5 +363,44 @@ test("parseSessionUpdate and parsePromptResult extract chunks, usage_update, and
 		cachedWriteTokens: 0,
 		thoughtTokens: 20,
 		totalTokens: 950,
+	});
+});
+
+test("parseSessionUpdate parses tool_call kind/rawInput and session_info_update", () => {
+	assert.deepEqual(parseSessionUpdate({
+		sessionId: "s1",
+		update: {
+			sessionUpdate: "tool_call",
+			toolCallId: "tc-1",
+			title: "Run ls",
+			kind: "execute",
+			status: "pending",
+			rawInput: { command: "ls" },
+		},
+	}), {
+		type: "tool_call",
+		toolCallId: "tc-1",
+		title: "Run ls",
+		kind: "execute",
+		status: "pending",
+		rawInput: { command: "ls" },
+		rawOutput: undefined,
+		content: undefined,
+	});
+	assert.deepEqual(parseSessionUpdate({
+		sessionId: "s1",
+		update: { sessionUpdate: "session_info_update", title: "New title", updatedAt: "2026-12-20T01:02:03Z" },
+	}), {
+		type: "session_info_update",
+		title: "New title",
+		updatedAt: "2026-12-20T01:02:03Z",
+	});
+	assert.deepEqual(parseSessionUpdate({
+		sessionId: "s1",
+		update: { sessionUpdate: "session_info_update", title: "Only title" },
+	}), {
+		type: "session_info_update",
+		title: "Only title",
+		updatedAt: undefined,
 	});
 });

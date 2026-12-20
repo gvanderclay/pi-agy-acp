@@ -13,9 +13,21 @@ import { fingerprintProjectedTools, type ProjectedTool } from "./tools.ts";
 
 export const MCP_SERVER_NAME = "host";
 export const MCP_TOKEN_HEADER = "x-pi-agy-token";
+export const DEFAULT_PRE_DETACH_MS = 165_000;
+export const DEFAULT_PROGRESS_INTERVAL_MS = 15_000;
 const MCP_PATH = "/mcp";
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const MCP_PROTOCOL_VERSION = "2025-11-25";
+const MAX_PRE_DETACH_MS = 175_000;
+const MAX_PROGRESS_INTERVAL_MS = 60_000;
+const LOOPBACK_HOST_PATTERN = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::(\d{1,5}))?$/i;
+
+export interface McpBridgeServerOptions {
+	/** Pre-detach window ahead of Agy's 180s MCP hard timeout (default 165_000, production range 5_000..175_000, or 0 to disable). Short positive values are honored for tests. */
+	preDetachMs?: number;
+	/** SSE keepalive / progress notification interval while parks are open (default 15_000, production range 100..60_000, or 0 to disable). Short positive values are honored for tests. */
+	progressIntervalMs?: number;
+}
 
 export interface McpToolResultPayload {
 	content: (TextContent | ImageContent)[];
@@ -39,6 +51,8 @@ interface OpenPark {
 	res: ServerResponse;
 	rpcId: number | string;
 	settled: boolean;
+	progressTimer: ReturnType<typeof setInterval> | undefined;
+	preDetachTimer: ReturnType<typeof setTimeout> | undefined;
 }
 
 /** True when a `PreToolUse` hook tool name targets our own projected MCP server. */
@@ -51,6 +65,20 @@ function constantTimeEquals(a: string, b: string): boolean {
 	const bufB = Buffer.from(b);
 	if (bufA.length !== bufB.length) return false;
 	return timingSafeEqual(bufA, bufB);
+}
+
+function isLoopbackHost(host: string | undefined): boolean {
+	if (typeof host !== "string") return false;
+	const match = LOOPBACK_HOST_PATTERN.exec(host.trim());
+	if (!match) return false;
+	const port = match[1];
+	return port === undefined || Number(port) <= 65_535;
+}
+
+function resolveTimerMs(value: number | undefined, defaultMs: number, maxMs: number): number {
+	if (value === undefined || Number.isNaN(value)) return defaultMs;
+	if (value <= 0) return 0;
+	return Math.min(Math.max(Math.round(value), 1), maxMs);
 }
 
 function normalizeArgs(value: unknown): Record<string, unknown> {
@@ -84,8 +112,12 @@ export class McpBridgeServer {
 	private parkHandler: ParkMcpCallHandler | undefined;
 	private parkCancelHandler: ParkMcpCancelHandler | undefined;
 	private callSeq = 0;
+	private readonly preDetachMs: number;
+	private readonly progressIntervalMs: number;
 
-	constructor() {
+	constructor(options: McpBridgeServerOptions = {}) {
+		this.preDetachMs = resolveTimerMs(options.preDetachMs, DEFAULT_PRE_DETACH_MS, MAX_PRE_DETACH_MS);
+		this.progressIntervalMs = resolveTimerMs(options.progressIntervalMs, DEFAULT_PROGRESS_INTERVAL_MS, MAX_PROGRESS_INTERVAL_MS);
 		this.server = createServer((req, res) => {
 			void this.handleRequest(req, res);
 		});
@@ -160,19 +192,12 @@ export class McpBridgeServer {
 			this.toolsListWaiters.add(finish);
 		});
 
-		const frame = `event: message\ndata: ${JSON.stringify({
-			jsonrpc: "2.0",
-			method: "notifications/tools/list_changed",
-		})}\n\n`;
-		for (const stream of [...this.sseStreams]) {
-			if (!stream.writableEnded) {
-				try {
-					stream.write(frame);
-				} catch {
-					this.sseStreams.delete(stream);
-				}
-			}
-		}
+		this.broadcastSse(
+			`event: message\ndata: ${JSON.stringify({
+				jsonrpc: "2.0",
+				method: "notifications/tools/list_changed",
+			})}\n\n`,
+		);
 
 		await waitPromise;
 		return true;
@@ -217,6 +242,12 @@ export class McpBridgeServer {
 		// `agy` probes OAuth discovery paths without custom headers; 404 is expected.
 		if (pathname.startsWith("/.well-known/")) {
 			res.writeHead(404).end();
+			return;
+		}
+
+		if (!isLoopbackHost(req.headers.host)) {
+			res.writeHead(403, { "content-type": "application/json" });
+			res.end(JSON.stringify({ error: "Forbidden: Host header must be a loopback address" }));
 			return;
 		}
 
@@ -344,15 +375,31 @@ export class McpBridgeServer {
 		res.setTimeout(0);
 
 		const callId = `agy_mcp_${++this.callSeq}_${randomUUID().slice(0, 8)}`;
-		const open: OpenPark = { callId, res, rpcId, settled: false };
+		const open: OpenPark = {
+			callId,
+			res,
+			rpcId,
+			settled: false,
+			progressTimer: undefined,
+			preDetachTimer: undefined,
+		};
 		this.openParks.set(callId, open);
 
+		const rawMeta = isRecord(record._meta) ? record._meta : undefined;
+		const rawToken = rawMeta?.progressToken;
+		const progressToken =
+			typeof rawToken === "string" || (typeof rawToken === "number" && Number.isFinite(rawToken))
+				? rawToken
+				: undefined;
+
+		this.armParkTimers(open, projected.piName, progressToken);
+
 		res.on("close", () => {
-			if (!open.settled && !res.writableEnded) {
-				open.settled = true;
-				this.openParks.delete(callId);
-				this.parkCancelHandler?.(callId);
-			}
+			if (open.settled) return;
+			open.settled = true;
+			this.clearParkTimers(open);
+			this.openParks.delete(callId);
+			this.parkCancelHandler?.(callId);
 		});
 
 		const parked: ParkedMcpCall = {
@@ -387,9 +434,85 @@ export class McpBridgeServer {
 		}
 	}
 
+	private armParkTimers(park: OpenPark, piName: string, progressToken: string | number | undefined): void {
+		if (this.progressIntervalMs > 0) {
+			let tickCount = 0;
+			const timer = setInterval(() => {
+				if (park.settled) {
+					this.clearParkTimers(park);
+					return;
+				}
+				tickCount += 1;
+				if (progressToken !== undefined) {
+					this.broadcastSse(
+						`event: message\ndata: ${JSON.stringify({
+							jsonrpc: "2.0",
+							method: "notifications/progress",
+							params: {
+								progressToken,
+								progress: tickCount,
+								message: "Pi tool still running...",
+							},
+						})}\n\n`,
+					);
+				} else {
+					this.broadcastSse(": keepalive\n\n");
+				}
+			}, this.progressIntervalMs);
+			timer.unref();
+			park.progressTimer = timer;
+		}
+
+		if (this.preDetachMs > 0) {
+			const timer = setTimeout(() => {
+				if (park.settled) return;
+				this.finishPark(park, {
+					content: [
+						{
+							type: "text",
+							text:
+								`Pi tool ${piName} exceeded the synchronous MCP window (${this.preDetachMs}ms) and is still running. ` +
+								"Detached before Antigravity's 180s MCP timeout; do not re-invoke it blindly.",
+						},
+					],
+					isError: false,
+				});
+				this.parkCancelHandler?.(park.callId);
+			}, this.preDetachMs);
+			timer.unref();
+			park.preDetachTimer = timer;
+		}
+	}
+
+	private clearParkTimers(park: OpenPark): void {
+		if (park.progressTimer !== undefined) {
+			clearInterval(park.progressTimer);
+			park.progressTimer = undefined;
+		}
+		if (park.preDetachTimer !== undefined) {
+			clearTimeout(park.preDetachTimer);
+			park.preDetachTimer = undefined;
+		}
+	}
+
+	private broadcastSse(frame: string): void {
+		for (const stream of [...this.sseStreams]) {
+			if (stream.writableEnded || stream.destroyed) {
+				this.sseStreams.delete(stream);
+				continue;
+			}
+			try {
+				stream.write(frame);
+			} catch {
+				this.sseStreams.delete(stream);
+			}
+		}
+	}
+
 	private finishPark(park: OpenPark, result: McpToolResultPayload): void {
 		if (park.settled) return;
 		park.settled = true;
+		this.clearParkTimers(park);
 		this.openParks.delete(park.callId);
 		if (park.res.writableEnded || park.res.destroyed) return;
 		this.replyResult(park.res, park.rpcId, {
@@ -420,17 +543,24 @@ export class McpBridgeServer {
 		return new Promise<string>((resolve, reject) => {
 			const chunks: Buffer[] = [];
 			let total = 0;
+			let exceeded = false;
 			req.on("data", (chunk: Buffer) => {
+				if (exceeded) return;
 				total += chunk.length;
 				if (total > MAX_BODY_BYTES) {
+					exceeded = true;
+					chunks.length = 0;
 					reject(new Error("Request body exceeded limit"));
-					req.destroy();
 					return;
 				}
 				chunks.push(chunk);
 			});
-			req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
-			req.on("error", reject);
+			req.on("end", () => {
+				if (!exceeded) resolve(Buffer.concat(chunks).toString("utf8"));
+			});
+			req.on("error", (error) => {
+				if (!exceeded) reject(error);
+			});
 		});
 	}
 }
