@@ -482,42 +482,74 @@ test("a side request without sideRequestModel is refused without creating an Agy
 	}
 });
 
-test("turns another model answered since Agy's last reply are sent as context", async () => {
-	const { transport, send, handle } = setup();
-	try {
-		const first = user("hello", 1);
-		const reply = await send([first]);
-		const other: AssistantMessage = { ...reply, provider: "anthropic", model: "claude", responseId: undefined, content: [{ type: "text", text: "Claude answered" }], timestamp: reply.timestamp + 2 };
-		await send([first, reply, user("question for claude", reply.timestamp + 1), other, user("back to agy", reply.timestamp + 3)]);
-		assert.equal(transport.createdSessions.length, 1);
-		const sent = promptText(transport.prompts[1]);
-		assert.match(sent, /<conversation_context>[\s\S]*question for claude[\s\S]*Claude answered[\s\S]*<\/conversation_context>\nback to agy$/);
-		assert.doesNotMatch(sent, /hello/);
-	} finally {
-		await handle.dispose();
-	}
+test("a side request is refused without sending its transcript or disturbing the live session", async (t) => {
+	const { transport, send, handle, model } = setup();
+	t.after(() => handle.dispose());
+	const first = user("hello", 1);
+	const reply = await send([first]);
+	const side = await handle.provider.streamSimple(model, makeContext([first, reply, user("summarize", 5)])).result();
+	assert.equal(side.stopReason, "error");
+	assert.match(side.errorMessage ?? "", /side request/i);
+	await send([first, reply, user("next", reply.timestamp + 1)]);
+	assert.equal(transport.createdSessions.length, 1);
+	assert.deepEqual(transport.prompts.map(promptText), ["hello", "next"]);
+	assert.equal(transport.prompts[1].sessionId, "acp-1");
 });
 
-test("a branch that dropped Agy's last reply starts a fresh Agy session with the kept conversation", async () => {
-	let view: SessionView | undefined;
-	const { transport, send, handle, notices } = setup({ getSessionView: () => view });
-	try {
-		const first = user("hello", 1);
-		const reply = await send([first]);
-		const mark = { acpSessionId: "acp-1", timestamp: reply.timestamp };
-		view = { branchMark: mark, latestTimestamp: () => reply.timestamp + 100, retired: new Set() };
-		await send([first, reply, user("different path", reply.timestamp + 1)]);
-		assert.equal(transport.createdSessions.length, 2);
-		assert.equal(transport.prompts[1].sessionId, "acp-2");
-		assert.match(promptText(transport.prompts[1]), /<conversation_history>[\s\S]*hello[\s\S]*<\/conversation_history>\ndifferent path$/);
-		assert.equal(notices.length, 1);
+test("returning to Agy after another model answered does not touch the bound session", async (t) => {
+	const { transport, send, handle } = setup();
+	t.after(() => handle.dispose());
+	const first = user("hello", 1);
+	const reply = await send([first]);
+	const other: AssistantMessage = {
+		...reply, provider: "anthropic", model: "claude", responseId: undefined,
+		content: [{ type: "text", text: "Claude answered" }], timestamp: reply.timestamp + 2,
+	};
+	const result = await send([first, reply, user("question for claude", reply.timestamp + 1), other, user("back", reply.timestamp + 3)]);
+	assert.equal(result.stopReason, "error");
+	assert.match(result.errorMessage ?? "", /Another model answered after Antigravity/);
+	assert.equal(transport.createdSessions.length, 1);
+	assert.equal(transport.resumedSessions.length, 0);
+	assert.deepEqual(transport.prompts.map(promptText), ["hello"]);
+});
 
-		view = { branchMark: mark, latestTimestamp: () => reply.timestamp, retired: new Set(["acp-1"]) };
-		await send([first, reply, user("forked", reply.timestamp + 1)]);
-		assert.equal(transport.createdSessions.length, 3);
-	} finally {
-		await handle.dispose();
-	}
+test("a diverged branch without a native continuation fails instead of sending kept messages", async (t) => {
+	let view: SessionView | undefined;
+	const { transport, send, handle } = setup({ getSessionView: () => view });
+	t.after(() => handle.dispose());
+	const first = user("hello", 1);
+	const reply = await send([first]);
+	const mark = { acpSessionId: "acp-1", timestamp: reply.timestamp };
+	view = { branchMark: mark, latestTimestamp: () => reply.timestamp + 100, retired: new Set() };
+	const result = await send([first, reply, user("different path", reply.timestamp + 1)]);
+	assert.equal(result.stopReason, "error");
+	assert.match(result.errorMessage ?? "", /could not resume or fork/);
+	assert.deepEqual(transport.prompts.map(promptText), ["hello"]);
+});
+
+test("a warm session receives unseen extension messages and queued prompts exactly once", async (t) => {
+	const { transport, send, handle } = setup();
+	t.after(() => handle.dispose());
+	transport.promptImpl = async ({ sessionId }) => {
+		transport.text(sessionId, "ok");
+		return { stopReason: "end_turn", usage: USAGE };
+	};
+	const first = user("hello", 1);
+	const reply = await send([first]);
+	const messages: Message[] = [
+		first, reply,
+		{ role: "user", content: [{ type: "text", text: "Session Mail" }], timestamp: reply.timestamp + 1 },
+		user("Squire finished", reply.timestamp + 2),
+		user("follow up", reply.timestamp + 3),
+	];
+	const next = await send(messages);
+	assert.deepEqual(transport.prompts[1].prompt, [
+		{ type: "text", text: "Session Mail" },
+		{ type: "text", text: "Squire finished" },
+		{ type: "text", text: "follow up" },
+	]);
+	await send([...messages, { ...next, timestamp: reply.timestamp + 4 }, user("again", reply.timestamp + 5)]);
+	assert.deepEqual(transport.prompts.map(promptText), ["hello", "Session Mail\nSquire finished\nfollow up", "again"]);
 });
 
 test("role instructions and configured Agy mode apply to new and resumed sessions", async () => {

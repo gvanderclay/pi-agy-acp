@@ -2,95 +2,40 @@
  * Prompt rendering between Pi messages and ACP `session/prompt` content blocks.
  */
 
-import type { ImageContent, Message, TextContent, ToolResultMessage, UserMessage } from "@earendil-works/pi-ai";
+import type { ImageContent, Message, ToolResultMessage, UserMessage } from "@earendil-works/pi-ai";
 import type { AcpPromptBlock } from "./acp-wire.ts";
 
-/** Converts a Pi `UserMessage` into ACP `session/prompt` content blocks (text + images). */
-export function userMessageToPromptBlocks(message: UserMessage): AcpPromptBlock[] {
-	if (typeof message.content === "string") {
-		return message.content.trim() ? [{ type: "text", text: message.content }] : [];
-	}
+export interface PromptRenderOptions {
+	forwardSlashCommands?: boolean;
+}
+
+export function userMessageToPromptBlocks(message: UserMessage, options?: PromptRenderOptions): AcpPromptBlock[] {
+	return userMessagesToPromptBlocks([message], options);
+}
+
+export function userMessagesToPromptBlocks(
+	messages: readonly UserMessage[],
+	options?: PromptRenderOptions,
+): AcpPromptBlock[] {
 	const blocks: AcpPromptBlock[] = [];
-	for (const part of message.content) {
-		if (part.type === "text") {
-			if (part.text.length > 0) blocks.push({ type: "text", text: part.text });
-		} else if (part.type === "image") {
-			blocks.push({ type: "image", data: part.data, mimeType: part.mimeType });
+	for (const { content } of messages) {
+		if (typeof content === "string") {
+			if (content.trim()) blocks.push({ type: "text", text: content });
+			continue;
 		}
+		for (const part of content) {
+			if (part.type === "text") {
+				if (part.text.length > 0) blocks.push({ type: "text", text: part.text });
+			} else if (part.type === "image") {
+				blocks.push({ type: "image", data: part.data, mimeType: part.mimeType });
+			}
+		}
+	}
+	if (!options?.forwardSlashCommands) {
+		const first = blocks.find((block) => block.type === "text" && block.text.trim());
+		if (first?.type === "text" && first.text.startsWith("/")) first.text = "\u200b" + first.text;
 	}
 	return blocks;
-}
-
-function renderContentParts(parts: readonly (TextContent | ImageContent)[]): string {
-	const out: string[] = [];
-	let images = 0;
-	for (const part of parts) {
-		if (part.type === "text" && part.text) out.push(part.text);
-		else if (part.type === "image") images++;
-	}
-	if (images > 0) out.push(`[${images} image attachment(s)]`);
-	return out.join("\n");
-}
-
-/**
- * Renders the kept Pi conversation into ACP prompt blocks for a fresh Agy session.
- * Preserves images attached to the final user message.
- */
-export function renderTranscriptReplay(messages: readonly Message[]): AcpPromptBlock[] | null {
-	const nonSystem = messages.filter((m) => m.role !== "system");
-	const lastMsg = nonSystem.at(-1);
-	const latestUser = lastMsg?.role === "user" ? lastMsg : undefined;
-	const prior = latestUser ? nonSystem.slice(0, -1) : nonSystem;
-	return renderTranscriptPrompt(prior, latestUser, "conversation_history");
-}
-
-/** Sends the conversation messages a warm Agy session has not seen. */
-export function renderTranscriptDelta(messages: readonly Message[]): AcpPromptBlock[] | null {
-	const latestUserIndex = messages.findLastIndex((message) => message.role === "user");
-	const latestUser = messages[latestUserIndex];
-	const prior = messages.filter((_, index) => index !== latestUserIndex);
-	return renderTranscriptPrompt(prior, latestUser?.role === "user" ? latestUser : undefined, "conversation_context");
-}
-
-function renderTranscriptPrompt(
-	prior: readonly Message[],
-	latestUser: UserMessage | undefined,
-	contextTag: "conversation_history" | "conversation_context",
-): AcpPromptBlock[] | null {
-	const historyLines: string[] = [];
-
-	for (const msg of prior) {
-		if (msg.role === "user") {
-			const text = typeof msg.content === "string" ? msg.content : renderContentParts(msg.content);
-			if (text.trim()) historyLines.push(`[User]:\n${text}`);
-		} else if (msg.role === "assistant") {
-			const chunks: string[] = [];
-			for (const block of msg.content) {
-				if (block.type === "text" && block.text.trim()) {
-					chunks.push(block.text);
-				} else if (block.type === "toolCall") {
-					chunks.push(`[Tool call ${block.name}(${JSON.stringify(block.arguments)})]`);
-				}
-			}
-			if (chunks.length > 0) historyLines.push(`[Assistant]:\n${chunks.join("\n")}`);
-		} else if (msg.role === "toolResult") {
-			const status = msg.isError ? "error" : "ok";
-			const body = renderContentParts(msg.content);
-			historyLines.push(`[Tool result ${msg.toolName} (${status})]:\n${body}`);
-		}
-	}
-
-	const blocks: AcpPromptBlock[] = [];
-	if (historyLines.length > 0) {
-		blocks.push({
-			type: "text",
-			text: `<${contextTag}>\n${historyLines.join("\n\n")}\n</${contextTag}>`,
-		});
-	}
-
-	if (latestUser) blocks.push(...userMessageToPromptBlocks(latestUser));
-
-	return blocks.length > 0 ? blocks : null;
 }
 
 export interface PostAssistantTail {
