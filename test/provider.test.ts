@@ -222,7 +222,7 @@ test("modelsFromSessionConfig maps per-model thinking levels and context windows
 
 	assert.equal(byId.get("gemini-4-neon")?.reasoning, true);
 	assert.equal(byId.get("gemini-4-neon")?.thinkingLevelMap?.xhigh, "xhigh");
-	assert.equal(byId.get("gemini-4-neon")?.contextWindow, 450_000);
+	assert.equal(byId.get("gemini-4-neon")?.contextWindow, 512_000);
 	assert.equal(byId.get("gemini-4-neon")?.thinkingLevelMap?.off, null);
 
 	assert.equal(byId.get("claude-opus-5-5")?.reasoning, true);
@@ -238,7 +238,7 @@ test("the offline roster contains only active baseline models", () => {
 	assert.deepEqual(BASELINE_MODELS.map((model) => model.id).sort(), [
 		"claude-opus-5-5", "claude-sonnet-5-5", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-4-neon",
 	]);
-	assert.equal(BASELINE_MODELS.find((model) => model.id === "gemini-4-neon")?.contextWindow, 450_000);
+	assert.equal(BASELINE_MODELS.find((model) => model.id === "gemini-4-neon")?.contextWindow, 512_000);
 });
 
 test("contextWindow overrides baseline, cached, and newly discovered models", async (t) => {
@@ -654,7 +654,7 @@ test("mid-stream quota retry notices cancel the turn and fail without leaking wa
 	try {
 		const reply = await send([user("hello", 1)]);
 		assert.equal(reply.stopReason, "error");
-		assert.match(reply.errorMessage ?? "", /Antigravity rate limited:.*RESOURCE_EXHAUSTED/);
+		assert.match(reply.errorMessage ?? "", /Antigravity quota exceeded:.*RESOURCE_EXHAUSTED/);
 		assert.equal(textOf(reply), "");
 		assert.deepEqual(transport.cancelledSessions, ["acp-1"]);
 	} finally {

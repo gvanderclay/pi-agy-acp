@@ -7,14 +7,23 @@ const RETRY_NOTICE = /(?:^|\n)[^\S\n]*(?:⚠\uFE0F?[^\S\n]*)?API error \(attempt
 const FINAL_NOTICE = /^\s*⚠\uFE0F?[^\S\n]*([^\n]+?)\s*$/;
 // A trailing warning line, withheld until the turn either continues or ends on it.
 const TRAILING_WARNING = /(?<=^|\n)[^\S\n]*⚠[^\n]*\s*$/;
-const QUOTA_EXHAUSTED = /\bRESOURCE_EXHAUSTED\b|\bcode 429\b|\b[Qq]uota reached\b|\busage limit reached\b/i;
+const QUOTA_EXHAUSTED = /\bRESOURCE_EXHAUSTED\b|\b[Qq]uota reached\b|\busage limit reached\b/i;
+const TRANSIENT_RATE_LIMIT = /\bcode 429\b|\brate.?limit/i;
 const NOTICE_MARK = /^[^\S\n]*(?:⚠\uFE0F?[^\S\n]*)?/;
 const NOTICE_HEAD = "API error (attempt ";
 const NOTICE_ATTEMPT = /^\d*$|^\d+\)(?::.*)?$/;
 
+function formatLimitError(detail: string): string {
+	// Pi's retry classifier treats "quota exceeded" as non-retryable and "rate limit" as retryable.
+	return QUOTA_EXHAUSTED.test(detail)
+		? `Antigravity quota exceeded: ${detail}`
+		: `Antigravity rate limited: ${detail}`;
+}
+
 function quotaNotice(pattern: RegExp, text: string): string | undefined {
 	const detail = pattern.exec(text)?.[1]?.trim();
-	return detail && QUOTA_EXHAUSTED.test(detail) ? detail : undefined;
+	if (!detail) return undefined;
+	return QUOTA_EXHAUSTED.test(detail) || TRANSIENT_RATE_LIMIT.test(detail) ? detail : undefined;
 }
 
 function mayBecomeRetryNotice(line: string): boolean {
@@ -39,7 +48,7 @@ export class WarningLineFilter {
 		this.held = undefined;
 
 		const exhausted = quotaNotice(RETRY_NOTICE, text);
-		if (exhausted) return `Antigravity rate limited: ${exhausted}`;
+		if (exhausted) return formatLimitError(exhausted);
 
 		const lineStart = text.lastIndexOf("\n") + 1;
 		const retryStart = mayBecomeRetryNotice(text.slice(lineStart)) ? lineStart : text.length;
@@ -61,7 +70,7 @@ export class WarningLineFilter {
 		this.held = undefined;
 		if (!held) return undefined;
 		const exhausted = quotaNotice(FINAL_NOTICE, held.text);
-		if (exhausted) return `Antigravity rate limited: ${exhausted}`;
+		if (exhausted) return formatLimitError(exhausted);
 		emit(held.kind, held.text);
 		return undefined;
 	}

@@ -22,7 +22,7 @@ import type { AcpPromptBlock } from "./acp-wire.ts";
 import { forwardable, type ApprovedToolResult } from "./approval.ts";
 import { createTurnBridge, type TurnBridgeOptions } from "./bridge-turn.ts";
 import { DEFAULT_SYSTEM_PROMPT_SECTIONS, type AgyPermissionsMode } from "./config.ts";
-import { GATE_URL_ENV, installHook, uninstallHook, type GateServer } from "./hook-gate.ts";
+import { GATE_URL_ENV, installHook, type GateServer } from "./hook-gate.ts";
 import { AGY_API, AGY_PROVIDER_ID, createModelCatalog } from "./models.ts";
 import { renderTranscriptDelta, renderTranscriptReplay, userMessageToPromptBlocks } from "./prompt.ts";
 import { SessionManager, type SessionManagerOptions } from "./session-manager.ts";
@@ -111,7 +111,10 @@ export function createAgyNativeProvider(options: AgyNativeProviderOptions): AgyN
 		const hooksPath = join(options.geminiDir, "config", "hooks.json");
 		let env: Record<string, string> = {};
 		if (useAgyPermissions) {
-			(options.uninstallGate ?? (() => uninstallHook(hooksPath)))();
+			// Do not remove the shared `pi-gate` entry from `hooks.json`: concurrent
+			// `permissions: "pi"` sessions rely on it, and `pi-gate` already answers
+			// `{"decision":"allow"}` when `PI_AGY_GATE_URL` is unset.
+			options.uninstallGate?.();
 		} else {
 			(options.installGate ?? (() => installHook({
 				hooksPath,

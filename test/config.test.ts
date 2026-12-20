@@ -28,7 +28,7 @@ test("loadAgyNativeConfig returns defaults when absent and parses valid override
 		sandbox: false,
 		processPerSession: true,
 		idleReleaseMinutes: 30,
-		mcpPreDetachMs: 165_000,
+		mcpPreDetachMs: 0,
 		mcpProgressIntervalMs: 15_000,
 		forwardSlashCommands: false,
 	});
@@ -97,8 +97,9 @@ test("loadAgyNativeConfig clamps bounded fields and falls back on invalid values
 	});
 	assert.equal(invalid.processPerSession, true);
 	assert.equal(invalid.idleReleaseMinutes, 30);
-	assert.equal(invalid.mcpPreDetachMs, 165_000);
+	assert.equal(invalid.mcpPreDetachMs, 0);
 	assert.equal(invalid.mcpProgressIntervalMs, 15_000);
+	assert.equal(loadConfig(t, { mcpPreDetachMs: 0 }).mcpPreDetachMs, 0);
 	assert.equal(invalid.contextWindow, undefined);
 	assert.equal(invalid.forwardSlashCommands, false);
 	assert.equal(invalid.agyMode, undefined);
@@ -156,6 +157,16 @@ test("selectMcpTools matches globs and always excludes reserved Pi and agy_* too
 	assert.deepEqual(
 		selectMcpTools(all, ["delegate", "delegation_*"]).map((t) => t.name),
 		["delegate", "delegation_status"],
+	);
+	assert.deepEqual(
+		selectMcpTools(
+			[
+				makeTool("delegate"),
+				{ ...makeTool("future_builtin"), sourceInfo: { source: "builtin", path: "builtin:future_builtin" } } as unknown as Tool,
+			],
+			["*"],
+		).map((t) => t.name),
+		["delegate"],
 	);
 });
 

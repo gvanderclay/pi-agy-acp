@@ -169,9 +169,9 @@ export type AcpPromptBlock =
 // --- session/update ---------------------------------------------------------
 
 export type AcpSessionUpdate =
-	| { type: "agent_message_chunk"; text: string }
-	| { type: "agent_thought_chunk"; text: string }
-	| { type: "usage_update"; used: number; size: number }
+	| { type: "agent_message_chunk"; text: string; messageId?: string }
+	| { type: "agent_thought_chunk"; text: string; messageId?: string }
+	| { type: "usage_update"; used: number; size: number; turnUsage?: AcpUsage }
 	| {
 			type: "tool_call" | "tool_call_update";
 			toolCallId: string;
@@ -187,21 +187,53 @@ export type AcpSessionUpdate =
 const updateOf = (params: unknown): Record<string, unknown> | undefined =>
 	isRecord(params) && isRecord(params.update) ? params.update : undefined;
 
+function extractMessageId(record: Record<string, unknown>, parent?: Record<string, unknown>): string | undefined {
+	const direct = optionalString(record.messageId);
+	if (direct) return direct;
+	for (const holder of [record, parent]) {
+		if (!holder) continue;
+		const meta = isRecord(holder._meta) ? holder._meta : undefined;
+		const agy = isRecord(meta?.antigravity) ? meta.antigravity : undefined;
+		const fromMeta = optionalString(meta?.messageId) ?? optionalString(agy?.messageId);
+		if (fromMeta) return fromMeta;
+	}
+	return undefined;
+}
+
+function extractTurnUsage(record: Record<string, unknown>, parent?: Record<string, unknown>): AcpUsage | undefined {
+	for (const holder of [record, parent]) {
+		if (!holder) continue;
+		const meta = isRecord(holder._meta) ? holder._meta : undefined;
+		const agy = isRecord(meta?.antigravity) ? meta.antigravity : undefined;
+		const parsed = parseUsage(agy?.turnUsage);
+		if (parsed) return parsed;
+	}
+	return undefined;
+}
+
 function contentBlockText(block: unknown): string {
 	return isRecord(block) && block.type === "text" ? (optionalString(block.text) ?? "") : "";
 }
 
 export function parseSessionUpdate(params: unknown): AcpSessionUpdate | null {
 	const update = updateOf(params);
+	const parent = isRecord(params) ? params : undefined;
 	switch (update?.sessionUpdate) {
 		case "agent_message_chunk":
-		case "agent_thought_chunk":
-			return { type: update.sessionUpdate, text: contentBlockText(update.content) };
+		case "agent_thought_chunk": {
+			const messageId = extractMessageId(update, parent);
+			return {
+				type: update.sessionUpdate,
+				text: contentBlockText(update.content),
+				...(messageId ? { messageId } : {}),
+			};
+		}
 		case "usage_update": {
 			const used = optionalNumber(update.used);
 			const size = optionalNumber(update.size);
 			if (used === undefined || size === undefined) return null;
-			return { type: "usage_update", used, size };
+			const turnUsage = extractTurnUsage(update, parent);
+			return { type: "usage_update", used, size, ...(turnUsage ? { turnUsage } : {}) };
 		}
 		case "tool_call":
 		case "tool_call_update":
@@ -442,6 +474,10 @@ export interface AcpUsage {
 export interface AcpPromptResult {
 	stopReason: AcpStopReason;
 	usage: AcpUsage | undefined;
+	/** Step-keyed Agy message ID (when advertised) usable as a `session/fork` fork point. */
+	messageId?: string;
+	/** Per-turn usage from `_meta.antigravity.turnUsage` when present. */
+	turnUsage?: AcpUsage;
 }
 
 function parseUsage(value: unknown): AcpUsage | undefined {
@@ -467,8 +503,12 @@ function parseUsage(value: unknown): AcpUsage | undefined {
 
 export function parsePromptResult(result: unknown): AcpPromptResult {
 	const record = isRecord(result) ? result : {};
+	const messageId = extractMessageId(record);
+	const turnUsage = extractTurnUsage(record);
 	return {
 		stopReason: oneOf(STOP_REASONS, record.stopReason) ?? "end_turn",
 		usage: parseUsage(record.usage),
+		...(messageId ? { messageId } : {}),
+		...(turnUsage ? { turnUsage } : {}),
 	};
 }

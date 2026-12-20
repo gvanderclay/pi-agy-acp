@@ -85,6 +85,17 @@ function isLoopbackHost(host: string | undefined): boolean {
 	return typeof host === "string" && LOOPBACK_HOST.test(host);
 }
 
+function isAllowedOrigin(origin: string | undefined): boolean {
+	if (origin === undefined) return true;
+	try {
+		const url = new URL(origin);
+		if (url.protocol !== "http:" && url.protocol !== "https:") return false;
+		return isLoopbackHost(url.host);
+	} catch {
+		return false;
+	}
+}
+
 function hookCommand(nodePath: string, scriptPath: string): string {
 	const quote = (text: string) => `'${text.replaceAll("'", `'\\''`)}'`;
 	return `${quote(nodePath)} ${quote(scriptPath)}`;
@@ -189,7 +200,12 @@ export class GateServer {
 	}
 
 	private handle(req: IncomingMessage, res: ServerResponse): void {
-		if (req.method !== "POST" || !isLoopbackHost(req.headers.host) || !this.hasValidToken(req.url)) {
+		if (
+			req.method !== "POST" ||
+			!isLoopbackHost(req.headers.host) ||
+			!isAllowedOrigin(req.headers.origin) ||
+			!this.hasValidToken(req.url)
+		) {
 			res.writeHead(403).end();
 			return;
 		}

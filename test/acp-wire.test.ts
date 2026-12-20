@@ -404,3 +404,37 @@ test("parseSessionUpdate parses tool_call kind/rawInput and session_info_update"
 		updatedAt: undefined,
 	});
 });
+
+test("parseSessionUpdate and parsePromptResult extract messageId and _meta.antigravity.turnUsage", () => {
+	assert.deepEqual(parseSessionUpdate({
+		sessionId: "s1",
+		update: {
+			sessionUpdate: "agent_message_chunk",
+			content: { type: "text", text: "hi" },
+			messageId: "step-42",
+		},
+	}), {
+		type: "agent_message_chunk",
+		text: "hi",
+		messageId: "step-42",
+	});
+	const promptRes = parsePromptResult({
+		stopReason: "end_turn",
+		usage: { inputTokens: 1000, outputTokens: 200, totalTokens: 1200 },
+		_meta: {
+			antigravity: {
+				messageId: "step-99",
+				turnUsage: { inputTokens: 400, outputTokens: 100, cachedReadTokens: 300, totalTokens: 800 },
+			},
+		},
+	});
+	assert.equal(promptRes.messageId, "step-99");
+	assert.deepEqual(promptRes.turnUsage, {
+		inputTokens: 400,
+		outputTokens: 100,
+		cachedReadTokens: 300,
+		cachedWriteTokens: 0,
+		thoughtTokens: 0,
+		totalTokens: 800,
+	});
+});

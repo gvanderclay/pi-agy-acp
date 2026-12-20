@@ -13,7 +13,7 @@ import { fingerprintProjectedTools, type ProjectedTool } from "./tools.ts";
 
 export const MCP_SERVER_NAME = "host";
 export const MCP_TOKEN_HEADER = "x-pi-agy-token";
-export const DEFAULT_PRE_DETACH_MS = 165_000;
+export const DEFAULT_PRE_DETACH_MS = 0;
 export const DEFAULT_PROGRESS_INTERVAL_MS = 15_000;
 const MCP_PATH = "/mcp";
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
@@ -23,9 +23,9 @@ const MAX_PROGRESS_INTERVAL_MS = 60_000;
 const LOOPBACK_HOST_PATTERN = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::(\d{1,5}))?$/i;
 
 export interface McpBridgeServerOptions {
-	/** Pre-detach window ahead of Agy's 180s MCP hard timeout (default 165_000, production range 5_000..175_000, or 0 to disable). Short positive values are honored for tests. */
+	/** Optional pre-detach window ahead of Agy's 180s MCP hard timeout (default 0 / disabled so synchronous tools like pi-session-mail never drop late replies; max 175_000). */
 	preDetachMs?: number;
-	/** SSE keepalive / progress notification interval while parks are open (default 15_000, production range 100..60_000, or 0 to disable). Short positive values are honored for tests. */
+	/** SSE keepalive / progress notification interval while parks are open (default 15_000, max 60_000, or 0 to disable). */
 	progressIntervalMs?: number;
 }
 
@@ -73,6 +73,18 @@ function isLoopbackHost(host: string | undefined): boolean {
 	if (!match) return false;
 	const port = match[1];
 	return port === undefined || Number(port) <= 65_535;
+}
+
+/** MCP 2025-11-25 transport security: absent Origin is allowed (CLI clients); any present Origin must be loopback. */
+function isAllowedOrigin(origin: string | undefined): boolean {
+	if (origin === undefined) return true;
+	try {
+		const url = new URL(origin);
+		if (url.protocol !== "http:" && url.protocol !== "https:") return false;
+		return isLoopbackHost(url.host);
+	} catch {
+		return false;
+	}
 }
 
 function resolveTimerMs(value: number | undefined, defaultMs: number, maxMs: number): number {
@@ -192,7 +204,7 @@ export class McpBridgeServer {
 			this.toolsListWaiters.add(finish);
 		});
 
-		this.broadcastSse(
+		this.sendSseNotification(
 			`event: message\ndata: ${JSON.stringify({
 				jsonrpc: "2.0",
 				method: "notifications/tools/list_changed",
@@ -245,9 +257,9 @@ export class McpBridgeServer {
 			return;
 		}
 
-		if (!isLoopbackHost(req.headers.host)) {
+		if (!isLoopbackHost(req.headers.host) || !isAllowedOrigin(req.headers.origin)) {
 			res.writeHead(403, { "content-type": "application/json" });
-			res.end(JSON.stringify({ error: "Forbidden: Host header must be a loopback address" }));
+			res.end(JSON.stringify({ error: "Forbidden: Host and Origin headers must be loopback" }));
 			return;
 		}
 
@@ -444,7 +456,7 @@ export class McpBridgeServer {
 				}
 				tickCount += 1;
 				if (progressToken !== undefined) {
-					this.broadcastSse(
+					this.sendSseNotification(
 						`event: message\ndata: ${JSON.stringify({
 							jsonrpc: "2.0",
 							method: "notifications/progress",
@@ -456,7 +468,7 @@ export class McpBridgeServer {
 						})}\n\n`,
 					);
 				} else {
-					this.broadcastSse(": keepalive\n\n");
+					this.broadcastSseComment(": keepalive\n\n");
 				}
 			}, this.progressIntervalMs);
 			timer.unref();
@@ -495,14 +507,34 @@ export class McpBridgeServer {
 		}
 	}
 
-	private broadcastSse(frame: string): void {
-		for (const stream of [...this.sseStreams]) {
+	/**
+	 * MCP 2025-11-25 Streamable HTTP forbids broadcasting the same JSON-RPC
+	 * message across multiple SSE streams; deliver to one live stream only.
+	 */
+	private sendSseNotification(frame: string): void {
+		const live = [...this.sseStreams].reverse();
+		for (const stream of live) {
 			if (stream.writableEnded || stream.destroyed) {
 				this.sseStreams.delete(stream);
 				continue;
 			}
 			try {
 				stream.write(frame);
+				return;
+			} catch {
+				this.sseStreams.delete(stream);
+			}
+		}
+	}
+
+	private broadcastSseComment(comment: string): void {
+		for (const stream of [...this.sseStreams]) {
+			if (stream.writableEnded || stream.destroyed) {
+				this.sseStreams.delete(stream);
+				continue;
+			}
+			try {
+				stream.write(comment);
 			} catch {
 				this.sseStreams.delete(stream);
 			}

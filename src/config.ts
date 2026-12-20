@@ -16,7 +16,7 @@ export const DEFAULT_SYSTEM_PROMPT_SECTIONS = ["squire_delegate_task"] as const;
 const RESERVED_PI_TOOLS = new Set(["read", "write", "edit", "bash", "codemode", "grep", "find", "ls"]);
 const AGY_MODES = ["default", "accept-edits", "auto", "plan"] as const;
 const DEFAULT_IDLE_RELEASE_MINUTES = 30;
-const DEFAULT_MCP_PRE_DETACH_MS = 165_000;
+const DEFAULT_MCP_PRE_DETACH_MS = 0;
 const DEFAULT_MCP_PROGRESS_INTERVAL_MS = 15_000;
 const MCP_PRE_DETACH_RANGE = [5_000, 175_000] as const;
 const MCP_PROGRESS_INTERVAL_RANGE = [1_000, 60_000] as const;
@@ -83,6 +83,12 @@ function idleReleaseMinutesValue(value: unknown): number {
 	return value === 0 ? 0 : value;
 }
 
+function mcpPreDetachMsValue(value: unknown): number {
+	if (typeof value !== "number" || !Number.isFinite(value)) return DEFAULT_MCP_PRE_DETACH_MS;
+	if (value <= 0) return 0;
+	return Math.min(MCP_PRE_DETACH_RANGE[1], Math.max(MCP_PRE_DETACH_RANGE[0], Math.round(value)));
+}
+
 function agyModeValue(value: unknown): AgyMode | undefined {
 	return AGY_MODES.includes(value as AgyMode) ? (value as AgyMode) : undefined;
 }
@@ -137,7 +143,7 @@ export function loadAgyNativeConfig(configPath: string, log?: (message: string) 
 			...(agyMode !== undefined ? { agyMode } : {}),
 			processPerSession: typeof parsed.processPerSession === "boolean" ? parsed.processPerSession : true,
 			idleReleaseMinutes: idleReleaseMinutesValue(parsed.idleReleaseMinutes),
-			mcpPreDetachMs: clampedInteger(parsed.mcpPreDetachMs, DEFAULT_MCP_PRE_DETACH_MS, MCP_PRE_DETACH_RANGE),
+			mcpPreDetachMs: mcpPreDetachMsValue(parsed.mcpPreDetachMs),
 			mcpProgressIntervalMs: clampedInteger(parsed.mcpProgressIntervalMs, DEFAULT_MCP_PROGRESS_INTERVAL_MS, MCP_PROGRESS_INTERVAL_RANGE),
 			...(contextWindow !== undefined ? { contextWindow } : {}),
 			forwardSlashCommands: typeof parsed.forwardSlashCommands === "boolean" ? parsed.forwardSlashCommands : false,
@@ -160,13 +166,21 @@ export function isReservedPiTool(toolName: string): boolean {
 	return RESERVED_PI_TOOLS.has(toolName) || toolName.startsWith("agy_");
 }
 
-/** Selects Pi tools matching `patterns`, always excluding reserved built-in and `agy_*` tools. */
+/** True when a Pi tool descriptor comes from Pi's own built-in tools or extensions. */
+function isBuiltinSourceTool(tool: Tool): boolean {
+	const meta = (tool as { sourceInfo?: { source?: unknown; path?: unknown } }).sourceInfo;
+	if (!meta || typeof meta !== "object") return false;
+	return meta.source === "builtin" || (typeof meta.path === "string" && meta.path.startsWith("builtin:"));
+}
+
+/** Selects Pi tools matching `patterns`, always excluding reserved built-in, `sourceInfo.source === "builtin"`, and `agy_*` tools. */
 export function selectMcpTools(tools: readonly Tool[], patterns: readonly string[]): Tool[] {
 	if (patterns.length === 0) return [];
 	return tools.filter(
 		(tool) =>
 			tool.name.length > 0 &&
 			!isReservedPiTool(tool.name) &&
+			!isBuiltinSourceTool(tool) &&
 			patterns.some((pattern) => matchToolPattern(pattern, tool.name)),
 	);
 }

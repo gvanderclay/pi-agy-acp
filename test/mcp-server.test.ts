@@ -243,8 +243,22 @@ async function startedServer(options?: McpBridgeServerOptions): Promise<McpBridg
 }
 
 test("exports documented default timer constants", () => {
-	assert.equal(DEFAULT_PRE_DETACH_MS, 165_000);
+	assert.equal(DEFAULT_PRE_DETACH_MS, 0);
 	assert.equal(DEFAULT_PROGRESS_INTERVAL_MS, 15_000);
+});
+
+test("rejects non-loopback Origin headers with 403 and allows loopback or absent Origin", async () => {
+	const server = await startedServer();
+	try {
+		const body = rpcBody(1, "initialize", {});
+		const evil = await sendRequest(server, { body, headers: { origin: "https://evil.example" } });
+		assert.equal(evil.status, 403);
+
+		const loopback = await sendRequest(server, { body, headers: { origin: "http://localhost:3000" } });
+		assert.equal(loopback.status, 200);
+	} finally {
+		await server.stop();
+	}
 });
 
 test("rejects unauthorized requests with 401", async () => {

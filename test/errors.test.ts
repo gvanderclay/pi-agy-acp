@@ -36,8 +36,14 @@ test("WarningLineFilter withholds chunk-split retry notices and fails immediatel
 	assert.equal(filter.push("text", "Hello.\n⚠ API error ", emit), undefined);
 	assert.equal(emitted.join(""), "Hello.\n");
 	const err = filter.push("text", "(attempt 2): RESOURCE_EXHAUSTED (code 429): Quota reached\n", emit);
-	assert.match(err ?? "", /Antigravity rate limited:.*RESOURCE_EXHAUSTED/);
+	assert.match(err ?? "", /Antigravity quota exceeded:.*RESOURCE_EXHAUSTED/);
 	assert.equal(emitted.join(""), "Hello.\n");
+
+	// Pure transient 429 without quota exhaustion wording stays retryable ("rate limited").
+	const throttleFilter = new WarningLineFilter();
+	const throttleErr = throttleFilter.push("text", "⚠ API error (attempt 1): UNAVAILABLE (code 429): Please slow down\n", () => {});
+	assert.match(throttleErr ?? "", /Antigravity rate limited:/);
+	assert.doesNotMatch(throttleErr ?? "", /quota exceeded/i);
 });
 
 test("WarningLineFilter suppresses final quota warning lines while letting normal warning prose pass", () => {
@@ -66,12 +72,14 @@ test("WarningLineFilter also catches rolling usage limit notices", () => {
 	assert.equal(emitted.join(""), "Working.\n");
 	assert.equal(filter.push("text", "limit reached. Resets in 3d.", emit), undefined);
 	const err = filter.finish(emit);
-	assert.match(err ?? "", /Antigravity rate limited:.*Weekly usage limit reached/);
+	assert.match(err ?? "", /Antigravity quota exceeded:.*Weekly usage limit reached/);
+	assert.doesNotMatch(err ?? "", /rate.?limit/i);
 	assert.equal(emitted.join(""), "Working.\n");
 
 	const retryFilter = new WarningLineFilter();
 	const retryErr = retryFilter.push("text", "⚠ API error (attempt 1): 5-hour usage limit reached\n", () => {});
-	assert.match(retryErr ?? "", /Antigravity rate limited:.*5-hour usage limit reached/);
+	assert.match(retryErr ?? "", /Antigravity quota exceeded:.*5-hour usage limit reached/);
+	assert.doesNotMatch(retryErr ?? "", /rate.?limit/i);
 });
 
 test("blankAcpTurnError rejects blank end_turn on initial and follow-up steps while allowing visible output", () => {

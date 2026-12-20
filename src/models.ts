@@ -20,8 +20,8 @@ function defaultContextWindow(modelId: string): number {
 	const lowered = modelId.toLowerCase();
 	if (lowered.includes("claude")) return 200_000;
 	if (lowered.includes("gpt")) return 128_000;
-	// Leave headroom before Agy compacts Gemini sessions at roughly 500k tokens.
-	return 450_000;
+	// Antigravity docs list Gemini Neon/Carbon/Helium context windows up to 512K tokens.
+	return 512_000;
 }
 
 function buildThinkingLevelMap(supported: ReadonlySet<string>): ThinkingLevelMap | undefined {
