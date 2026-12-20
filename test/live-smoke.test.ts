@@ -16,7 +16,7 @@ import {
 } from "@earendil-works/pi-ai";
 import { resolveAgyBinary } from "../src/acp-client.ts";
 import { formatUsageReport, parseUsageJson } from "../src/commands.ts";
-import { agyTurnMark, createAgyNativeProvider, type AgyNativeProviderHandle, type SessionView } from "../src/provider.ts";
+import { AGY_API, agyTurnMark, createAgyNativeProvider, type AgyNativeProviderHandle, type SessionView } from "../src/provider.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -30,9 +30,39 @@ function live(handle: AgyNativeProviderHandle) {
 	return { signal, onProviderStreamEvent: () => {}, sessionId: "live-pi-1", reasoning: EFFORT };
 }
 
-function getPinnedModel(handle: AgyNativeProviderHandle) {
+function getCatalogModel(handle: AgyNativeProviderHandle) {
 	const model = handle.provider.getModels().find((m) => m.id === MODEL);
 	assert.ok(model, `expected model ${MODEL} in provider catalog`);
+	return model;
+}
+
+/** Zero-token preflight: confirms live `agy acp` offers `MODEL` with `EFFORT` so `src/models.ts` cannot silently fall back. */
+async function requireLivePinnedModel(handle: AgyNativeProviderHandle): Promise<Model<typeof AGY_API>> {
+	let discovered: Model<typeof AGY_API>[] | undefined;
+	await handle.provider.refreshModels?.({
+		allowNetwork: true,
+		signal: AbortSignal.timeout(30_000),
+		publish: async ({ persist, update }) => {
+			update?.();
+			if (persist) {
+				discovered = persist.models.filter(
+					(m): m is Model<typeof AGY_API> => m.provider === handle.provider.id && m.api === AGY_API,
+				);
+			}
+			return true;
+		},
+	});
+	assert.ok(discovered && discovered.length > 0, "agy acp did not return a live model catalog before prompting");
+	const model = discovered.find((m) => m.id === MODEL);
+	assert.ok(
+		model,
+		`agy acp does not offer pinned model '${MODEL}' (offered: ${discovered.map((m) => m.id).join(", ")})`,
+	);
+	assert.equal(
+		model.thinkingLevelMap?.[EFFORT],
+		EFFORT,
+		`agy acp does not offer '${EFFORT}' effort for '${MODEL}'; refusing to fall back to another effort`,
+	);
 	return model;
 }
 
@@ -101,7 +131,7 @@ test(
 		const handle = createAgyNativeProvider({ cacheDir, geminiDir: join(cacheDir, "gemini") });
 		try {
 			handle.syncSession({ piSessionId: "live-pi-1", cwd: process.cwd() });
-			const model = getPinnedModel(handle);
+			const model = await requireLivePinnedModel(handle);
 			const first: Message = { role: "user", content: "Run the shell command: echo live-smoke-7731 . Then reply with the word done.", timestamp: Date.now() };
 			const parked = await handle.provider.streamSimple(model, context([first]), live(handle)).result();
 			assert.equal(parked.stopReason, "toolUse", parked.errorMessage);
@@ -133,7 +163,7 @@ test(
 		});
 		try {
 			handle.syncSession({ piSessionId: "live-pi-1", cwd: process.cwd() });
-			const model = getPinnedModel(handle);
+			const model = await requireLivePinnedModel(handle);
 			const ask: Message = { role: "user", content: "What is your role code?", timestamp: Date.now() };
 			const reply = await handle.provider.streamSimple(model, context([ask]), live(handle)).result();
 			assert.equal(reply.stopReason, "stop", reply.errorMessage);
@@ -162,7 +192,7 @@ test(
 		});
 		try {
 			handle.syncSession({ piSessionId: "live-pi-1", cwd: process.cwd() });
-			const model = getPinnedModel(handle);
+			const model = getCatalogModel(handle);
 			const side = {
 				messages: [
 					createInitialSystemMessage("Summarize this conversation in one sentence.", [])!,
@@ -240,7 +270,7 @@ test(
 		});
 		try {
 			handle.syncSession({ piSessionId: "live-pi-1", cwd: process.cwd() });
-			const model = getPinnedModel(handle);
+			const model = getCatalogModel(handle);
 			const side = {
 				messages: [
 					createInitialSystemMessage("Reply with only the word that follows 'code:' in upper case.", [])!,
@@ -273,7 +303,7 @@ test(
 		});
 		try {
 			handle.syncSession({ piSessionId: "live-pi-1", cwd: process.cwd() });
-			const model = getPinnedModel(handle);
+			const model = await requireLivePinnedModel(handle);
 
 			// Turn 1: establish codeword ALPHA-9012 and verify an anchored ACP message ID.
 			const u1: Message = { role: "user", content: "Remember the codeword ALPHA-9012. Reply with only OK.", timestamp: Date.now() };
@@ -339,7 +369,7 @@ test(
 		});
 		try {
 			handle.syncSession({ piSessionId: "live-pi-1", cwd: process.cwd() });
-			const model = getPinnedModel(handle);
+			const model = await requireLivePinnedModel(handle);
 			const first: Message = {
 				role: "user",
 				content: "Call the pi_secret_lookup tool with key 'falcon' and reply with the exact code it returns.",
