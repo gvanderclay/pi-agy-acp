@@ -26,7 +26,7 @@ import { GATE_URL_ENV, installHook, type GateServer } from "./hook-gate.ts";
 import { AGY_API, AGY_PROVIDER_ID, createModelCatalog } from "./models.ts";
 import { userMessagesToPromptBlocks } from "./prompt.ts";
 import { SessionManager, type SessionManagerOptions } from "./session-manager.ts";
-import { runSideRequest } from "./side-requests.ts";
+import { isSideRequestReentry, runSideRequest, type SideRequestOptions } from "./side-requests.ts";
 import { createMessageWriter, errorMessage, newAssistantMessage } from "./stream-writer.ts";
 import { latestAgyTurnMark, validateTurnContinuity } from "./tos-policy.ts";
 
@@ -44,7 +44,7 @@ export interface SessionSyncContext {
 	cwd: string;
 }
 
-export interface AgyNativeProviderOptions extends SessionManagerOptions, TurnBridgeOptions {
+export interface AgyNativeProviderOptions extends SessionManagerOptions, TurnBridgeOptions, SideRequestOptions {
 	cacheDir: string;
 	binaryPath?: string;
 	processPerSession?: boolean;
@@ -226,11 +226,11 @@ export function createAgyNativeProvider(options: AgyNativeProviderOptions): AgyN
 		streamOptions?: SimpleStreamOptions,
 	): AssistantMessageEventStream => {
 		const events = createAssistantMessageEventStream();
-		const live = takeLiveRequest(streamOptions);
+		const live = !isSideRequestReentry(context) && takeLiveRequest(streamOptions);
 		log(`stream start live=${live} model=${model.id} msgs=${context.messages.length}`);
 		const request = live
 			? runTurn(events, model, context, streamOptions)
-			: runSideRequest(sessions, log, events, model, context, streamOptions);
+			: runSideRequest(sessions, log, events, model, context, streamOptions, options);
 		request.catch((error: unknown) => log(`stream crashed: ${errorMessage(error)}`));
 		return events;
 	};

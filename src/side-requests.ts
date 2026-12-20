@@ -38,6 +38,10 @@ const ABORTED = Symbol("side-request-aborted");
 const inFlightContexts = new WeakSet<TranscriptContext>();
 const delegationScope = new AsyncLocalStorage<true>();
 
+export function isSideRequestReentry(context: TranscriptContext): boolean {
+	return inFlightContexts.has(context) || delegationScope.getStore() === true;
+}
+
 type StreamFailer = (reason: "error" | "aborted", text: string, partial?: AssistantMessage) => void;
 
 function delegatedStreamOptions(
@@ -144,7 +148,7 @@ export async function runSideRequest(
 		writer.fail(reason, text);
 	};
 
-	if (inFlightContexts.has(context) || delegationScope.getStore()) {
+	if (isSideRequestReentry(context)) {
 		fail("error", REENTRY_MESSAGE);
 		return;
 	}

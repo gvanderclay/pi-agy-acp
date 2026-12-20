@@ -3,7 +3,7 @@ import { execFile } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { promisify } from "node:util";
 import { AGY_TOOL_NAMES } from "../src/provider.ts";
 
@@ -23,7 +23,7 @@ test("a session on another model is never sent the Agy approval tools, even when
 			"--tools", ["read", "late_tool", ...AGY_TOOL_NAMES].join(","),
 			"hi",
 		],
-		{ cwd: dir, env: { ...process.env, PI_CODING_AGENT_DIR: join(dir, "agent"), FAKE_MODEL_TOOLS_OUT: out, PI_OFFLINE: "1" } },
+		{ cwd: dir, env: { ...process.env, PI_CODING_AGENT_DIR: join(dir, "agent"), FAKE_MODEL_TOOLS_OUT: out, PI_AGY_ACP_BIN: process.execPath, PI_OFFLINE: "1" } },
 	);
 	// Print mode reads a piped stdin before it starts.
 	run.child.stdin?.end();
@@ -97,7 +97,13 @@ async function handle(message) {
 			}),
 		});
 		const callJson = await callRes.json();
-		writeFileSync(logPath, JSON.stringify({ listJson, callJson }));
+		const gate = await fetch(process.env.PI_AGY_GATE_URL, {
+			method: "POST",
+			body: JSON.stringify({ conversationId: message.params.sessionId, toolCall: {
+				id: "headless", name: "run_command", args: { CommandLine: "echo test" }
+			} }),
+		});
+		writeFileSync(logPath, JSON.stringify({ listJson, callJson, decision: (await gate.json()).decision, prompt: message.params.prompt }));
 		const text = callJson?.result?.content?.[0]?.text ?? "missing";
 		send({
 			jsonrpc: "2.0",
@@ -130,7 +136,68 @@ process.stdin.on("data", (chunk) => {
 });
 `;
 
-test("a deferred Pi tool matching mcpTools executes end-to-end under codemode-only mode", async (t) => {
+for (const target of ["side/direct", "side/router"]) {
+	test(`Pi delegates with target auth only to physical side models: ${target}`, (t) => checkSideModel(t, target));
+}
+
+async function checkSideModel(t: TestContext, target: string) {
+	const dir = mkdtempSync(join(tmpdir(), "pi-agy-side-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const out = join(dir, "side.json");
+	writeFileSync(join(dir, "agy-native.json"), JSON.stringify({ sideRequestModel: target }));
+	const probe = join(dir, "probe.mjs");
+	writeFileSync(probe, `import { writeFileSync } from "node:fs";
+export default function (pi) {
+	let registry;
+	let received;
+	function stream(_, context, options) {
+		received = [options.apiKey, options.headers?.["x-source"], options.env?.SOURCE];
+		return registry.streamSimple(registry.find("fake", "model"), context);
+	}
+	pi.registerProvider({
+		id: "side", name: "Side", baseUrl: "fake://",
+		auth: { apiKey: { name: "side", check: async () => ({ type: "api_key", source: "test" }),
+			resolve: async () => ({ auth: { apiKey: "target" }, source: "test" }) } },
+		getModels: () => [{ id: "direct", name: "Direct", api: "side", provider: "side", baseUrl: "fake://",
+			reasoning: false, input: ["text"], maxTokens: 100, contextWindow: 10000,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
+		stream, streamSimple: stream,
+	});
+	pi.registerVirtualModel({ provider: "side", id: "router", name: "Router", thinkingLevels: ["off"],
+		route: () => ({ model: registry.find("side", "direct"), thinkingLevel: "off" }) });
+	pi.on("session_start", async (_, ctx) => {
+		registry = ctx.modelRegistry;
+		const model = registry.find("agy-native", "gemini-4-neon");
+		const reply = await ctx.modelRegistry.streamSimple(model, {
+			messages: [{ role: "user", content: "title", timestamp: 1 }],
+		}, { apiKey: "source", headers: { "x-source": "source" }, env: { SOURCE: "source" } }).result();
+		writeFileSync(${JSON.stringify(out)}, JSON.stringify({ reply, received }));
+	});
+}`);
+	const run = promisify(execFile)(join(root, "node_modules/.bin/pi"), [
+		"-p", "--no-session", "--no-extensions", "--no-skills", "--no-context-files",
+		"-e", join(root, "src/index.ts"), "-e", join(root, "test/fixtures/fake-model.ts"),
+		"-e", probe, "--model", "fake/model", "hello",
+	], { cwd: dir, env: { ...process.env, PI_CODING_AGENT_DIR: dir, PI_AGY_ACP_BIN: process.execPath,
+		FAKE_MODEL_TOOLS_OUT: join(dir, "tools"), PI_OFFLINE: "1" } });
+	run.child.stdin?.end();
+	await run;
+	const { reply, received } = JSON.parse(readFileSync(out, "utf8"));
+	if (target === "side/router") {
+		assert.match(reply.errorMessage, /virtual model/i);
+		assert.equal(received, undefined);
+	} else {
+		assert.equal(reply.stopReason, "stop", reply.errorMessage);
+		assert.deepEqual(received, ["target", null, null]);
+	}
+}
+
+for (const readiness of ["absent", "other", "current", "blocked"]) {
+	test(`headless Pi forwards mail and deferred MCP, gates native actions (permissions: ${readiness})`, (t) =>
+		checkHeadlessGate(t, readiness));
+}
+
+async function checkHeadlessGate(t: TestContext, readiness: string) {
 	const dir = mkdtempSync(join(tmpdir(), "pi-agy-deferred-mcp-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const agentDir = join(dir, "agent");
@@ -139,12 +206,30 @@ test("a deferred Pi tool matching mcpTools executes end-to-end under codemode-on
 		join(agentDir, "settings.json"),
 		JSON.stringify({ defaultTools: ["+codemode"], codemode: { mode: "only" } }),
 	);
-	writeFileSync(join(agentDir, "agy-native.json"), JSON.stringify({ mcpTools: ["deferred_lookup"] }));
+	writeFileSync(join(agentDir, "agy-native.json"), JSON.stringify({ mcpTools: ["deferred_lookup"], forwardSlashCommands: true }));
 
 	const deferredExt = join(dir, "deferred-tool.mjs");
 	writeFileSync(
 		deferredExt,
 		`export default function (pi) {
+	const readiness = "${readiness}";
+	if (readiness === "current" || readiness === "blocked") {
+		pi.on("tool_call", (event) => {
+			if (event.toolName === "agy_command" && readiness === "blocked") return { block: true, reason: "blocked by policy" };
+		});
+	}
+	pi.on("session_start", (_, ctx) => {
+		if (readiness !== "absent") pi.events.emit("permissions:ready", {
+			sessionId: readiness === "other" ? "other" : ctx.sessionManager.getSessionId(),
+			adjudicatesLocally: false,
+		});
+	});
+	pi.on("context", ({ messages }) => ({ messages: [
+		{ role: "branchSummary", summary: "old branch", timestamp: 1 },
+		{ role: "compactionSummary", summary: "old conversation", timestamp: 2 },
+		{ role: "custom", customType: "mail", content: "/new mail", timestamp: 3, display: false },
+		...messages,
+	] }));
 	pi.registerTool({
 		name: "deferred_lookup",
 		label: "Deferred lookup",
@@ -189,6 +274,8 @@ test("a deferred Pi tool matching mcpTools executes end-to-end under codemode-on
 	await run;
 
 	const recorded = JSON.parse(readFileSync(mcpOut, "utf8")) as {
+		prompt: Array<{ type: string; text: string }>;
+		decision: string;
 		listJson: { result: { tools: Array<{ name: string }> } };
 		callJson: { result: { content: Array<{ type: string; text: string }>; isError?: boolean } };
 	};
@@ -196,6 +283,8 @@ test("a deferred Pi tool matching mcpTools executes end-to-end under codemode-on
 		recorded.listJson.result.tools.map((tool) => tool.name),
 		["deferred_lookup"],
 	);
+	assert.equal(recorded.decision, readiness === "current" ? "auto_approve" : "deny");
+	assert.deepEqual(recorded.prompt.map((block) => block.text), ["/new mail", "look up alpha"]);
 	assert.equal(recorded.callJson.result.isError, undefined);
 	assert.deepEqual(recorded.callJson.result.content, [{ type: "text", text: "looked up: alpha" }]);
-});
+}
