@@ -24,10 +24,11 @@ import { createTurnBridge, type TurnBridgeOptions } from "./bridge-turn.ts";
 import { DEFAULT_SYSTEM_PROMPT_SECTIONS, type AgyPermissionsMode } from "./config.ts";
 import { GATE_URL_ENV, installHook, type GateServer } from "./hook-gate.ts";
 import { AGY_API, AGY_PROVIDER_ID, createModelCatalog } from "./models.ts";
-import { renderTranscriptDelta, renderTranscriptReplay, userMessageToPromptBlocks } from "./prompt.ts";
+import { userMessagesToPromptBlocks } from "./prompt.ts";
 import { SessionManager, type SessionManagerOptions } from "./session-manager.ts";
 import { runSideRequest } from "./side-requests.ts";
 import { createMessageWriter, errorMessage, newAssistantMessage } from "./stream-writer.ts";
+import { latestAgyTurnMark, validateTurnContinuity } from "./tos-policy.ts";
 
 export {
 	AGY_COMMAND_TOOL, AGY_EDIT_TOOL, AGY_SEARCH_TOOL, AGY_SUBAGENT_TOOL, AGY_MESSAGE_TOOL, AGY_OTHER_TOOL,
@@ -49,7 +50,7 @@ export interface AgyNativeProviderOptions extends SessionManagerOptions, TurnBri
 	processPerSession?: boolean;
 	contextWindow?: number;
 	onElicitationRequest?: AgyAcpClientOptions["onElicitationRequest"];
-	/** Shown to the user when Agy starts a new session with the kept conversation. */
+	forwardSlashCommands?: boolean;
 	notify?: (message: string) => void;
 	/** Permission engine for Agy's built-in tools: Pi's `pi-gate` ("pi", default) or Agy's native engine ("agy"). */
 	permissions?: AgyPermissionsMode;
@@ -170,34 +171,39 @@ export function createAgyNativeProvider(options: AgyNativeProviderOptions): AgyN
 		const message = newAssistantMessage(model);
 		const writer = createMessageWriter(stream, message);
 		const turn = { writer, message, context, model, streamOptions };
-		if (await bridge.resumeParkedTurn(turn)) return;
-
 		let session;
+		let continuity;
 		try {
+			const conversation = forwardable(context.messages, context.messages);
+			const view = options.getSessionView?.();
+			const mark = view ? view.branchMark : latestAgyTurnMark(conversation);
+			// Check foreign turns before acquiring a transport. A native resume or fork can still fail.
+			continuity = validateTurnContinuity({ warm: mark !== undefined, conversation, mark });
+			if (!continuity.ok) {
+				writer.fail("error", continuity.reason);
+				return;
+			}
+			if (await bridge.resumeParkedTurn(turn)) return;
 			session = await sessions.acquireSession(bridge.ensureMcpServers, context.messages, model, streamOptions);
+			if (mark && !session.continuedFrom) {
+				continuity = validateTurnContinuity({ warm: false, conversation, mark });
+			}
 		} catch (error) {
 			if (signal?.aborted) writer.fail("aborted", "Request was aborted");
 			else writer.fail("error", errorMessage(error));
 			return;
 		}
 
-		const { transport, sessionId, continuedFrom: mark } = session;
-		const warm = mark !== undefined;
-		const conversation = context.messages.filter((entry) => entry.role !== "system");
-		const unseen = mark ? conversation.filter((entry) => entry.timestamp > mark.timestamp) : conversation;
-		const toSend = forwardable(unseen, conversation);
-		const replayed = !warm && toSend.some((entry) => entry.role === "assistant");
-		const latest = toSend.at(-1);
-		const promptBlocks = !warm
-			? renderTranscriptReplay(toSend)
-			: toSend.length === 1 && latest?.role === "user"
-				? userMessageToPromptBlocks(latest)
-				: renderTranscriptDelta(toSend);
-		if (!promptBlocks || promptBlocks.length === 0) {
+		if (!continuity.ok) {
+			writer.fail("error", continuity.reason);
+			return;
+		}
+		const { transport, sessionId, continuedFrom } = session;
+		const promptBlocks = userMessagesToPromptBlocks(continuity.unseenUsers, options);
+		if (promptBlocks.length === 0) {
 			writer.fail("error", "No prompt content found to send to Antigravity.");
 			return;
 		}
-		if (replayed) options.notify?.("Agy started a new session and was sent the conversation kept in Pi.");
 
 		let finalPrompt: AcpPromptBlock[] = promptBlocks;
 		try {
@@ -210,7 +216,7 @@ export function createAgyNativeProvider(options: AgyNativeProviderOptions): AgyN
 			return;
 		}
 
-		log(`prompt sid=${sessionId} warm=${warm} blocks=${finalPrompt.length}`);
+		log(`prompt sid=${sessionId} warm=${!!continuedFrom} blocks=${finalPrompt.length}`);
 		await bridge.startTurn(turn, transport, sessionId, finalPrompt);
 	}
 

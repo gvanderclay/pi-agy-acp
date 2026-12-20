@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { AssistantMessage, Message, ToolResultMessage } from "@earendil-works/pi-ai";
-import { extractPostAssistantTail, renderTranscriptDelta, renderTranscriptReplay } from "../src/prompt.ts";
+import { extractPostAssistantTail, userMessageToPromptBlocks, userMessagesToPromptBlocks } from "../src/prompt.ts";
 
 const makeAssistant = (text: string, thinking?: string): AssistantMessage => ({
 	role: "assistant",
@@ -17,42 +17,31 @@ const makeAssistant = (text: string, thinking?: string): AssistantMessage => ({
 	timestamp: 1,
 });
 
-test("renderTranscriptDelta forwards a lone user prompt as text and image blocks", () => {
-	const messages: Message[] = [
-		{
-			role: "user",
-			content: [
-				{ type: "text", text: "look at this" },
-				{ type: "image", data: "AAAA", mimeType: "image/png" },
-			],
-			timestamp: 1,
-		},
-	];
-	assert.deepEqual(renderTranscriptDelta(messages), [
-		{ type: "text", text: "look at this" },
-		{ type: "image", data: "AAAA", mimeType: "image/png" },
-	]);
+test("user messages preserve text and image order without wrapping earlier messages", () => {
+	const image = { type: "image" as const, data: "AAAA", mimeType: "image/png" };
+	assert.deepEqual(userMessagesToPromptBlocks([
+		{ role: "user", content: "Session Mail", timestamp: 1 },
+		{ role: "user", content: [image, { type: "text", text: "/path" }], timestamp: 2 },
+	]), [{ type: "text", text: "Session Mail" }, image, { type: "text", text: "/path" }]);
 });
 
-test("renderTranscriptReplay wraps prior turns and preserves latest user images", () => {
-	const messages: Message[] = [
-		{ role: "user", content: "first", timestamp: 1 },
-		makeAssistant("answer 1"),
-		{
-			role: "user",
-			content: [
-				{ type: "text", text: "second" },
-				{ type: "image", data: "BBBB", mimeType: "image/png" },
-			],
-			timestamp: 2,
-		},
-	];
-	const blocks = renderTranscriptReplay(messages)!;
-	assert.equal(blocks.length, 3);
-	assert.equal(blocks[0].type, "text");
-	assert.match((blocks[0] as { type: "text"; text: string }).text, /<conversation_history>/);
-	assert.deepEqual(blocks[1], { type: "text", text: "second" });
-	assert.deepEqual(blocks[2], { type: "image", data: "BBBB", mimeType: "image/png" });
+test("only the first non-empty text block of the entire prompt gets slash protection", () => {
+	const image = { type: "image" as const, data: "AAAA", mimeType: "image/png" };
+	assert.deepEqual(userMessagesToPromptBlocks([
+		{ role: "user", content: [image, { type: "text", text: "" }], timestamp: 1 },
+		{ role: "user", content: "/var/log/app.log", timestamp: 2 },
+		{ role: "user", content: "/plan", timestamp: 3 },
+	]), [image, { type: "text", text: "\u200b/var/log/app.log" }, { type: "text", text: "/plan" }]);
+});
+
+test("slash commands are sent literally only when enabled, without mutating the Pi message", () => {
+	const message = { role: "user" as const, content: [{ type: "text" as const, text: "/plan this" }], timestamp: 1 };
+	assert.deepEqual(userMessageToPromptBlocks(message, { forwardSlashCommands: false }), [
+		{ type: "text", text: "\u200b/plan this" },
+	]);
+	assert.deepEqual(userMessageToPromptBlocks(message, { forwardSlashCommands: true }), [
+		{ type: "text", text: "/plan this" },
+	]);
 });
 
 test("extractPostAssistantTail collects toolResults and trailing user steering", () => {
