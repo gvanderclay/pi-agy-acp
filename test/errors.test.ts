@@ -56,14 +56,30 @@ test("WarningLineFilter suppresses final quota warning lines while letting norma
 	assert.match(quotaFilter.finish(emitQuota) ?? "", /Individual quota reached/);
 	assert.equal(quotaEmitted.join(""), "");
 
-	const proseFilter = new WarningLineFilter();
-	const proseEmitted: string[] = [];
-	const emitProse = (_kind: "text" | "thinking", text: string) => proseEmitted.push(text);
-	assert.equal(proseFilter.push("text", "⚠ Check the ", emitProse), undefined);
-	assert.equal(proseFilter.push("text", "file before editing.", emitProse), undefined);
-	assert.equal(proseEmitted.join(""), "");
-	assert.equal(proseFilter.finish(emitProse), undefined);
-	assert.equal(proseEmitted.join(""), "⚠ Check the file before editing.");
+	for (const chunks of [
+		["⚠ Check the ", "file before editing."],
+		["⚠ This counter resets after each build."],
+		["⚠ Resets in 4h."],
+	]) {
+		const proseFilter = new WarningLineFilter();
+		const proseEmitted: string[] = [];
+		const emitProse = (_kind: "text" | "thinking", text: string) => proseEmitted.push(text);
+		for (const chunk of chunks) assert.equal(proseFilter.push("text", chunk, emitProse), undefined);
+		assert.equal(proseFilter.finish(emitProse), undefined);
+		assert.equal(proseEmitted.join(""), chunks.join(""));
+	}
+});
+
+test("WarningLineFilter preserves a per-minute throttle's reset details in a retryable error", () => {
+	const detail = "RESOURCE_EXHAUSTED (code 429): per-minute rate limit resets in 20s.";
+	const filter = new WarningLineFilter();
+	const emitted: string[] = [];
+	const emit = (_kind: "text" | "thinking", text: string) => emitted.push(text);
+	assert.equal(filter.push("text", `⚠ ${detail}`, emit), undefined);
+	const errorMessage = filter.finish(emit);
+	assert.ok(errorMessage?.includes(detail));
+	assert.equal(isRetryableAssistantError({ ...message(""), stopReason: "error", errorMessage }), true, errorMessage);
+	assert.equal(emitted.join(""), "");
 });
 
 test("WarningLineFilter preserves ordinary prose for split streamed and final warning notices", () => {
@@ -95,6 +111,7 @@ test("WarningLineFilter preserves ordinary prose for split streamed and final wa
 test("Pi retries short throttles but not rolling limits, even with the same 429 code", () => {
 	for (const [detail, retry] of [
 		["RESOURCE_EXHAUSTED (code 429): per-minute rate limit", true],
+		["RESOURCE_EXHAUSTED (code 429): per-minute rate limit resets in 20s.", true],
 		["RESOURCE_EXHAUSTED", true],
 		["429", true],
 		["429: Too many requests", true],

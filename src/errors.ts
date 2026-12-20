@@ -7,9 +7,9 @@ const RETRY_NOTICE = /(?<=^|\n)[^\S\n]*(?:⚠\uFE0F?[^\S\n]*)?API error \(attemp
 const FINAL_NOTICE = /^\s*⚠\uFE0F?[^\S\n]*([^\n]+?)\s*$/;
 // A trailing warning line, withheld until the turn either continues or ends on it.
 const TRAILING_WARNING = /(?<=^|\n)[^\S\n]*⚠[^\n]*\s*$/;
-// Quota/plan exhaustion language; a bare RESOURCE_EXHAUSTED or 429 is only a transient throttle.
+// A bare RESOURCE_EXHAUSTED or 429 is transient unless it reports quota exhaustion or a reset-only countdown in hours or days.
 const QUOTA_EXHAUSTED =
-	/\b(?:quota|usage limit|allowance)\b[^.\n]*\b(?:reached|exceeded|exhausted)\b|\b(?:plan|subscription)\b[^.\n]*\b(?:limit|quota|allowance|exhausted)\b|\b(?:weekly|monthly|daily|hourly|\d+-hour)\s+(?:limit|quota|allowance)\b[^.\n]*\b(?:reached|exceeded|exhausted)\b|\bresets?\s+(?:in|at|after)\b/i;
+	/\b(?:quota|usage limit|allowance)\b[^.\n]*\b(?:reached|exceeded|exhausted)\b|\b(?:plan|subscription)\b[^.\n]*\b(?:limit|quota|allowance|exhausted)\b|\b(?:weekly|monthly|daily|hourly|\d+-hour)\s+(?:limit|quota|allowance)\b[^.\n]*\b(?:reached|exceeded|exhausted)\b|^RESOURCE_EXHAUSTED \(code 429\):\s*resets in \d+[dh](?:\d+[hms])*\.?$/i;
 const TRANSIENT_RATE_LIMIT = /\bRESOURCE_EXHAUSTED\b|\brate.?limit|\btoo many requests\b|(?<![a-z0-9])429(?![a-z0-9])/i;
 const NOTICE_MARK = /^[^\S\n]*(?:⚠\uFE0F?[^\S\n]*)?/;
 const NOTICE_HEAD = "API error (attempt ";
