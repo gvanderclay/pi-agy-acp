@@ -11,9 +11,10 @@ import {
 	type BuildSystemPromptOptions,
 	type ExtensionAPI,
 	type ExtensionContext,
-	type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { resolveAgyBinary } from "./acp-client.ts";
+import { registerAgyCommands } from "./commands.ts";
 import { loadAgyNativeConfig, selectMcpTools } from "./config.ts";
 import {
 	AGY_COMMAND_TOOL,
@@ -24,17 +25,20 @@ import {
 	AGY_SEARCH_TOOL,
 	AGY_SUBAGENT_TOOL,
 	AGY_TOOL_NAMES,
-	agyTurnMark,
 	agyRoleInstructions,
 	createAgyNativeProvider,
-	type AgyTurnMark,
 	type SessionView,
 } from "./provider.ts";
-import { isSessionIncompatibleWithAgy, latestAgyTurnMark } from "./tos-policy.ts";
+import { isSessionIncompatibleWithAgy } from "./tos-policy.ts";
 import { isRecord, type AcpPermissionRequest } from "./acp-wire.ts";
+import {
+	agyEntryMarks,
+	retiredAgySessions,
+	RETIRED_SESSION_ENTRY_TYPE,
+	type AgyEntryLike,
+	type AgyTurnMark,
+} from "./session-manager.ts";
 
-/** Agy sessions a forked Pi session must not continue; the session it was forked from owns them. */
-const RETIRED_ENTRY_TYPE = "agy-native-retired";
 const COMPACTION_SUMMARY = "Pi compacted its copy of this conversation without a summary. Antigravity keeps the full conversation in its own session.";
 
 function createDebugLogger(cacheDir: string): (message: string) => void {
@@ -57,18 +61,12 @@ function createDebugLogger(cacheDir: string): (message: string) => void {
 	};
 }
 
-function turnMarks(entries: readonly SessionEntry[]): AgyTurnMark[] {
-	return entries.flatMap((entry) => (entry.type === "message" ? (agyTurnMark(entry.message as Message) ?? []) : []));
-}
-
-function retiredSessions(entries: readonly SessionEntry[]): Set<string> {
-	const retired = new Set<string>();
-	for (const entry of entries) {
-		if (entry.type !== "custom" || entry.customType !== RETIRED_ENTRY_TYPE || !isRecord(entry.data)) continue;
-		const ids = entry.data.acpSessionIds;
-		if (Array.isArray(ids)) for (const id of ids) if (typeof id === "string") retired.add(id);
+function latestMark(entries: readonly AgyEntryLike[]): AgyTurnMark | undefined {
+	let latest: AgyTurnMark | undefined;
+	for (const mark of agyEntryMarks(entries)) {
+		if (!latest || mark.timestamp >= latest.timestamp) latest = mark;
 	}
-	return retired;
+	return latest;
 }
 
 export default function agyNativeExtension(pi: ExtensionAPI): void {
@@ -104,6 +102,11 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 		return await ctx.ui.confirm(title, detail, { signal });
 	};
 
+	const getAvailableTools = () => {
+		const active = new Set(pi.getActiveTools());
+		return pi.getAllTools().filter((tool) => tool.exposure !== "hidden" && active.has(tool.name));
+	};
+
 	const handle = createAgyNativeProvider({
 		cacheDir,
 		geminiDir: join(getAgentDir(), "agy-native"),
@@ -131,37 +134,48 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 		agyMode: config.agyMode,
 		contextWindow: config.contextWindow,
 		onPermissionRequest: promptAgyPermission,
-		getAvailableTools: () => {
-			const active = new Set(pi.getActiveTools());
-			return pi
-				.getAllTools()
-				.filter((tool) => tool.exposure !== "hidden" && active.has(tool.name));
-		},
+		getAvailableTools,
 		getSystemPromptAppend: () =>
 			promptOptions ? agyRoleInstructions(promptOptions, config.systemPromptSections) : undefined,
 		getSessionView: (): SessionView | undefined => {
 			const manager = session?.sessionManager;
 			if (!manager) return undefined;
 			const all = manager.getEntries();
+			const branch = manager.getBranch();
 			const latest = new Map<string, number>();
-			for (const mark of turnMarks(all)) latest.set(mark.acpSessionId, Math.max(latest.get(mark.acpSessionId) ?? 0, mark.timestamp));
-			const messages = manager.getBranch().flatMap<Message>((entry) => {
+			for (const mark of agyEntryMarks(all)) {
+				const previous = latest.get(mark.acpSessionId);
+				latest.set(mark.acpSessionId, previous === undefined ? mark.timestamp : Math.max(previous, mark.timestamp));
+			}
+			const messages = branch.flatMap<Message>((entry) => {
 				if (entry.type !== "message") return [];
 				const { message } = entry;
 				return message.role === "system" || message.role === "user" || message.role === "assistant" || message.role === "toolResult"
 					? message : [];
 			});
 			const view = {
-				branchMark: latestAgyTurnMark(messages),
+				branchMark: latestMark(branch),
 				incompatibleReason: isSessionIncompatibleWithAgy(messages),
 				latestTimestamp: (acpSessionId: string) => latest.get(acpSessionId),
-				retired: retiredSessions(all),
+				retired: retiredAgySessions(all),
 			};
 			return view;
 		},
 	});
 
 	pi.registerProvider(handle.provider);
+	registerAgyCommands(pi, {
+		configPath: join(getAgentDir(), "agy-native.json"),
+		config,
+		geminiDir: join(getAgentDir(), "agy-native"),
+		cacheDir,
+		debugLogPath: join(cacheDir, "debug.log"),
+		resolveBinary: () => resolveAgyBinary(),
+		exec: (command, args, options) => pi.exec(command, args, options),
+		handle,
+		getProjectedMcpTools: () => selectMcpTools(getAvailableTools(), config.mcpTools).map((tool) => tool.name),
+		appendEntry: (customType, data) => pi.appendEntry(customType, data),
+	});
 
 	const run = (toolCallId: string, signal: AbortSignal | undefined) =>
 		handle.runApprovedTool(toolCallId, signal).then(({ text, isError }) => {
@@ -283,8 +297,8 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 	pi.on("session_start", (event, ctx) => {
 		session = ctx;
 		if (event.reason === "fork") {
-			const ids = [...new Set(turnMarks(ctx.sessionManager.getEntries()).map((mark) => mark.acpSessionId))];
-			if (ids.length > 0) pi.appendEntry(RETIRED_ENTRY_TYPE, { acpSessionIds: ids });
+			const ids = [...new Set(agyEntryMarks(ctx.sessionManager.getEntries()).map((mark) => mark.acpSessionId))];
+			if (ids.length > 0) pi.appendEntry(RETIRED_SESSION_ENTRY_TYPE, { acpSessionIds: ids });
 		}
 		handle.syncSession({ piSessionId: ctx.sessionManager.getSessionId(), cwd: ctx.cwd });
 		syncTools(onAgy(ctx));
