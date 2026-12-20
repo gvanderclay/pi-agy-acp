@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { createInterface } from "node:readline";
 import { test, type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
+import { promisify } from "node:util";
 import { normalizeContext, type AssistantMessage, type Message } from "@earendil-works/pi-ai";
 import type { ExecOptions, ExecResult, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import type {
@@ -239,7 +242,6 @@ function setupProvider(t: TestContext, overrides: Partial<Parameters<typeof crea
 
 function makeCtx(overrides: {
 	entries?: Array<{ type: string; message?: unknown; customType?: string; data?: unknown }>;
-	hasUI?: boolean;
 	cwd?: string;
 	idle?: boolean;
 	pending?: boolean;
@@ -260,7 +262,8 @@ function makeCtx(overrides: {
 			confirm: async () => false,
 			input: async () => undefined,
 		},
-		hasUI: overrides.hasUI ?? true,
+		mode: "tui",
+		hasUI: true,
 		cwd: overrides.cwd ?? "/work",
 		isIdle: () => overrides.idle ?? true,
 		hasPendingMessages: () => overrides.pending ?? false,
@@ -410,7 +413,7 @@ test("usage JSON parser handles snake/camel fields, nested wrappers, and hides u
 	assert.equal(formatUsageReport(parseUsageJson({ groups: [] })), "No quota buckets returned by agy usage --json.");
 });
 
-test("/agy usage runs agy usage --json and formats bars without leaking raw output", async (t) => {
+test("/agy usage labels the default CLI quota and formats bars without leaking raw output", async (t) => {
 	const payload = {
 		groups: [{
 			buckets: [
@@ -429,6 +432,7 @@ test("/agy usage runs agy usage --json and formats bars without leaking raw outp
 	const harness = makeCtx();
 	await handleAgyCommand("usage", harness.ctx, deps);
 	const output = harness.notifications.at(-1)?.message ?? "";
+	assert.match(output, /default CLI account/i);
 	assert.match(output, /5-hour: \[#{8}-{12}\] 40%/);
 	assert.match(output, /Weekly: \[#{16}-{4}\] 80%/);
 	assert.doesNotMatch(output, /person@example\.com/);
@@ -444,7 +448,9 @@ test("/agy usage failures stay generic and never print stderr secrets", async (t
 	const failure = harness.notifications.at(-1);
 	assert.equal(failure?.type, "error");
 	assert.match(failure?.message ?? "", /agy usage failed \(exit code 1\)/);
-	assert.doesNotMatch(failure?.message ?? "", /super-secret/);
+	assert.match(failure?.message ?? "", /default CLI account/i);
+	assert.match(failure?.message ?? "", /\/opt\/homebrew\/bin\/agy login\b/);
+	assert.doesNotMatch(failure?.message ?? "", /super-secret|(?:^|\s)\/agy login\b/);
 
 	const malformed = stubDeps(t, {
 		exec: async () => ({ stdout: "{\"secret\":\"nope\"", stderr: "", code: 0, killed: false, truncated: false }),
@@ -597,33 +603,94 @@ test("persistAgyMode creates the config file when absent", (t) => {
 	assert.deepEqual(JSON.parse(readFileSync(configPath, "utf8")), { agyMode: "auto" });
 });
 
-test("/agy sessions lists cwd sessions headlessly without loading", async (t) => {
-	const listCalls: Array<{ cwd: string; signal?: AbortSignal }> = [];
-	let loadCalls = 0;
-	const { deps } = stubDeps(t, {
-		handle: stubHandle({
-			listSessions: async (options) => {
-				listCalls.push(options);
-				return [
-					{ sessionId: "s-1", cwd: "/work", title: "First", updatedAt: "2026-12-20T00:00:00Z" },
-					{ sessionId: "s-2", cwd: "/work", title: "Second" },
-				];
-			},
-			loadSession: async (sessionId) => {
-				loadCalls += 1;
-				return { sessionId };
-			},
-		}),
+function setupCommandCli(t: TestContext) {
+	const root = resolve(import.meta.dirname, "..");
+	const dir = mkdtempSync(join(tmpdir(), "pi-agy-command-cli-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const fakeAgy = join(dir, "fake-agy");
+	writeFileSync(fakeAgy, `#!/usr/bin/env node
+const { createInterface } = require("node:readline");
+if (process.argv[2] === "--version") {
+	console.log("1.6.1");
+} else if (process.argv[2] === "acp") {
+	createInterface({ input: process.stdin }).on("line", (line) => {
+		const { id, method, params } = JSON.parse(line);
+		let result;
+		if (method === "initialize") {
+			result = { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { list: {} } } };
+		} else if (method === "session/list" && params.cwd === process.cwd()) {
+			result = { sessions: [
+				{ sessionId: "s-1", cwd: process.cwd(), title: "First" },
+				{ sessionId: "s-2", cwd: process.cwd(), title: "Second" },
+				{ sessionId: "s-other", cwd: process.cwd() + "/other", title: "Other" },
+			] };
+		} else {
+			process.exit(1);
+		}
+		console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
 	});
-	const harness = makeCtx({ hasUI: false });
-	await handleAgyCommand("sessions", harness.ctx, deps);
-	assert.deepEqual(listCalls.map((call) => call.cwd), ["/work"]);
-	const output = harness.notifications.at(-1)?.message ?? "";
-	assert.match(output, /First \[s-1\]/);
-	assert.match(output, /Second \[s-2\]/);
-	assert.match(output, /Run \/agy sessions in interactive mode to load one/);
-	assert.equal(harness.selectCalls.length, 0);
-	assert.equal(loadCalls, 0);
+} else {
+	process.exit(1);
+}
+`, { mode: 0o755 });
+	const agentDir = join(dir, "agent");
+	mkdirSync(agentDir);
+	const modelCalls = join(dir, "model-calls.jsonl");
+	const run = (...args: string[]) => promisify(execFile)(join(root, "node_modules/.bin/pi"), [
+		"--no-session", "--no-extensions", "--no-skills", "--no-context-files",
+		"-e", join(root, "src/index.ts"), "-e", join(root, "test/fixtures/fake-model.ts"),
+		"--model", "fake/model", ...args,
+	], {
+		cwd: dir,
+		env: { ...process.env, PI_CODING_AGENT_DIR: agentDir, FAKE_MODEL_TOOLS_OUT: modelCalls, PI_AGY_ACP_BIN: fakeAgy, PI_OFFLINE: "1" },
+		timeout: 10_000,
+	});
+	return { run, root, agentDir, modelCalls };
+}
+
+test("pi -p '/agy sessions' displays cwd sessions without a model call", async (t) => {
+	const { run, modelCalls } = setupCommandCli(t);
+	const pending = run("-p", "/agy sessions");
+	pending.child.stdin?.end();
+	const { stdout, stderr } = await pending;
+	assert.equal(stdout, "");
+	assert.match(stderr, /First \[s-1\]/);
+	assert.match(stderr, /Second \[s-2\]/);
+	assert.doesNotMatch(stderr, /s-other|Loaded Antigravity session|Could not load/);
+	assert.match(stderr, /Run \/agy sessions in interactive mode to load one/);
+	assert.equal(existsSync(modelCalls), false);
+});
+
+test("pi --mode json '/agy help' keeps diagnostics off the event stream and out of model history", async (t) => {
+	const { run, modelCalls } = setupCommandCli(t);
+	const pending = run("--mode", "json", "/agy help");
+	pending.child.stdin?.end();
+	const { stdout, stderr } = await pending;
+	const records = stdout.trim().split("\n").map((line) => JSON.parse(line));
+	assert.equal(records[0]?.type, "session");
+	assert.ok(records.every((record) => !/^(message_|agent_|entry_appended)/.test(record.type)), stdout);
+	assert.equal(existsSync(modelCalls), false);
+	assert.match(stderr, /Usage: \/agy <command>/);
+	assert.match(stderr, /usage\s+.*default CLI account/i);
+});
+
+test("RPC /agy status notifies the client and only reports active MCP matches", async (t) => {
+	const { run, root, agentDir, modelCalls } = setupCommandCli(t);
+	writeFileSync(join(agentDir, "agy-native.json"), JSON.stringify({ mcpTools: ["diagnostic_*"] }));
+	const pending = run("--mode", "rpc", "-e", join(root, "test/fixtures/diagnostic-tools.ts"));
+	const lines = createInterface({ input: pending.child.stdout! });
+	lines.on("line", (line) => {
+		if (line.includes('"id":"status"')) pending.child.stdin?.end();
+	});
+	pending.child.stdin?.write(JSON.stringify({ id: "status", type: "prompt", message: "/agy status" }) + "\n");
+	const { stdout, stderr } = await pending;
+	const records = stdout.trim().split("\n").map((line) => JSON.parse(line));
+	assert.ok(records.some((record) => record.id === "status" && record.success && record.data?.disposition === "handled"), stdout);
+	const notice = records.find((record) => record.type === "extension_ui_request" && record.method === "notify");
+	assert.equal(notice?.notifyType, "info", stdout);
+	assert.match(notice?.message ?? "", /^Projected MCP tools: diagnostic_active$/m);
+	assert.doesNotMatch(stderr, /Projected MCP tools/);
+	assert.equal(existsSync(modelCalls), false);
 });
 
 test("/agy sessions loads only after explicit choice into an empty idle branch", async (t) => {

@@ -40,7 +40,8 @@ export interface AgyCommandDeps {
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
 function notify(ctx: ExtensionCommandContext, message: string, type: "info" | "warning" | "error" = "info"): void {
-	ctx.ui.notify(message, type);
+	if (ctx.hasUI) ctx.ui.notify(message, type);
+	else process.stderr.write(`${message}\n`);
 }
 
 function shellQuote(value: string): string {
@@ -382,31 +383,31 @@ async function runDoctor(ctx: ExtensionCommandContext, deps: AgyCommandDeps): Pr
 }
 
 async function runUsage(ctx: ExtensionCommandContext, deps: AgyCommandDeps): Promise<void> {
+	const report = (message: string, type: "info" | "error" = "info"): void =>
+		notify(ctx, `Antigravity quota (default CLI account, not Pi's isolated ACP profile):\n${message}`, type);
 	const binary = deps.resolveBinary();
 	if (!binary) {
-		notify(ctx, "agy usage unavailable: agy was not found (install it or set PI_AGY_ACP_BIN).", "error");
+		report("agy usage unavailable: agy was not found (install it or set PI_AGY_ACP_BIN).", "error");
 		return;
 	}
 	let result: ExecResult;
 	try {
 		result = await deps.exec(binary, ["usage", "--json"], { timeout: 20_000 });
 	} catch (error) {
-		notify(ctx, `agy usage failed to start: ${errorText(error)}`, "error");
+		report(`agy usage failed to start: ${errorText(error)}`, "error");
 		return;
 	}
 	if (result.code !== 0 || result.killed || result.truncated) {
-		notify(
-			ctx,
-			`agy usage failed (exit code ${result.code}${result.killed ? ", stopped" : ""}${result.truncated ? ", output truncated" : ""}). Check that agy is signed in and try /agy login.`,
+		report(
+			`agy usage failed (exit code ${result.code}${result.killed ? ", stopped" : ""}${result.truncated ? ", output truncated" : ""}). If sign-in is needed, run ${shellQuote(binary)} login in a terminal.`,
 			"error",
 		);
 		return;
 	}
 	try {
-		const report = parseUsageJson(result.stdout);
-		notify(ctx, formatUsageReport(report));
+		report(formatUsageReport(parseUsageJson(result.stdout)));
 	} catch (error) {
-		notify(ctx, errorText(error), "error");
+		report(errorText(error), "error");
 	}
 }
 
@@ -530,10 +531,10 @@ const COMMAND_HELP = [
 	"Usage: /agy <command>",
 	"  status                         Show binary, permissions, mode, session, sandbox, MCP tools, sideRequestModel",
 	"  doctor                         Zero-token health check (binary, ACP initialize, auth, hook, MCP, ToS config)",
-	"  usage                          Show 5-hour and weekly quota from agy usage --json",
+	"  usage                          Show 5-hour and weekly quota for the default CLI account (not Pi's ACP profile)",
 	`  mode [${AGY_COMMAND_MODES.join("|")}]   Inspect or switch Agy execution mode`,
 	"  sessions                       List Agy sessions for this cwd; load one interactively into an empty Pi branch",
-	"  login                          Show the exact agy acp sign-in command without running it",
+	"  login                          Show the isolated ACP profile sign-in command without running it",
 ].join("\n");
 
 export async function handleAgyCommand(

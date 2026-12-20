@@ -102,6 +102,11 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 		return await ctx.ui.confirm(title, detail, { signal });
 	};
 
+	const getAvailableTools = () => {
+		const active = new Set(pi.getActiveTools());
+		return pi.getAllTools().filter((tool) => tool.exposure !== "hidden" && active.has(tool.name));
+	};
+
 	const handle = createAgyNativeProvider({
 		cacheDir,
 		geminiDir: join(getAgentDir(), "agy-native"),
@@ -129,12 +134,7 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 		agyMode: config.agyMode,
 		contextWindow: config.contextWindow,
 		onPermissionRequest: promptAgyPermission,
-		getAvailableTools: () => {
-			const active = new Set(pi.getActiveTools());
-			return pi
-				.getAllTools()
-				.filter((tool) => tool.exposure !== "hidden" && active.has(tool.name));
-		},
+		getAvailableTools,
 		getSystemPromptAppend: () =>
 			promptOptions ? agyRoleInstructions(promptOptions, config.systemPromptSections) : undefined,
 		getSessionView: (): SessionView | undefined => {
@@ -173,8 +173,7 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 		resolveBinary: () => resolveAgyBinary(),
 		exec: (command, args, options) => pi.exec(command, args, options),
 		handle,
-		getProjectedMcpTools: () =>
-			selectMcpTools(pi.getAllTools().filter((tool) => tool.exposure !== "hidden"), config.mcpTools).map((tool) => tool.name),
+		getProjectedMcpTools: () => selectMcpTools(getAvailableTools(), config.mcpTools).map((tool) => tool.name),
 		appendEntry: (customType, data) => pi.appendEntry(customType, data),
 	});
 
