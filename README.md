@@ -1,116 +1,283 @@
 # pi-agy-acp
 
 A [Pi](https://docs.pi.dev/latest/) provider (`agy-native`) that runs Google's
-stock Antigravity agent (`agy acp`) inside Pi. Agy keeps its own prompt, tools
-and conversation history; Pi supplies the interface and decides which of Agy's
-tool calls may run.
-
-## How it works
-
-1. **Stock Agy.** The provider starts `agy acp --gemini-dir ~/.pi/agent/agy-native`
-   and an honest `clientInfo`. Pi's Agy keeps its own settings, hooks,
-   skills, MCP servers and conversations in that folder, apart from the Agy
-   you run in a terminal (`~/.gemini`). A local sign-in is shared through
-   the system keyring; over SSH, Agy keeps it in a file in that folder, so
-   Pi's Agy needs its own sign-in (see [Requirements](#requirements)). A repo's own
-   `AGENTS.md` and `.agents/` still load. It sends no tools. Of Pi's
-   system prompt it sends only the role instructions, appended to Agy's own
-   prompt through `_meta.antigravity.systemPrompt.append` on every
-   `session/new` and `session/resume`: the `--append-system-prompt` text
-   and Squire's `squire_delegate_task` section. A normal Pi session has
-   neither, so Agy runs with its stock prompt.
-2. **Every Agy tool call goes through Pi.** On first use the provider adds a
-   `pi-gate` `PreToolUse` entry to `~/.pi/agent/agy-native/config/hooks.json`
-   (other entries are kept) that runs
-   `~/.pi/agent/cache/agy-native/pi-gate-hook.mjs`. The script asks the Pi
-   session that started this `agy acp`; run without one, it answers `allow`.
-3. **Approval tool calls.** Pi sees each Agy tool call as a tool call of its
-   own, so pi-permission-system, auto-mode and the approval dialog apply:
-   - `run_command` → `agy_command { command, cwd }` (configure it as a shell
-     tool: `"shellTools": { "agy_command": { "commandArgument": "command", "workdirArgument": "cwd" } }`);
-   - `read_file` → Pi's own `read { path }`, checked against read rules;
-   - `edit_file`, `write_file` → `agy_edit { path }`;
-   - `search_web` → `agy_search_web { query }`;
-   - `invoke_subagent` → `agy_invoke_subagent { arguments }`, and
-     `send_message` → `agy_send_message { arguments }`;
-   - anything else → `agy_tool { tool, arguments, path? }`.
-
-   Pi rules match an extension tool by name and `path` only, so each known
-   Agy tool has its own name; a rule on `agy_tool` covers the tools Agy adds
-   later.
-
-   If Pi blocks the call, Agy is told Pi's reason. If Pi allows it, Agy runs
-   it and its output becomes the Pi tool result. Subagent calls are gated the
-   same way and marked `subagent`; Pi cannot see their output. Calls that
-   arrive while no Pi turn is running are denied.
-4. **Turns and side requests.** Every turn reaches Agy, including ones an
-   extension starts (mail, finished background tasks) and the messages
-   extensions add. Side requests (summaries, handoffs) run on a separate Agy
-   session that is closed afterwards; their instructions go first in the
-   prompt and their tool calls are denied. Compaction keeps Agy's session and
-   writes a fixed summary instead of asking a model.
-5. **History.** Each Agy reply records its Agy session id. The next message
-   continues that session, after a restart too (`session/resume`),
-   with turns another model answered in between sent as context. After a fork,
-   or a `/tree` jump that drops Agy's latest reply, Agy starts a fresh session
-   and is sent the conversation Pi kept.
-6. **Turn control.** Esc cancels the Agy turn; a message typed while Agy works
-   is sent as a steering prompt.
-
-Pi's context meter counts Pi's own transcript; Agy's token counts are still
-reported for cost.
+stock Antigravity CLI (`agy acp`) inside Pi. Antigravity keeps its own system
+prompt, built-in tools, and conversation state; Pi provides the UI, permission
+gating, and optional opt-in MCP projection for non-builtin Pi extension tools.
 
 ## Requirements
 
-- Antigravity CLI (`agy` 1.5.18) installed and signed in, on `PATH` or set in
-  `PI_AGY_ACP_BIN`. Signing in with `agy` on the machine itself covers Pi.
-  Over SSH (tmux inside SSH too), sign Pi's Agy in separately:
+- **Pi** `>= 1.10.0` (verified against `1.10.0`) on **Node** `>= 22.19.0`.
+- **Antigravity CLI (`agy`)** `1.6.x` (`1.6.1` CLI checked), installed on `PATH`
+  or pointed to by `PI_AGY_ACP_BIN`.
 
-  ```sh
-  agy acp --gemini-dir ~/.pi/agent/agy-native --login
-  ```
-- Pi `>= 1.6.0` on Node `>= 22.19.0`.
+## Installation & Sign-In
 
-## Installation
-
-Add to `~/.pi/agent/settings.json` under `packages`:
+Add the package to `~/.pi/agent/settings.json` under `packages`:
 
 ```json
 "git:github.com/gvanderclay/pi-agy-acp"
 ```
 
-Then `/reload` Pi and pick an `agy-native/*` model with `/model`.
+Reload Pi with `/reload` and select an `agy-native/*` model with `/model`.
 
-## Environment variables
+### Isolated ACP profile
 
-- `PI_AGY_ACP_BIN`: path to the `agy` binary (default: found on `PATH`,
-  `/opt/homebrew/bin` or `/usr/local/bin`).
-- `PI_AGY_ACP_DEBUG=1`: log the ACP lifecycle, hook decisions and per-turn usage
-  to `~/.pi/agent/cache/agy-native/debug.log`.
-- `PI_AGY_ACP_DISABLE_NATIVE_FORK=1`: disable SQLite copy-on-rewind forking and
-  always replay on `/fork` or `/tree` jumps.
+The provider launches:
 
-## Optional configuration
+```sh
+agy acp --process-per-session --gemini-dir ~/.pi/agent/agy-native
+```
 
-Create `~/.pi/agent/agy-native.json` to project selected Pi extension tools
-(such as Squire or Session Mail) to Agy over a per-session local HTTP MCP server
-while keeping Agy's stock prompt and file/shell tools:
+(`--sandbox` is added when `"sandbox": true` is configured, and
+`--process-per-session` can be turned off with `"processPerSession": false`.)
+
+Using `--gemini-dir ~/.pi/agent/agy-native` keeps Pi's Antigravity settings,
+hooks, skills, MCP servers, and conversations separate from your terminal CLI
+folder (`~/.gemini`). Repository `AGENTS.md` and `.agents/` files still load
+normally.
+
+On a local desktop machine, sign-in is typically shared via the system keyring.
+Over SSH (including tmux inside SSH), or whenever Pi's isolated profile is
+signed out, sign it in separately in a terminal:
+
+```sh
+agy acp --gemini-dir ~/.pi/agent/agy-native --login
+```
+
+You can also run `/agy login` inside Pi to print the exact command for your
+resolved `agy` binary and profile directory; Pi never runs login for you.
+
+## `/agy` Commands
+
+| Command | Behavior |
+| --- | --- |
+| `/agy status` | Shows resolved `agy` binary & version, permissions mode (`pi` vs `agy`), active/configured ACP execution mode, current ACP session ID, sandbox setting, projected MCP tools, and `sideRequestModel`. |
+| `/agy doctor` | Zero-token health check (never sends a model prompt). Checks binary resolution, `agy --version`, ACP `initialize` capabilities (`resume`, `fork`, `list`, `systemPrompt.append`, auth methods), temporary `session/new` auth probe for `~/.pi/agent/agy-native` (skipped during an active turn), `pi-gate` hook status (skipped in `agy` permission mode), MCP `tools/list` self-test when `mcpTools` is configured, ToS config invariants (configuration check only, not binary provenance), and debug log path. |
+| `/agy usage` | Runs `agy usage --json` (zero tokens) and formats 5-hour and weekly quota bars. **Account caveat:** `agy usage --json` reports the **default CLI account**, not Pi's isolated `~/.pi/agent/agy-native` ACP profile. |
+| `/agy mode [default\|accept-edits\|auto\|plan]` | Displays or switches Antigravity's native ACP execution mode (only while idle) and persists `agyMode` in `~/.pi/agent/agy-native.json`. Mode is re-applied after `session/resume`, `session/fork`, and `session/load`. |
+| `/agy sessions` | Lists Antigravity sessions for the current `cwd` via ACP `session/list`. In interactive mode on an idle, fresh empty Pi branch (`/new`), lets you pick a session to attach via ACP `session/load` so your next prompt continues it. |
+| `/agy login` | Prints the isolated ACP profile sign-in command (`agy acp --gemini-dir ~/.pi/agent/agy-native --login`) without executing it. |
+
+Running `/agy` or `/agy help` prints this command summary.
+
+## Configuration
+
+All configuration is global-only in `~/.pi/agent/agy-native.json` (never read
+from repository files). When the file is absent, `agy-native` runs stock Agy
+with Pi permission gating and no MCP server.
 
 ```json
 {
+  "permissions": "pi",
+  "sandbox": false,
+  "agyMode": "default",
   "mcpTools": ["delegate", "delegation_*", "session_mail_*"],
-  "systemPromptSections": ["squire_delegate_task", "squire_parent_delegation"]
+  "systemPromptSections": ["squire_delegate_task", "squire_parent_delegation"],
+  "sideRequestModel": "openai/gpt-4o-mini",
+  "processPerSession": true,
+  "idleReleaseMinutes": 30,
+  "mcpPreDetachMs": 0,
+  "mcpProgressIntervalMs": 15000,
+  "forwardSlashCommands": false
 }
 ```
 
-Built-in Pi file/shell tools (`read`, `write`, `edit`, `bash`, `codemode`) and
-`agy_*` approval tools are never projected. Without this file, no MCP server is
-started.
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `permissions` | `"pi" \| "agy"` | `"pi"` | Permission engine for Agy's built-in tools (`pi` uses the `pi-gate` `PreToolUse` hook; `agy` uses Agy's native permission prompts). |
+| `sandbox` | `boolean` | `false` | Passes `--sandbox` to `agy acp` to run terminal commands in Agy's OS sandbox. |
+| `agyMode` | `"default" \| "accept-edits" \| "auto" \| "plan"` | unset | Default ACP execution mode applied to new, resumed, forked, and loaded sessions. |
+| `mcpTools` | `string[]` | `[]` | Exact names or `*`-glob patterns of Pi extension tools to project over the local `host` MCP server. |
+| `systemPromptSections` | `string[]` | `["squire_delegate_task"]` | Pi system prompt section keys (alongside `--append-system-prompt`) forwarded via `_meta.antigravity.systemPrompt.append`. |
+| `sideRequestModel` | `"<provider>/<modelId>"` | unset | Opt-in non-Agy model for stateless Pi side requests (titles, summaries, handoffs). Rejects `agy-native/*` and Pi virtual/router models. |
+| `processPerSession` | `boolean` | `true` | Passes `--process-per-session` to `agy acp`. |
+| `idleReleaseMinutes` | `number` (integer `>= 0`) | `30` | Releases idle `agy acp` workers after this many quiet minutes (`0` disables). Deferred during active turns, temporary probes, or observed activity; the next turn transparently resumes via `session/resume`. |
+| `mcpPreDetachMs` | `number` | `0` | Optional early-detach timer before Agy's ~180s MCP timeout. `0` disables; positive values clamp to `5000`–`175000` ms. |
+| `mcpProgressIntervalMs` | `number` | `15000` | Interval for SSE progress/keepalive frames on open MCP calls. Clamped to `1000`–`60000` ms. |
+| `contextWindow` | `number` | unset | Optional context window override, clamped to `65537`–`1048576`. Defaults are `512000` (Gemini), `200000` (Claude), and `128000` (GPT). |
+| `forwardSlashCommands` | `boolean` | `false` | When `false`, leading `/` on a user prompt is prefixed with `\u200b` so paths like `/var/log/app.log` or prose starting with `/plan` are not parsed as Agy slash commands. |
 
-## Development
+### Environment variables
+
+- `PI_AGY_ACP_BIN`: explicit path to the `agy` binary (default lookup: `PATH`,
+  `/opt/homebrew/bin`, `/usr/local/bin`).
+- `PI_AGY_ACP_DEBUG=1`: writes ACP lifecycle, hook decisions, and per-turn
+  usage logs to `~/.pi/agent/cache/agy-native/debug.log`.
+- `PI_AGY_ACP_LIVE=1`: opts in to live tests (`pnpm test:live`); never set by
+  `pnpm check`.
+
+## Permissions & Tool Mapping
+
+### `permissions: "pi"` (default)
+
+On first use, the provider installs a `pi-gate` `PreToolUse` entry in
+`~/.pi/agent/agy-native/config/hooks.json` (preserving other entries) pointing
+to `~/.pi/agent/cache/agy-native/pi-gate-hook.mjs`. The script posts hook
+inputs to an ephemeral loopback HTTP gate server (`PI_AGY_GATE_URL`) owned by
+the Pi session; if `PI_AGY_GATE_URL` is unset (for example, `agy` run outside
+Pi or in `permissions: "agy"`), the script answers `allow`.
+
+Each Agy tool call appears in Pi as a corresponding tool call so Pi's
+permission rules, auto-mode, and approval dialogs apply:
+
+| Agy tool | Registered Pi tool | Arguments |
+| --- | --- | --- |
+| `run_command` | `agy_command` | `{ command, cwd, subagent? }` |
+| `read_file`, `view_file` | `read` (Pi built-in) | `{ path }` |
+| `edit_file`, `write_file` | `agy_edit` | `{ path, subagent? }` |
+| `search_web` | `agy_search_web` | `{ query, subagent? }` |
+| `invoke_subagent` | `agy_invoke_subagent` | `{ arguments, subagent? }` |
+| `send_message` | `agy_send_message` | `{ arguments, subagent? }` |
+| Any other Agy tool | `agy_tool` | `{ tool, arguments, path?, subagent? }` |
+
+To apply shell permission rules to `agy_command`, configure it as a shell tool:
+
+```json
+{
+  "shellTools": {
+    "agy_command": {
+      "commandArgument": "command",
+      "workdirArgument": "cwd"
+    }
+  }
+}
+```
+
+- **Headless Pi readiness:** in non-interactive/headless Pi sessions
+  (`!ctx.hasUI`), `pi-gate` fails closed and denies tool calls unless a Pi
+  permission extension has announced readiness for that session via
+  `permissions:ready` (`{ sessionId }`) on Pi's event bus.
+- **No active turn:** tool calls arriving outside an active Pi turn (or on
+  temporary sessions) are denied.
+- **Subagent calls:** gated through the same approval tools and tagged with
+  `subagent: true`.
+- **Own MCP tools:** `mcp_host_*` calls are auto-approved at `pi-gate` so they
+  are not double-prompted before Pi executes the underlying extension tool.
+
+### `permissions: "agy"`
+
+Delegates built-in tool approvals to Antigravity's native permission engine.
+ACP `session/request_permission` requests are shown in Pi's UI when interactive
+and fail closed (`false`) when headless. Existing `pi-gate` entries in
+`hooks.json` are left intact so concurrent `permissions: "pi"` sessions keep
+working.
+
+## Selective MCP Projection (`host`) & Guardrails
+
+When `mcpTools` is non-empty and matches active or deferred Pi extension tools,
+the provider starts an ephemeral loopback Streamable HTTP MCP server named
+`host` (`http://127.0.0.1:<port>/mcp`) and attaches it to ACP sessions with
+`antigravity/alwaysLoad: true`.
+
+- **Allowlist & reserved tools:** built-in Pi file/search/shell tools (`read`,
+  `write`, `edit`, `bash`, `codemode`, `grep`, `find`, `ls`), tools marked
+  `sourceInfo.source === "builtin"` (or `builtin:` paths), and `agy_*` approval
+  tools are never projected—even if `mcpTools` contains `"*"`.
+- **Loopback security:** both the `host` MCP server and the `pi-gate` server
+  bind to `127.0.0.1`, require loopback `Host` (and loopback `Origin` when
+  present), verify per-session random tokens with `timingSafeEqual`, and cap
+  request bodies at 4 MiB.
+- **Guardrails & honest limits:**
+  - `mcpPreDetachMs` defaults to `0` (disabled) so synchronous tools (such as
+    `pi-session-mail`) do not drop late replies.
+  - Periodic SSE `notifications/progress` (when Agy sends a `progressToken`)
+    and `: keepalive` comments (`mcpProgressIntervalMs`, default `15000` ms)
+    keep the HTTP stream active, **but are not guaranteed to extend Agy's
+    ~180s MCP client deadline**.
+  - Enabling `mcpPreDetachMs` (`5000`–`175000` ms) settles the MCP call with a
+    detachment message before Agy aborts it, **with no late result handle**—the
+    model cannot fetch the detached tool's eventual output later.
+  - **Long unattended synchronous asks (> ~180s) are unsupported** over the MCP
+    bridge; long-running tools should use an async start/poll pattern.
+
+## Sessions, Model Switching, Forking & Compaction
+
+- **Same-provider switching (`agy → agy`):** switching between `agy-native/*`
+  models or changing thinking effort (`off`/`none`, `low`, `medium`, `high`,
+  `xhigh`, `max` as advertised) updates the active ACP session natively via
+  `session/set_config_option` with full server-side history preserved.
+- **Cross-provider switching (strict, no replay):** transcript replay and delta
+  injection are removed. Switching `non-agy → agy` in a session with existing
+  turns, or `agy → non-agy → agy`, shows a warning toast on `model_select` and
+  fails fast before launching `agy` on send. Start `/new` to use Antigravity.
+  This guard checks the full branch and survives Pi compaction.
+- **Resume, `/fork`, and `/tree`:** each Agy reply records its ACP session ID
+  (and optional message ID). Normal turns continue via `session/resume`.
+  Forked Pi sessions and `/tree` rewinds use official ACP `session/fork` (with
+  the recorded message ID when rewinding before the tip). If `session/resume`
+  or `session/fork` fails, the turn fails fast instead of replaying history.
+- **Compaction:** `session_before_compact` writes a fixed placeholder summary
+  to Pi's transcript without calling a model, and `compactionSummary` /
+  `branchSummary` entries are filtered out before Agy sees them so Agy keeps
+  its own full conversation intact.
+- **Turn control:** `Esc` cancels the active ACP turn; typing while Agy works
+  sends a steering prompt.
+
+## Side Requests & `sideRequestModel` Disclosure
+
+Stateless Pi side requests (titles, summaries, handoffs, etc.) **never** run on
+Antigravity:
+
+- **Default (`sideRequestModel` unset):** side requests fail fast with an error
+  explaining how to configure `sideRequestModel`.
+- **Explicit opt-in (`"sideRequestModel": "<provider>/<modelId>"`):** delegates
+  stateless side requests through Pi's model registry using that provider's own
+  authentication. `agy-native/*` targets and Pi virtual/router models are
+  rejected, and recursive re-entry is blocked.
+- **Data disclosure:** opting in to `sideRequestModel` sends the side request's
+  system instructions, prompt, and whatever conversation messages/context Pi
+  includes in that side request to the configured non-Antigravity provider.
+
+## UI, Elicitation & Activity Widget
+
+- **Tool renderers:** `agy_command`, `agy_edit`, `agy_search_web`,
+  `agy_invoke_subagent`, `agy_send_message`, and `agy_tool` render structured
+  call previews, exit codes, and syntax-highlighted diffs from ACP tool updates.
+- **Interactive forms (ACP elicitation):** supports ACP form elicitation
+  (`mode: "form"` or omitted) for flat object schemas with `string` (including
+  `enum`, `minLength`, `maxLength`), `number`/`integer` (`minimum`, `maximum`),
+  `boolean`, or empty-object confirmations via Pi's `select` / `input` /
+  `confirm` dialogs.
+  - *Limitations:* URL-mode elicitations, nested objects/arrays, unsupported
+    schema keywords, headless sessions, and cancelled turns all fail closed
+    with `{ action: "cancel" }`.
+- **Read-only activity widget:** displays running native Agy subagents and
+  background tasks in Pi's `agy-activity` widget and `agy` status badge.
+  - *Limitations:* tracks **only observed official ACP `session/update`
+    events** (`tool_call`, `tool_call_update`, `subagent_update`,
+    `state_update`, `terminal_update`). It never polls Agy's `brain/` directory
+    or private state files. If Agy omits a terminal completion update, the
+    widget may continue reporting activity—which can delay `idleReleaseMinutes`
+    worker release until the turn is aborted, the branch changes, or the worker
+    disconnects.
+
+## ToS Compliance Boundary
+
+This table summarizes **auditable technical behavior** implemented in `src/`
+and asserted in `test/tos-policy.test.ts`. It is a technical boundary
+description, not legal advice, a guarantee of compliance, or an endorsement by
+Google.
+
+| Boundary | Technical behavior in `pi-agy-acp` |
+| --- | --- |
+| Stock binary & auth | Spawns only `agy acp` with honest `clientInfo` (`pi-agy-acp`). Never reads, copies, or forwards OAuth/credential/token files; never sets `SSH_CONNECTION`; never runs login automatically. |
+| Prompt & built-in ownership | Never passes `--agent`, `--dangerously-skip-permissions`, or `--include-default-customizations=false`. Only appends configured role sections and `--append-system-prompt` via `_meta.antigravity.systemPrompt.append`. Built-in Pi tools (`read`, `write`, `edit`, `bash`, `codemode`, `grep`, `find`, `ls`, `builtin:*`) and `agy_*` are never projected over MCP. |
+| No stateless Agy proxying | Stateless side requests never execute on `agy-native`; they fail fast by default or delegate to an explicitly configured non-Agy, non-virtual `sideRequestModel`. |
+| Conversation state ownership | Uses official ACP `session/new`, `session/resume`, `session/fork`, `session/list`, and `session/load`. Contains no SQLite access and no transcript replay/delta injection. |
+| Extension boundaries | Uses only official ACP JSON-RPC, official `PreToolUse` hooks (`config/hooks.json`), and an opt-in token-authenticated loopback HTTP MCP server (`host`). Activity UI reads ACP updates only (no private state-file polling). |
+| Security & headless defaults | Loopback `Host`/`Origin` validation, `timingSafeEqual` token auth, and 4 MiB body limits on both HTTP servers. Config is global-only (`~/.pi/agent/agy-native.json`). Headless permissions and elicitation fail closed unless explicitly authorized. |
+
+## Development & Testing
 
 ```bash
-pnpm typecheck
-pnpm test
-pnpm test:live   # real agy acp; installs the pi-gate hook entry
+pnpm typecheck    # TypeScript check (offline)
+pnpm test         # Unit & policy test suite (offline, zero tokens)
+pnpm check        # typecheck + test (offline, zero tokens)
+pnpm test:live    # Opt-in live tests (sets PI_AGY_ACP_LIVE=1)
 ```
+
+Normal `pnpm check` is **100% offline** and makes no live Antigravity or LLM
+calls. `pnpm test:live` is opt-in (guarded by `PI_AGY_ACP_LIVE=1`), runs
+against real `agy acp`, and **consumes real Antigravity model tokens/quota**
+(using `gemini-4-hydrogen` at `low` effort).
