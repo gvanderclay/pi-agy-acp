@@ -832,17 +832,24 @@ test("ACP forks at the kept reply or retired tip, never at the tip after a rewin
 	assert.equal(notices.length, 0);
 });
 
-test("provider passes processPerSession and elicitation responses to the ACP subprocess", async (t) => {
+test("provider answers forms only during a live ACP prompt, including when the worker stays connected", async (t) => {
 	const dir = mkdtempSync(join(tmpdir(), "pi-agy-provider-"));
 	const binaryPath = join(dir, "fake-agy.mjs");
 	writeFileSync(binaryPath, `#!/usr/bin/env node
 import { createInterface } from "node:readline";
 const send = (message) => console.log(JSON.stringify({ jsonrpc: "2.0", ...message }));
 let promptId;
+let list;
 for await (const line of createInterface({ input: process.stdin })) {
-	const { id, method, result } = JSON.parse(line);
-	if (method === "initialize") send({ id, result: { protocolVersion: 1, agentCapabilities: {} } });
+	const { id, method, params, result } = JSON.parse(line);
+	if (method === "initialize") send({ id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { list: {} } } } });
 	else if (method === "session/new") send({ id, result: { sessionId: "fake", configOptions: [] } });
+	else if (method === "session/list") {
+		list = { id, cwd: params.cwd };
+		send({ id: 100, method: "elicitation/create", params: { sessionId: "fake", message: "Post-turn form" } });
+	} else if (id === 100) {
+		send({ id: list.id, result: { sessions: [{ sessionId: "fake", cwd: list.cwd, title: result.action }] } });
+	}
 	else if (method === "session/prompt") {
 		promptId = id;
 		send({ id: 99, method: "elicitation/create", params: { sessionId: "fake", message: "Continue?" } });
@@ -855,10 +862,14 @@ for await (const line of createInterface({ input: process.stdin })) {
 	} else send({ id, result: {} });
 }
 `, { mode: 0o755 });
+	const forms: Array<string | undefined> = [];
 	const handle = createAgyNativeProvider({
 		cacheDir: dir, geminiDir: dir, binaryPath, processPerSession: false,
 		permissions: "agy", uninstallGate: () => {},
-		onElicitationRequest: (request) => ({ action: request.message === "Continue?" ? "accept" : "decline" }),
+		onElicitationRequest: (request) => {
+			forms.push(request.message);
+			return { action: "accept" };
+		},
 	});
 	t.after(async () => {
 		await handle.dispose();
@@ -868,6 +879,9 @@ for await (const line of createInterface({ input: process.stdin })) {
 	const reply = await handle.provider.streamSimple(BASELINE_MODELS[0], makeContext([user("hi", 1)]), live(handle)).result();
 	assert.equal(reply.stopReason, "stop", reply.errorMessage);
 	assert.deepEqual(JSON.parse(textOf(reply)), { worker: false, action: "accept" });
+	const sessions = await handle.listSessions({ cwd: dir });
+	assert.equal(sessions[0]?.title, "cancel");
+	assert.deepEqual(forms, ["Continue?"]);
 });
 
 test("provider MCP timers emit progress and detach a slow projected tool", async (t) => {

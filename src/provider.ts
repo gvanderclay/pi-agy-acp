@@ -18,7 +18,7 @@ import {
 	type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import { join } from "node:path";
-import { AgyAcpClient, resolveAgyBinary, type AcpTransport, type AgyAcpClientOptions } from "./acp-client.ts";
+import { AgyAcpClient, resolveAgyBinary, type AcpTransport } from "./acp-client.ts";
 import { isRecord, type AcpAgentInfo, type AcpPromptBlock, type AcpSessionSummary } from "./acp-wire.ts";
 import { forwardable, type ApprovedToolResult } from "./approval.ts";
 import { createTurnBridge, type TurnBridgeOptions } from "./bridge-turn.ts";
@@ -50,7 +50,6 @@ export interface AgyNativeProviderOptions extends SessionManagerOptions, TurnBri
 	binaryPath?: string;
 	processPerSession?: boolean;
 	contextWindow?: number;
-	onElicitationRequest?: AgyAcpClientOptions["onElicitationRequest"];
 	forwardSlashCommands?: boolean;
 	notify?: (message: string) => void;
 	/** Permission engine for Agy's built-in tools: Pi's `pi-gate` ("pi", default) or Agy's native engine ("agy"). */
@@ -141,7 +140,7 @@ export function createAgyNativeProvider(options: AgyNativeProviderOptions): AgyN
 			env = { [GATE_URL_ENV]: url };
 		}
 		if (options.createTransport) return options.createTransport(env, bridge.allowPiGatePermission);
-		return new AgyAcpClient({
+		const transport: AcpTransport = new AgyAcpClient({
 			binaryPath: options.binaryPath,
 			geminiDir: options.geminiDir,
 			sandbox: options.sandbox,
@@ -150,9 +149,10 @@ export function createAgyNativeProvider(options: AgyNativeProviderOptions): AgyN
 			onPermissionRequest: useAgyPermissions
 				? bridge.handleAgyPermission
 				: (request) => bridge.allowPiGatePermission(request.toolCallId),
-			onElicitationRequest: options.onElicitationRequest,
+			onElicitationRequest: options.onElicitationRequest ? (request) => bridge.handleElicitation(transport, request) : undefined,
 			log: (msg) => log(`acp: ${msg}`),
 		});
+		return transport;
 	}
 
 	const takeLiveRequest = (streamOptions: StreamOptions | undefined): boolean => {

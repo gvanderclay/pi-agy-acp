@@ -153,7 +153,13 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 		agyMode: config.agyMode,
 		contextWindow: config.contextWindow,
 		onPermissionRequest: promptAgyPermission,
-		onElicitationRequest: (request) => elicit(request, session),
+		onElicitationRequest: (request, turnSignal) => {
+			const ctx = session;
+			const signal = ctx?.signal;
+			return elicit(request, ctx && {
+				hasUI: ctx.hasUI, ui: ctx.ui, signal: signal && AbortSignal.any([signal, turnSignal]),
+			});
+		},
 		getAvailableTools,
 		getSystemPromptAppend: () =>
 			promptOptions ? agyRoleInstructions(promptOptions, config.systemPromptSections) : undefined,

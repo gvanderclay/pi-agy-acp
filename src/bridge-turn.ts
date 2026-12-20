@@ -1,7 +1,7 @@
 import type { Api, AssistantMessage, Model, StreamOptions, Tool, TranscriptContext } from "@earendil-works/pi-ai";
 import { estimateTokens } from "@earendil-works/pi-coding-agent";
 import type { AcpMcpServerHttp, AcpTransport } from "./acp-client.ts";
-import type { AcpPermissionRequest, AcpPromptBlock, AcpPromptResult, AcpSessionUpdate } from "./acp-wire.ts";
+import type { AcpElicitationRequest, AcpElicitationResponse, AcpPermissionRequest, AcpPromptBlock, AcpPromptResult, AcpSessionUpdate } from "./acp-wire.ts";
 import { approvalToolCall, renderToolUpdate, toolResultText, type ApprovedToolResult, type ToolUpdate } from "./approval.ts";
 import { selectMcpTools } from "./config.ts";
 import { blankAcpTurnError, terminalAcpError, WarningLineFilter } from "./errors.ts";
@@ -41,6 +41,10 @@ export interface TurnBridgeOptions {
 		request: AcpPermissionRequest,
 		signal: AbortSignal | undefined,
 	) => boolean | string | Promise<boolean | string>;
+	onElicitationRequest?: (
+		request: AcpElicitationRequest,
+		signal: AbortSignal,
+	) => AcpElicitationResponse | Promise<AcpElicitationResponse>;
 	/** Observes raw ACP `session/update` params for read-only activity display. */
 	onActivityUpdate?: (sessionId: string, raw: unknown) => void;
 	/** Binds activity display to the Agy session of the active Pi branch. */
@@ -79,6 +83,7 @@ interface ActiveBridge {
 	promptController: AbortController;
 	/** Bumped by a steering prompt; Agy resolves the earlier prompt at once. */
 	promptGeneration: number;
+	formController?: AbortController;
 	writer: MessageWriter | null;
 	onRawUpdate?: (params: unknown) => void;
 	detachSignal: (() => void) | null;
@@ -167,6 +172,16 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 		if (!current || (request.sessionId && request.sessionId !== current.sessionId)) return false;
 		if (!options.onPermissionRequest) return false;
 		return await options.onPermissionRequest(request, current.promptController.signal);
+	};
+
+	const handleElicitation = async (transport: AcpTransport, request: AcpElicitationRequest): Promise<AcpElicitationResponse> => {
+		const current = activeBridge;
+		const signal = current?.formController?.signal;
+		if (!current || current.transport !== transport || !signal || signal.aborted ||
+			(request.sessionId !== undefined && (request.sessionId !== current.sessionId || sessions.isTemporary(request.sessionId))) ||
+			!options.onElicitationRequest) return { action: "cancel" };
+		const response = await options.onElicitationRequest(request, signal);
+		return signal.aborted || activeBridge !== current ? { action: "cancel" } : response;
 	};
 
 	const deny = (reason: string): HookDecision => ({ decision: "deny", reason });
@@ -285,6 +300,7 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 		bridge.detachSignal = null;
 		bridge.writer = null;
 		bridge.onRawUpdate = undefined;
+		bridge.formController?.abort();
 		releaseToolWaiters(bridge);
 
 		if (cancelReason !== undefined) {
@@ -423,6 +439,9 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 
 	const sendPrompt = (bridge: ActiveBridge, prompt: AcpPromptBlock[], steer: boolean): void => {
 		const generation = ++bridge.promptGeneration;
+		bridge.formController?.abort();
+		const formController = new AbortController();
+		bridge.formController = formController;
 		void bridge.transport
 			.prompt({ sessionId: bridge.sessionId, prompt, signal: bridge.promptController.signal, steer })
 			.then(
@@ -433,6 +452,7 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 				(error: unknown): PhaseEnd => ({ kind: "error", error: error instanceof Error ? error : new Error(String(error)) }),
 			)
 			.then((outcome) => {
+				formController.abort();
 				if (bridge.aborted || generation !== bridge.promptGeneration || outcome.kind === "parked" || outcome.kind === "aborted") return;
 				releaseToolWaiters(bridge);
 				const resolve = bridge.phaseResolve;
@@ -631,6 +651,7 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 		gate,
 		allowPiGatePermission,
 		handleAgyPermission,
+		handleElicitation,
 		ensureMcpServers,
 		resumeParkedTurn,
 		startTurn,

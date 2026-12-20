@@ -25,11 +25,40 @@ const send = (message) => console.log(JSON.stringify({ jsonrpc: "2.0", ...messag
 const sessionId = "fake";
 const update = (sessionUpdate, fields) => send({ method: "session/update", params: { sessionId, update: { sessionUpdate, ...fields } } });
 let promptId;
+let checkId;
+const replies = {};
+const form = (id, message, sid) => send({ id, method: "elicitation/create", params: {
+	sessionId: sid, message, requestedSchema: { type: "object", properties: {} },
+} });
+const finish = (id, text) => {
+	update("agent_message_chunk", { content: { type: "text", text } });
+	send({ id, result: { stopReason: "end_turn" } });
+};
+const report = () => {
+	if (checkId !== undefined && replies[9004]) finish(checkId, JSON.stringify(replies[9004]));
+};
 for await (const line of createInterface({ input: process.stdin })) {
-	const { id, method, result } = JSON.parse(line);
+	const { id, method, params, result } = JSON.parse(line);
 	if (method === "initialize") send({ id, result: { protocolVersion: 1, agentCapabilities: {} } });
 	else if (method === "session/new") send({ id, result: { sessionId, configOptions: [] } });
 	else if (method === "session/prompt") {
+		const text = params.prompt.at(-1)?.text;
+		if (text === "scope forms") {
+			promptId = id;
+			form(9002, "Unrelated form", "other");
+			form(9003, "ID-less form");
+			continue;
+		}
+		if (text === "finish with pending form") {
+			form(9004, "Pending form", sessionId);
+			finish(id, "Turn finished");
+			continue;
+		}
+		if (text === "report pending reply") {
+			checkId = id;
+			report();
+			continue;
+		}
 		promptId = id;
 		send({ id: 9001, method: "elicitation/create", params: {
 			sessionId, message: "Choose settings", mode: "form", requestedSchema: {
@@ -58,6 +87,12 @@ for await (const line of createInterface({ input: process.stdin })) {
 		update("tool_call_update", { toolCallId: "check", status: "failed", rawOutput: { exit_code: 7, output: "check failed" } });
 		update("agent_message_chunk", { content: { type: "text", text: JSON.stringify({ result, decision, command }) } });
 		send({ id: promptId, result: { stopReason: "end_turn" } });
+	} else if (id === 9002 || id === 9003) {
+		replies[id] = result;
+		if (replies[9002] && replies[9003]) finish(promptId, JSON.stringify([replies[9002], replies[9003]]));
+	} else if (id === 9004) {
+		replies[id] = result;
+		report();
 	} else if (id !== undefined) send({ id, result: {} });
 }
 `, { mode: 0o755 });
@@ -142,6 +177,36 @@ test("Pi routes forms and approved edits through ACP, preserves highlighted diff
 	assert.match(plain(lines), /a\.ts[\s\S]*-1 const x = 1;[\s\S]*\+1 const x = 2;/);
 	assert.ok(lines.some((line) => line.includes(theme.getFgAnsi("toolDiffAdded"))));
 	assert.ok(lines.some((line) => line.includes(theme.getFgAnsi("toolDiffRemoved"))));
+});
+
+test("Pi displays ID-less forms but cancels forms for another ACP session during an Agy turn", async (t) => {
+	const dialogs: string[] = [];
+	const { session } = await setup(t, {
+		confirm: async (_, message) => { dialogs.push(message); return true; },
+	});
+	await session.prompt("scope forms");
+	assert.deepEqual(dialogs, ["ID-less form"]);
+	assert.deepEqual(JSON.parse(session.getLastAssistantText() ?? "null"), [
+		{ action: "cancel" }, { action: "accept", content: {} },
+	]);
+});
+
+test("Pi cancels the wire reply when a pending form is answered after its Agy turn ends", async (t) => {
+	const answer = Promise.withResolvers<boolean>();
+	let dialogSignal: AbortSignal | undefined;
+	const { session } = await setup(t, {
+		confirm: async (_, message, opts) => {
+			assert.equal(message, "Pending form");
+			dialogSignal = opts?.signal;
+			return answer.promise;
+		},
+	});
+	await session.prompt("finish with pending form");
+	assert.equal(session.getLastAssistantText(), "Turn finished");
+	answer.resolve(true);
+	await session.prompt("report pending reply");
+	assert.deepEqual(JSON.parse(session.getLastAssistantText() ?? "null"), { action: "cancel" });
+	assert.ok(dialogSignal?.aborted);
 });
 
 test("Pi warns on selection only for an incompatible current branch, including turns hidden by compaction", async (t) => {
