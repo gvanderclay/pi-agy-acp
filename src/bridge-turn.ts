@@ -41,6 +41,12 @@ export interface TurnBridgeOptions {
 		request: AcpPermissionRequest,
 		signal: AbortSignal | undefined,
 	) => boolean | string | Promise<boolean | string>;
+	/** Observes raw ACP `session/update` params for read-only activity display. */
+	onActivityUpdate?: (sessionId: string, raw: unknown) => void;
+	/** Binds activity display to the Agy session of the active Pi branch. */
+	onActivitySession?: (sessionId: string) => void;
+	/** Clears activity display when a turn is cancelled, abandoned, or not observable post-turn. */
+	onActivityClear?: (sessionId?: string) => void;
 }
 
 interface Turn {
@@ -88,6 +94,7 @@ interface ActiveBridge {
 	messageId?: string;
 	stepCount: number;
 	aborted: boolean;
+	activityObserved: boolean;
 	tools: Map<string, ToolUpdate>;
 	toolWaiters: Map<string, Array<(update: ToolUpdate | undefined) => void>>;
 	warningFilter: WarningLineFilter;
@@ -118,6 +125,27 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 	let hookSeq = 0;
 	/** Agy tool calls Pi approved; Agy's own permission prompt for them is answered with allow. */
 	const approvedToolCalls = new Set<string>();
+
+	const activityObservers = new Map<AcpTransport, () => void>();
+	const observeActivity = (transport: AcpTransport): boolean => {
+		if (!options.onActivityUpdate || !transport.observeSessionUpdates) return false;
+		if (activityObservers.has(transport)) return true;
+		try {
+			const dispose = transport.observeSessionUpdates((sessionId, _update, raw) => {
+				if (sessions.isTemporary(sessionId)) return;
+				options.onActivityUpdate?.(sessionId, raw);
+			});
+			activityObservers.set(transport, dispose);
+			return true;
+		} catch (error) {
+			log(`activity observer failed: ${errorMessage(error)}`);
+			return false;
+		}
+	};
+	const clearActivityObservers = (): void => {
+		for (const dispose of activityObservers.values()) dispose();
+		activityObservers.clear();
+	};
 
 	const allowPiGatePermission = (toolCallId: string | undefined) =>
 		toolCallId !== undefined && approvedToolCalls.has(toolCallId);
@@ -257,6 +285,11 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 			bridge.promptController.abort();
 		}
 
+		if (cancelRemote || !bridge.activityObserved) {
+			if (cancelRemote) clearActivityObservers();
+			options.onActivityClear?.(bridge.sessionId);
+		}
+
 		if (activeBridge === bridge) {
 			activeBridge = null;
 			bridge.transport.setUpdateListener(bridge.sessionId, undefined);
@@ -264,12 +297,20 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 		}
 	};
 
-	const abandonParkedTurn = (reason = "Pi ended the turn before deciding on this tool call."): void => {
-		if (!activeBridge) return;
+	const abandonParkedTurn = (reason?: string): void => {
+		if (!activeBridge) {
+			// Explicit reasons come from session/branch switches and shutdown; bare
+			// agent_end notices leave post-turn activity observers attached.
+			if (reason !== undefined) {
+				clearActivityObservers();
+				options.onActivityClear?.();
+			}
+			return;
+		}
 		const bridge = activeBridge;
 		const resolve = bridge.phaseResolve;
 		bridge.phaseResolve = null;
-		clearBridge(bridge, true, reason);
+		clearBridge(bridge, true, reason ?? "Pi ended the turn before deciding on this tool call.");
 		resolve?.({ kind: "aborted" });
 	};
 
@@ -483,6 +524,8 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 		writer.ensureStarted();
 		bridge.writer = writer;
 		bridge.onRawUpdate = rawListener(turn);
+		if (observeActivity(bridge.transport)) bridge.activityObserved = true;
+		options.onActivitySession?.(bridge.sessionId);
 		attachSignalToBridge(bridge, streamOptions?.signal);
 
 		const hooks = [...bridge.awaitingResults.values()];
@@ -534,14 +577,17 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 			latestUsageUpdate: null,
 			stepCount: 1,
 			aborted: false,
+			activityObserved: observeActivity(transport),
 			tools: new Map(),
 			toolWaiters: new Map(),
 			warningFilter: new WarningLineFilter(),
 		};
 		activeBridge = bridge;
+		options.onActivitySession?.(sessionId);
 		transport.setUpdateListener(sessionId, (update, raw) => {
 			bridge.onRawUpdate?.(raw);
 			routeUpdate(bridge, update);
+			if (!bridge.activityObserved && !sessions.isTemporary(sessionId)) options.onActivityUpdate?.(sessionId, raw);
 		});
 		attachSignalToBridge(bridge, streamOptions?.signal);
 		const phasePromise = awaitBridgePhase(bridge);
@@ -584,6 +630,8 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 		abandonParkedTurn,
 		runApprovedTool,
 		async dispose(): Promise<void> {
+			clearActivityObservers();
+			options.onActivityClear?.();
 			mcpServer?.setParkHandler(undefined);
 			await mcpServer?.stop();
 			mcpServer = null;

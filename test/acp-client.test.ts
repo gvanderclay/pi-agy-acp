@@ -609,3 +609,71 @@ test("omitted or throwing elicitation handlers cancel without method-not-found e
 		{ action: "cancel" },
 	);
 });
+
+test("session update observers are additive and keep receiving post-turn updates", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-agy-acp-observer-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const binaryPath = join(dir, "agy-observer.mjs");
+	writeFileSync(binaryPath, `#!/usr/bin/env node
+let buffer = "";
+function send(message) { process.stdout.write(JSON.stringify(message) + "\\n"); }
+function update(sessionId, update) {
+	send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update } });
+}
+process.stdin.on("data", (chunk) => {
+	buffer += chunk;
+	let end;
+	while ((end = buffer.indexOf("\\n")) >= 0) {
+		const message = JSON.parse(buffer.slice(0, end));
+		buffer = buffer.slice(end + 1);
+		if (message.method === "initialize") {
+			send({ jsonrpc: "2.0", id: message.id, result: { protocolVersion: 1, agentCapabilities: {}, agentInfo: { name: "mock", version: "1.6.1" } } });
+		} else if (message.method === "session/new") {
+			send({ jsonrpc: "2.0", id: message.id, result: { sessionId: "sess-obs" } });
+		} else if (message.method === "session/prompt") {
+			update(message.params.sessionId, { sessionUpdate: "state_update", state: "running" });
+			update(message.params.sessionId, { sessionUpdate: "tool_call_update", toolCallId: "tc-1", title: "Task", status: "in_progress" });
+			send({ jsonrpc: "2.0", id: message.id, result: { stopReason: "end_turn" } });
+			setTimeout(() => update(message.params.sessionId, { sessionUpdate: "tool_call_update", toolCallId: "tc-1", status: "completed" }), 20);
+		}
+	}
+});
+`);
+	chmodSync(binaryPath, 0o755);
+	const client = new AgyAcpClient({ binaryPath, geminiDir: join(dir, "agy-observer") });
+	t.after(() => client.dispose());
+
+	const observed: Array<{ sessionId: string; variant: string; raw: unknown }> = [];
+	const postTurn = new Promise<void>((resolve) => {
+		client.observeSessionUpdates?.((sessionId, update, raw) => {
+			const data = (raw as { update?: Record<string, unknown> }).update ?? {};
+			const variant = String(data.sessionUpdate);
+			observed.push({ sessionId, variant, raw });
+			if (update === undefined && variant === "state_update") return;
+			if (variant === "tool_call_update" && data.status === "completed") resolve();
+		});
+	});
+	client.observeSessionUpdates?.(() => {
+		throw new Error("observer failure must not break listeners");
+	});
+	const listenerVariants: string[] = [];
+	const { sessionId } = await client.createSession({ cwd: dir });
+	client.setUpdateListener(sessionId, (update) => {
+		listenerVariants.push(update.type);
+	});
+	const result = await client.prompt({ sessionId, prompt: [{ type: "text", text: "go" }] });
+	assert.equal(result.stopReason, "end_turn");
+	client.setUpdateListener(sessionId, undefined);
+	await postTurn;
+
+	assert.deepEqual(listenerVariants, ["tool_call_update"]);
+	assert.deepEqual(observed.map((entry) => entry.variant), ["state_update", "tool_call_update", "tool_call_update"]);
+	assert.equal(observed[0]?.sessionId, "sess-obs");
+	assert.equal((observed[0]?.raw as { update?: { state?: string } }).update?.state, "running");
+
+	const dispose = client.observeSessionUpdates?.(() => {
+		assert.fail("disposed observer was called");
+	});
+	client.dispose();
+	dispose?.();
+});
