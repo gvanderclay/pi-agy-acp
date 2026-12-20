@@ -25,6 +25,7 @@ const DEFAULT_HOOK_DEADLINE_MS = 55 * 60_000;
 
 export interface TurnBridgeOptions {
 	forwardSlashCommands?: boolean;
+	canRequestPiApproval?: () => boolean;
 	parkBatchMs?: number;
 	hookDeadlineMs?: number;
 	log?: (message: string) => void;
@@ -143,6 +144,9 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 		if (mcpServer && isOwnMcpToolName(call.toolName)) {
 			log(`hook ${call.toolName} -> auto_approve (own MCP tool)`);
 			return Promise.resolve({ decision: "auto_approve" });
+		}
+		if (options.canRequestPiApproval?.() === false) {
+			return Promise.resolve(deny("No Pi permission handler is ready for this headless session."));
 		}
 		return new Promise<HookDecision>((resolvePromise) => {
 			const park: ParkedHook = {

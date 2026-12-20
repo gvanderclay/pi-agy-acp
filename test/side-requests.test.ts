@@ -13,6 +13,7 @@ import {
 	type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import { AGY_API, AGY_PROVIDER_ID, BASELINE_MODELS } from "../src/models.ts";
+import { createAgyNativeProvider } from "../src/provider.ts";
 import type { SessionManager } from "../src/session-manager.ts";
 import { runSideRequest, type ResolvedSideModel, type SideRequestOptions } from "../src/side-requests.ts";
 import { zeroUsage } from "../src/stream-writer.ts";
@@ -208,6 +209,26 @@ test("refuses a malformed sideRequestModel", async () => {
 		assert.match(result.errorMessage ?? "", /Invalid sideRequestModel/);
 		assert.deepEqual(sessionCalls, []);
 	}
+});
+
+test("a delegated request cannot consume a pending live turn even with matching Pi options", async (t) => {
+	const handle = createAgyNativeProvider({
+		cacheDir: "unused", geminiDir: "unused",
+		installGate: () => {},
+		createTransport: () => { throw new Error("unexpected Agy transport"); },
+	});
+	t.after(() => handle.dispose());
+	const signal = new AbortController().signal;
+	handle.syncSession({ piSessionId: "pi", cwd: process.cwd() });
+	handle.expectLiveRequest(signal);
+	const { result } = await run(makeContext(), undefined, {
+		sideRequestModel: "openai/gpt-4o-mini",
+		resolveModel: () => ({ model: targetModel }),
+		streamDelegated: () => handle.provider.streamSimple(BASELINE_MODELS[0], makeContext(), {
+			signal, sessionId: "pi", onProviderStreamEvent: () => {},
+		}),
+	});
+	assert.match(result.errorMessage ?? "", /re-entry/i);
 });
 
 test("a delegated side request cannot recursively re-enter runSideRequest", async () => {

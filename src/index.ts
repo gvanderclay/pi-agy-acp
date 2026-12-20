@@ -30,6 +30,7 @@ import {
 	type AgyTurnMark,
 	type SessionView,
 } from "./provider.ts";
+import { isSessionIncompatibleWithAgy, latestAgyTurnMark } from "./tos-policy.ts";
 import { isRecord, type AcpPermissionRequest } from "./acp-wire.ts";
 
 /** Agy sessions a forked Pi session must not continue; the session it was forked from owns them. */
@@ -77,6 +78,11 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 	log?.(`Loaded provider from ${import.meta.url} (mcpTools=${config.mcpTools.length}, permissions=${config.permissions}, sandbox=${config.sandbox})`);
 
 	let session: ExtensionContext | undefined;
+	// The permission extension may announce during its session_start before ours runs.
+	const readySessions = new Set<string>();
+	pi.events.on("permissions:ready", (event) => {
+		if (isRecord(event) && typeof event.sessionId === "string") readySessions.add(event.sessionId);
+	});
 	// The run's prompt options; handlers that run after this one still edit the same object.
 	let promptOptions: BuildSystemPromptOptions | undefined;
 
@@ -107,6 +113,19 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 		permissions: config.permissions,
 		sandbox: config.sandbox,
 		processPerSession: config.processPerSession,
+		idleReleaseMinutes: config.idleReleaseMinutes,
+		forwardSlashCommands: config.forwardSlashCommands,
+		sideRequestModel: config.sideRequestModel,
+		resolveModel: (provider, id) => {
+			const model = session?.modelRegistry.find(provider, id);
+			// Pi 1.10 dist/core/virtual-models.js uses this API tag; isVirtualModel isn't exported.
+			return model && { model, isVirtual: model.api === "pi-virtual" };
+		},
+		streamDelegated: (model, context, options) => {
+			if (!session) throw new Error("No active Pi session for side request.");
+			return session.modelRegistry.streamSimple(model, context, options);
+		},
+		canRequestPiApproval: () => !!session && (session.hasUI || readySessions.has(session.sessionManager.getSessionId())),
 		mcpPreDetachMs: config.mcpPreDetachMs,
 		mcpProgressIntervalMs: config.mcpProgressIntervalMs,
 		agyMode: config.agyMode,
@@ -126,11 +145,19 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 			const all = manager.getEntries();
 			const latest = new Map<string, number>();
 			for (const mark of turnMarks(all)) latest.set(mark.acpSessionId, Math.max(latest.get(mark.acpSessionId) ?? 0, mark.timestamp));
-			return {
-				branchMark: turnMarks(manager.getBranch()).at(-1),
-				latestTimestamp: (acpSessionId) => latest.get(acpSessionId),
+			const messages = manager.getBranch().flatMap<Message>((entry) => {
+				if (entry.type !== "message") return [];
+				const { message } = entry;
+				return message.role === "system" || message.role === "user" || message.role === "assistant" || message.role === "toolResult"
+					? message : [];
+			});
+			const view = {
+				branchMark: latestAgyTurnMark(messages),
+				incompatibleReason: isSessionIncompatibleWithAgy(messages),
+				latestTimestamp: (acpSessionId: string) => latest.get(acpSessionId),
 				retired: retiredSessions(all),
 			};
+			return view;
 		},
 	});
 
@@ -274,7 +301,7 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 	// Agy keeps the full conversation, so it is not sent the fixed summary written below.
 	pi.on("context", (event, ctx) => {
 		if (!onAgy(ctx)) return undefined;
-		const messages = event.messages.filter((message) => message.role !== "compactionSummary");
+		const messages = event.messages.filter((message) => message.role !== "compactionSummary" && message.role !== "branchSummary");
 		return messages.length === event.messages.length ? undefined : { messages };
 	});
 
@@ -308,6 +335,7 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 
 	pi.on("session_shutdown", async () => {
 		session = undefined;
+		readySessions.clear();
 		await handle.dispose();
 	});
 }
