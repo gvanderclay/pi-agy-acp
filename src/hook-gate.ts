@@ -8,7 +8,7 @@
  * gets `allow` and keeps its own permission flow.
  */
 
-import { randomBytes } from "node:crypto";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { dirname } from "node:path";
@@ -18,6 +18,8 @@ export const GATE_URL_ENV = "PI_AGY_GATE_URL";
 export const HOOK_ENTRY_NAME = "pi-gate";
 /** Agy waits this many seconds for the hook; the provider answers well before. */
 export const HOOK_TIMEOUT_SECONDS = 3600;
+const MAX_BODY_BYTES = 4 * 1024 * 1024;
+const LOOPBACK_HOST = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i;
 
 export const HOOK_SCRIPT = `// Installed by pi-agy-acp. Posts Agy's PreToolUse input to the Pi session
 // that started this agy acp process, and prints Pi's decision.
@@ -70,6 +72,17 @@ export function parseHookInput(value: unknown): HookToolCall | null {
 		toolCallId: typeof toolCall.id === "string" ? toolCall.id : undefined,
 		conversationId: typeof value.conversationId === "string" ? value.conversationId : undefined,
 	};
+}
+
+function constantTimeEquals(a: string, b: string): boolean {
+	const bufA = Buffer.from(a);
+	const bufB = Buffer.from(b);
+	if (bufA.length !== bufB.length) return false;
+	return timingSafeEqual(bufA, bufB);
+}
+
+function isLoopbackHost(host: string | undefined): boolean {
+	return typeof host === "string" && LOOPBACK_HOST.test(host);
 }
 
 function hookCommand(nodePath: string, scriptPath: string): string {
@@ -176,14 +189,27 @@ export class GateServer {
 	}
 
 	private handle(req: IncomingMessage, res: ServerResponse): void {
-		if (req.method !== "POST" || req.url !== `/${this.token}`) {
+		if (req.method !== "POST" || !isLoopbackHost(req.headers.host) || !this.hasValidToken(req.url)) {
 			res.writeHead(403).end();
 			return;
 		}
-		let body = "";
-		req.setEncoding("utf8");
-		req.on("data", (chunk: string) => (body += chunk));
+		const chunks: Buffer[] = [];
+		let total = 0;
+		let exceeded = false;
+		req.on("data", (chunk: Buffer) => {
+			if (exceeded) return;
+			total += chunk.length;
+			if (total > MAX_BODY_BYTES) {
+				exceeded = true;
+				res.writeHead(413, { "content-type": "application/json", connection: "close" });
+				res.end(JSON.stringify({ error: "Request body exceeded limit" }), () => req.destroy());
+				return;
+			}
+			chunks.push(chunk);
+		});
 		req.on("end", () => {
+			if (exceeded) return;
+			const body = Buffer.concat(chunks).toString("utf8");
 			let input: unknown;
 			try {
 				input = JSON.parse(body);
@@ -210,5 +236,16 @@ export class GateServer {
 				},
 			);
 		});
+	}
+
+	private hasValidToken(rawUrl: string | undefined): boolean {
+		let pathname: string;
+		try {
+			pathname = new URL(rawUrl ?? "/", "http://127.0.0.1").pathname;
+		} catch {
+			return false;
+		}
+		if (!pathname.startsWith("/")) return false;
+		return constantTimeEquals(pathname.slice(1), this.token);
 	}
 }

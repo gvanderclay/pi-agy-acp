@@ -7,7 +7,7 @@ const RETRY_NOTICE = /(?:^|\n)[^\S\n]*(?:⚠\uFE0F?[^\S\n]*)?API error \(attempt
 const FINAL_NOTICE = /^\s*⚠\uFE0F?[^\S\n]*([^\n]+?)\s*$/;
 // A trailing warning line, withheld until the turn either continues or ends on it.
 const TRAILING_WARNING = /(?<=^|\n)[^\S\n]*⚠[^\n]*\s*$/;
-const QUOTA_EXHAUSTED = /\bRESOURCE_EXHAUSTED\b|\bcode 429\b|\b[Qq]uota reached\b/;
+const QUOTA_EXHAUSTED = /\bRESOURCE_EXHAUSTED\b|\bcode 429\b|\b[Qq]uota reached\b|\busage limit reached\b/i;
 const NOTICE_MARK = /^[^\S\n]*(?:⚠\uFE0F?[^\S\n]*)?/;
 const NOTICE_HEAD = "API error (attempt ";
 const NOTICE_ATTEMPT = /^\d*$|^\d+\)(?::.*)?$/;
@@ -78,25 +78,27 @@ export function terminalAcpError(message: AssistantMessage, result: AcpPromptRes
 		message.content.some((part) => part.type !== "text")) return undefined;
 	const text = message.content.map((part) => part.type === "text" ? part.text : "").join("").trim();
 	const lines = text.split(/\r?\n/).filter((line) => line.trim());
-	const warning = /^⚠\uFE0F?\s*(?:(?:API error \(attempt \d+\):\s*)?(?:RESOURCE_EXHAUSTED|UNAVAILABLE|INTERNAL|DEADLINE_EXCEEDED|UNAUTHENTICATED|PERMISSION_DENIED|INVALID_ARGUMENT) \(code \d+\): .+|.*[Qq]uota reached.*)$/;
+	const warning = /^⚠\uFE0F?\s*(?:(?:API error \(attempt \d+\):\s*)?(?:RESOURCE_EXHAUSTED|UNAVAILABLE|INTERNAL|DEADLINE_EXCEEDED|UNAUTHENTICATED|PERMISSION_DENIED|INVALID_ARGUMENT) \(code \d+\): .+|.*(?:quota reached|usage limit reached).*)$/i;
 	return lines.length > 0 && lines.every((line) => warning.test(line.trim())) ? text : undefined;
 }
 
 /**
- * Detects a silent blank `end_turn` (no visible text or tool calls, and no
- * generated output tokens) so Pi/Squire treats it as a failure instead of a
- * completed turn.
+ * Detects a blank `end_turn` (no visible text or tool calls) so Pi/Squire
+ * treats a discarded reasoning-only or empty reply as a failure instead of a
+ * completed turn, on both initial and tool-follow-up steps.
  */
 export function blankAcpTurnError(
 	message: AssistantMessage,
 	result: AcpPromptResult,
-	stepCount: number,
+	_stepCount: number,
 ): string | undefined {
-	if (result.stopReason !== "end_turn" || stepCount > 1) return undefined;
+	if (result.stopReason !== "end_turn") return undefined;
 	const hasVisible = message.content.some(
 		(part) => (part.type === "text" && part.text.trim().length > 0) || part.type === "toolCall",
 	);
 	if (hasVisible) return undefined;
-	if (result.usage && result.usage.outputTokens > 0) return undefined;
-	return "Antigravity ended the turn without visible output.";
+	const reasoningOnly = (result.usage?.thoughtTokens ?? 0) > 0 || (result.usage?.outputTokens ?? 0) > 0;
+	return reasoningOnly
+		? "Antigravity ended the turn with reasoning-only output and no visible text or tool calls."
+		: "Antigravity ended the turn without visible output.";
 }

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -10,6 +11,19 @@ function tempDir(t: { after: (fn: () => void) => void }): string {
 	const dir = mkdtempSync(join(tmpdir(), "pi-agy-gate-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	return dir;
+}
+
+function postRaw(url: string, body: string | Buffer, headers: Record<string, string> = {}): Promise<{ status: number; body: string }> {
+	return new Promise((resolvePromise, rejectPromise) => {
+		const req = httpRequest(url, { method: "POST", headers: { "content-type": "application/json", ...headers } }, (res) => {
+			let out = "";
+			res.setEncoding("utf8");
+			res.on("data", (chunk) => (out += chunk));
+			res.on("end", () => resolvePromise({ status: res.statusCode ?? 0, body: out }));
+		});
+		req.on("error", rejectPromise);
+		req.end(body);
+	});
 }
 
 /** Runs the installed hook command the way Agy does: hook input on stdin, decision on stdout. */
@@ -52,6 +66,68 @@ test("the hook allows calls from an Agy that Pi did not start", async (t) => {
 	const hooksPath = join(dir, "hooks.json");
 	installHook({ hooksPath, scriptPath: join(dir, "gate.mjs") });
 	assert.deepEqual(await runHook(hooksPath, { toolCall: { name: "run_command", args: {} } }, {}), { decision: "allow" });
+});
+
+test("the gate rejects a wrong URL token with 403", async () => {
+	let called = false;
+	const gate = new GateServer(async () => {
+		called = true;
+		return { decision: "auto_approve" };
+	});
+	const url = await gate.start();
+	try {
+		const parsed = new URL(url);
+		const token = parsed.pathname.slice(1);
+		const sameLengthWrong = token.slice(0, -1) + (token.endsWith("a") ? "b" : "a");
+		const input = JSON.stringify({ toolCall: { name: "run_command", args: {} } });
+		assert.equal((await postRaw(`${parsed.origin}/${sameLengthWrong}`, input)).status, 403);
+		assert.equal((await postRaw(`${parsed.origin}/${token.slice(0, 8)}`, input)).status, 403);
+		assert.equal((await postRaw(`${parsed.origin}/`, input)).status, 403);
+		assert.equal(called, false);
+	} finally {
+		await gate.stop();
+	}
+});
+
+test("the gate rejects non-loopback Host headers with 403 and accepts loopback hosts", async () => {
+	let calls = 0;
+	const gate = new GateServer(async () => {
+		calls += 1;
+		return { decision: "auto_approve" };
+	});
+	const url = await gate.start();
+	try {
+		const input = JSON.stringify({ toolCall: { name: "run_command", args: {} } });
+		for (const host of ["evil.example", "localhost.evil.example:1234", "127.0.0.1.evil.example", "10.0.0.1:1234"]) {
+			assert.equal((await postRaw(url, input, { host })).status, 403, host);
+		}
+		assert.equal(calls, 0);
+
+		const port = new URL(url).port;
+		for (const host of [`localhost:${port}`, `[::1]:${port}`, `localhost`, `[::1]`]) {
+			assert.equal((await postRaw(url, input, { host })).status, 200, host);
+		}
+		assert.equal(calls, 4);
+	} finally {
+		await gate.stop();
+	}
+});
+
+test("the gate rejects bodies over 4 MiB with 413", async () => {
+	let called = false;
+	const gate = new GateServer(async () => {
+		called = true;
+		return { decision: "auto_approve" };
+	});
+	const url = await gate.start();
+	try {
+		const oversized = Buffer.alloc(4 * 1024 * 1024 + 1, "a");
+		const response = await postRaw(url, oversized);
+		assert.equal(response.status, 413);
+		assert.equal(called, false);
+	} finally {
+		await gate.stop();
+	}
 });
 
 test("the hook returns Pi's decision, and denies when Pi cannot be reached", async (t) => {

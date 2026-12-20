@@ -13,6 +13,13 @@ test("only recognized error-only zero-generation turns are classified as termina
 	assert.equal(terminalAcpError(message(warning), result), warning);
 	assert.equal(terminalAcpError(message(quotaOnly), result), quotaOnly);
 	assert.equal(terminalAcpError(message(`⚠ API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Failed.\n${warning}`), result)?.split("\n").length, 2);
+	for (const notice of [
+		"⚠ 5-hour usage limit reached. Resets in 2h.",
+		"⚠ weekly usage limit reached. Try again later.",
+		"⚠ USAGE LIMIT REACHED",
+	]) {
+		assert.equal(terminalAcpError(message(notice), result), notice);
+	}
 	for (const text of ["", "⚠ Check the file before editing.", `The server reported:\n${warning}`, `\`\`\`\n${warning}\n\`\`\``]) {
 		assert.equal(terminalAcpError(message(text), result), undefined);
 	}
@@ -51,12 +58,55 @@ test("WarningLineFilter suppresses final quota warning lines while letting norma
 	assert.equal(proseEmitted.join(""), "⚠ Check the file before editing.");
 });
 
-test("blankAcpTurnError rejects empty zero-output end_turn while allowing text, multi-step, or non-zero output", () => {
+test("WarningLineFilter also catches rolling usage limit notices", () => {
+	const filter = new WarningLineFilter();
+	const emitted: string[] = [];
+	const emit = (_kind: "text" | "thinking", text: string) => emitted.push(text);
+	assert.equal(filter.push("text", "Working.\n⚠ Weekly usage ", emit), undefined);
+	assert.equal(emitted.join(""), "Working.\n");
+	assert.equal(filter.push("text", "limit reached. Resets in 3d.", emit), undefined);
+	const err = filter.finish(emit);
+	assert.match(err ?? "", /Antigravity rate limited:.*Weekly usage limit reached/);
+	assert.equal(emitted.join(""), "Working.\n");
+
+	const retryFilter = new WarningLineFilter();
+	const retryErr = retryFilter.push("text", "⚠ API error (attempt 1): 5-hour usage limit reached\n", () => {});
+	assert.match(retryErr ?? "", /Antigravity rate limited:.*5-hour usage limit reached/);
+});
+
+test("blankAcpTurnError rejects blank end_turn on initial and follow-up steps while allowing visible output", () => {
 	const empty = { content: [] } as unknown as AssistantMessage;
+	const whitespace = message("  \n\t ");
+	const thinkingOnly = { content: [{ type: "thinking", thinking: "internal reasoning" }] } as unknown as AssistantMessage;
+	const toolCallOnly = {
+		content: [{ type: "toolCall", id: "tc-1", name: "run_command", arguments: { command: "ls" } }],
+	} as unknown as AssistantMessage;
 	const zeroUsageResult: AcpPromptResult = { stopReason: "end_turn", usage: { inputTokens: 100, outputTokens: 0, thoughtTokens: 0, cachedReadTokens: 0, cachedWriteTokens: 0, totalTokens: 100 } };
+	const reasoningResult = (outputTokens: number, thoughtTokens: number): AcpPromptResult => ({
+		stopReason: "end_turn",
+		usage: { inputTokens: 100, outputTokens, thoughtTokens, cachedReadTokens: 0, cachedWriteTokens: 0, totalTokens: 100 + outputTokens },
+	});
+
 	assert.match(blankAcpTurnError(empty, zeroUsageResult, 1) ?? "", /without visible output/);
+	assert.match(blankAcpTurnError(whitespace, zeroUsageResult, 1) ?? "", /without visible output/);
 	assert.match(blankAcpTurnError(empty, { stopReason: "end_turn", usage: undefined }, 1) ?? "", /without visible output/);
 	assert.equal(blankAcpTurnError(message("Done."), zeroUsageResult, 1), undefined);
-	assert.equal(blankAcpTurnError(empty, zeroUsageResult, 2), undefined);
+	assert.equal(blankAcpTurnError(toolCallOnly, zeroUsageResult, 1), undefined);
+	assert.equal(blankAcpTurnError(message("Done."), reasoningResult(20, 50), 2), undefined);
+	assert.equal(blankAcpTurnError(toolCallOnly, reasoningResult(20, 50), 2), undefined);
+
+	assert.match(blankAcpTurnError(empty, zeroUsageResult, 2) ?? "", /without visible output/);
+	assert.match(blankAcpTurnError(thinkingOnly, zeroUsageResult, 1) ?? "", /without visible output/);
+	for (const usage of [reasoningResult(20, 0), reasoningResult(0, 5), reasoningResult(20, 50)]) {
+		const first = blankAcpTurnError(empty, usage, 1) ?? "";
+		const followUp = blankAcpTurnError(empty, usage, 3) ?? "";
+		assert.match(first, /reasoning-only/);
+		assert.match(followUp, /reasoning-only/);
+	}
+	assert.match(blankAcpTurnError(thinkingOnly, reasoningResult(20, 10), 1) ?? "", /reasoning-only/);
+	assert.notEqual(
+		blankAcpTurnError(empty, zeroUsageResult, 1),
+		blankAcpTurnError(empty, reasoningResult(20, 0), 1),
+	);
 	assert.equal(blankAcpTurnError(empty, { stopReason: "cancelled", usage: undefined }, 1), undefined);
 });

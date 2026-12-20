@@ -642,6 +642,10 @@ test("effort-suffixed model rosters select the matching variant and skip thought
 		return cfg;
 	};
 	try {
+		transport.promptImpl = async (req) => {
+			transport.text(req.sessionId, "Chosen.");
+			return { stopReason: "end_turn", usage: USAGE };
+		};
 		const hydrogen = handle.provider.getModels().find((m) => m.id === "gemini-4-hydrogen")!;
 		const reply = await handle.provider
 			.streamSimple(hydrogen, makeContext([user("hi", 1)]), { ...live(handle), reasoning: "high" } as StreamOptions)
@@ -672,6 +676,10 @@ test("a rewind or fork resumes a native SQLite fork when available, and falls ba
 		},
 	});
 	try {
+		transport.promptImpl = async (req) => {
+			transport.text(req.sessionId, "ok");
+			return { stopReason: "end_turn", usage: USAGE };
+		};
 		const first = user("hello", 1);
 		const reply = await send([first]);
 		assert.deepEqual(recorded, [{ sessionId: "acp-1", timestamp: reply.timestamp }]);

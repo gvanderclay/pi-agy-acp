@@ -12,10 +12,18 @@ import { isRecord } from "./acp-wire.ts";
 
 export const DEFAULT_SYSTEM_PROMPT_SECTIONS = ["squire_delegate_task"] as const;
 
-/** Built-in Pi file/shell tools that must never be projected; Agy uses its own stock tools. */
-const RESERVED_PI_TOOLS = new Set(["read", "write", "edit", "bash", "codemode"]);
+/** Built-in Pi file/search/shell tools that must never be projected; Agy uses its own stock tools. */
+const RESERVED_PI_TOOLS = new Set(["read", "write", "edit", "bash", "codemode", "grep", "find", "ls"]);
+const AGY_MODES = ["default", "accept-edits", "auto", "plan"] as const;
+const DEFAULT_IDLE_RELEASE_MINUTES = 30;
+const DEFAULT_MCP_PRE_DETACH_MS = 165_000;
+const DEFAULT_MCP_PROGRESS_INTERVAL_MS = 15_000;
+const MCP_PRE_DETACH_RANGE = [5_000, 175_000] as const;
+const MCP_PROGRESS_INTERVAL_RANGE = [1_000, 60_000] as const;
+const CONTEXT_WINDOW_RANGE = [65_537, 1_048_576] as const;
 
 export type AgyPermissionsMode = "pi" | "agy";
+export type AgyMode = (typeof AGY_MODES)[number];
 
 export interface AgyNativeConfig {
 	/** Glob patterns or exact Pi tool names to project to Agy via MCP. */
@@ -26,6 +34,22 @@ export interface AgyNativeConfig {
 	permissions: AgyPermissionsMode;
 	/** Pass `--sandbox` to `agy acp` to run terminal commands inside Agy's OS sandbox. */
 	sandbox: boolean;
+	/** Optional `"<provider>/<modelId>"` for delegating stateless side requests; never `agy-native/*`. */
+	sideRequestModel?: string;
+	/** Optional ACP execution mode passed to Agy (undefined by default). */
+	agyMode?: AgyMode;
+	/** Pass `--process-per-session` to `agy acp`. */
+	processPerSession: boolean;
+	/** Minutes of inactivity before idle Agy sessions are released; 0 disables idle release. */
+	idleReleaseMinutes: number;
+	/** Milliseconds before detaching the MCP bridge during a turn. */
+	mcpPreDetachMs: number;
+	/** Milliseconds between MCP progress updates. */
+	mcpProgressIntervalMs: number;
+	/** Optional model context window override (undefined by default). */
+	contextWindow?: number;
+	/** Forward Pi slash commands to Agy. */
+	forwardSlashCommands: boolean;
 }
 
 export function defaultConfig(): AgyNativeConfig {
@@ -34,7 +58,52 @@ export function defaultConfig(): AgyNativeConfig {
 		systemPromptSections: [...DEFAULT_SYSTEM_PROMPT_SECTIONS],
 		permissions: "pi",
 		sandbox: false,
+		processPerSession: true,
+		idleReleaseMinutes: DEFAULT_IDLE_RELEASE_MINUTES,
+		mcpPreDetachMs: DEFAULT_MCP_PRE_DETACH_MS,
+		mcpProgressIntervalMs: DEFAULT_MCP_PROGRESS_INTERVAL_MS,
+		forwardSlashCommands: false,
 	};
+}
+
+function clampedInteger(value: unknown, fallback: number, [min, max]: readonly [number, number]): number {
+	if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+	return Math.min(max, Math.max(min, Math.round(value)));
+}
+
+function optionalClampedInteger(value: unknown, [min, max]: readonly [number, number]): number | undefined {
+	if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
+	return Math.min(max, Math.max(min, Math.round(value)));
+}
+
+function idleReleaseMinutesValue(value: unknown): number {
+	if (typeof value !== "number" || !Number.isFinite(value) || !Number.isInteger(value) || value < 0) {
+		return DEFAULT_IDLE_RELEASE_MINUTES;
+	}
+	return value === 0 ? 0 : value;
+}
+
+function agyModeValue(value: unknown): AgyMode | undefined {
+	return AGY_MODES.includes(value as AgyMode) ? (value as AgyMode) : undefined;
+}
+
+function sideRequestModelValue(value: unknown, configPath: string, log?: (message: string) => void): string | undefined {
+	if (value === undefined) return undefined;
+	if (typeof value !== "string") {
+		log?.(`Ignoring sideRequestModel in ${configPath}: expected "<provider>/<modelId>".`);
+		return undefined;
+	}
+	const trimmed = value.trim();
+	if (trimmed.toLowerCase().startsWith("agy-native/")) {
+		log?.(`Ignoring sideRequestModel "${trimmed}" in ${configPath}: side requests cannot use agy-native.`);
+		return undefined;
+	}
+	const slash = trimmed.indexOf("/");
+	if (slash <= 0 || slash === trimmed.length - 1 || /\s/.test(trimmed)) {
+		log?.(`Ignoring sideRequestModel in ${configPath}: expected "<provider>/<modelId>".`);
+		return undefined;
+	}
+	return trimmed;
 }
 
 function stringList(value: unknown): string[] | undefined {
@@ -56,11 +125,22 @@ export function loadAgyNativeConfig(configPath: string, log?: (message: string) 
 	try {
 		const parsed: unknown = JSON.parse(raw);
 		if (!isRecord(parsed)) return defaultConfig();
+		const sideRequestModel = sideRequestModelValue(parsed.sideRequestModel, configPath, log);
+		const agyMode = agyModeValue(parsed.agyMode);
+		const contextWindow = optionalClampedInteger(parsed.contextWindow, CONTEXT_WINDOW_RANGE);
 		return {
 			mcpTools: stringList(parsed.mcpTools) ?? [],
 			systemPromptSections: stringList(parsed.systemPromptSections) ?? [...DEFAULT_SYSTEM_PROMPT_SECTIONS],
 			permissions: parsed.permissions === "agy" ? "agy" : "pi",
 			sandbox: parsed.sandbox === true,
+			...(sideRequestModel !== undefined ? { sideRequestModel } : {}),
+			...(agyMode !== undefined ? { agyMode } : {}),
+			processPerSession: typeof parsed.processPerSession === "boolean" ? parsed.processPerSession : true,
+			idleReleaseMinutes: idleReleaseMinutesValue(parsed.idleReleaseMinutes),
+			mcpPreDetachMs: clampedInteger(parsed.mcpPreDetachMs, DEFAULT_MCP_PRE_DETACH_MS, MCP_PRE_DETACH_RANGE),
+			mcpProgressIntervalMs: clampedInteger(parsed.mcpProgressIntervalMs, DEFAULT_MCP_PROGRESS_INTERVAL_MS, MCP_PROGRESS_INTERVAL_RANGE),
+			...(contextWindow !== undefined ? { contextWindow } : {}),
+			forwardSlashCommands: typeof parsed.forwardSlashCommands === "boolean" ? parsed.forwardSlashCommands : false,
 		};
 	} catch (error) {
 		log?.(`Failed to parse ${configPath}: ${error instanceof Error ? error.message : String(error)}`);
@@ -75,7 +155,7 @@ export function matchToolPattern(pattern: string, toolName: string): boolean {
 	return new RegExp(`^${escaped}$`).test(toolName);
 }
 
-/** True for Pi built-in file/shell tools and Agy's own approval tools. */
+/** True for Pi built-in file/search/shell tools and Agy's own approval tools. */
 export function isReservedPiTool(toolName: string): boolean {
 	return RESERVED_PI_TOOLS.has(toolName) || toolName.startsWith("agy_");
 }
