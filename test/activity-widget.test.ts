@@ -1,13 +1,17 @@
 import assert from "node:assert/strict";
-import { setImmediate } from "node:timers/promises";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setImmediate, setTimeout } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
 import { normalizeContext } from "@earendil-works/pi-ai";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type {
-	AcpPromptCall,
-	AcpTransport,
-	AcpUpdateListener,
-	AcpUpdateObserver,
+import {
+	AgyAcpClient,
+	type AcpPromptCall,
+	type AcpTransport,
+	type AcpUpdateListener,
+	type AcpUpdateObserver,
 } from "../src/acp-client.ts";
 import {
 	parseSessionConfig,
@@ -52,6 +56,7 @@ function deferred<T>() {
 class ActivityTransport implements AcpTransport {
 	readonly observers = new Set<AcpUpdateObserver>();
 	private listener: AcpUpdateListener | undefined;
+	private readonly disconnectObservers = new Set<() => void>();
 	private readonly config: AcpSessionConfig = parseSessionConfig({});
 	promptImpl: (request: AcpPromptCall) => Promise<AcpPromptResult> = async () => ({ stopReason: "end_turn", usage: undefined });
 
@@ -89,10 +94,12 @@ class ActivityTransport implements AcpTransport {
 		this.listener = listener;
 	}
 
-	observeSessionUpdates(observer: AcpUpdateObserver): () => void {
+	observeSessionUpdates(observer: AcpUpdateObserver, onDisconnect?: () => void): () => void {
 		this.observers.add(observer);
+		if (onDisconnect) this.disconnectObservers.add(onDisconnect);
 		return () => {
 			this.observers.delete(observer);
+			if (onDisconnect) this.disconnectObservers.delete(onDisconnect);
 		};
 	}
 
@@ -108,7 +115,11 @@ class ActivityTransport implements AcpTransport {
 	}
 
 	cancel() {}
-	dispose() {}
+	dispose() {
+		this.observers.clear();
+		for (const onDisconnect of this.disconnectObservers) onDisconnect();
+		this.disconnectObservers.clear();
+	}
 }
 
 async function waitFor(condition: () => boolean): Promise<void> {
@@ -407,9 +418,8 @@ test("tracks scheduled timers and ACP background terminals with runtime updates"
 	assert.deepEqual(lastWidget(), ["Agy activity (1)", "  task: Check deploy · pending · 1s"]);
 });
 
-test("provider forwards active and post-turn updates through an additive observer without replacing the turn listener", async (t) => {
-	const transport = new ActivityTransport();
-	const { host, widget, lastWidget } = setup();
+function setupProvider(t: TestContext, createTransport: () => AcpTransport, idleReleaseMs?: number) {
+	const { host, widget, lastWidget, lastStatus } = setup();
 	widget.attach(host);
 	const handle = createAgyNativeProvider({
 		cacheDir: "/tmp/pi-agy-activity-test",
@@ -417,7 +427,8 @@ test("provider forwards active and post-turn updates through an additive observe
 		parkBatchMs: 0,
 		checkAvailable: () => true,
 		installGate: () => {},
-		createTransport: () => transport,
+		createTransport,
+		idleReleaseMs,
 		isBusy: () => widget.isBusy(),
 		onActivityUpdate: (sessionId, raw) => widget.handleUpdate(sessionId, raw),
 		onActivitySession: (sessionId) => widget.setSession(sessionId),
@@ -438,16 +449,23 @@ test("provider forwards active and post-turn updates through an additive observe
 			onProviderStreamEvent: () => {},
 		}).result();
 	};
+	return { handle, widget, lastWidget, lastStatus, send };
+}
 
+const runningSubagent = {
+	sessionUpdate: "tool_call",
+	toolCallId: "sub-1",
+	name: "invoke_subagent",
+	title: "Explore",
+	status: "in_progress",
+};
+
+test("provider forwards active and post-turn updates through an additive observer without replacing the turn listener", async (t) => {
+	const transport = new ActivityTransport();
+	const { handle, widget, lastWidget, send } = setupProvider(t, () => transport);
 	transport.promptImpl = async ({ sessionId }) => {
 		transport.emit(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "hello" }, messageId: "m-1" });
-		transport.emit(sessionId, {
-			sessionUpdate: "tool_call",
-			toolCallId: "sub-1",
-			name: "invoke_subagent",
-			title: "Explore",
-			status: "in_progress",
-		});
+		transport.emit(sessionId, runningSubagent);
 		return { stopReason: "end_turn", usage: undefined };
 	};
 	const reply = await send(new AbortController().signal);
@@ -456,6 +474,8 @@ test("provider forwards active and post-turn updates through an additive observe
 	assert.equal(widget.isBusy(), true);
 	assert.deepEqual(lastWidget(), ["Agy activity (1)", "  subagent: Explore · running · 0s"]);
 	assert.equal(transport.observers.size, 1);
+	handle.abandonParkedTurn();
+	assert.equal(widget.isBusy(), true);
 
 	transport.emit("acp-1", { sessionUpdate: "tool_call_update", toolCallId: "sub-1", status: "completed" });
 	assert.equal(widget.isBusy(), false);
@@ -497,6 +517,107 @@ test("provider forwards active and post-turn updates through an additive observe
 	assert.equal(cancelled.stopReason, "aborted");
 	assert.equal(widget.isBusy(), false);
 	assert.equal(transport.observers.size, 0);
+});
+
+test("a rejected ACP prompt clears running activity even on a bare agent_end", async (t) => {
+	const transport = new ActivityTransport();
+	const { handle, widget, lastWidget, lastStatus, send } = setupProvider(t, () => transport);
+	transport.promptImpl = async ({ sessionId }) => {
+		transport.emit(sessionId, runningSubagent);
+		assert.equal(widget.isBusy(), true);
+		throw new Error("mock prompt failure");
+	};
+	const reply = await send(new AbortController().signal);
+	handle.abandonParkedTurn();
+	assert.equal(reply.stopReason, "error");
+	assert.equal(reply.errorMessage, "mock prompt failure");
+	assert.equal(widget.isBusy(), false);
+	assert.equal(lastWidget(), undefined);
+	assert.equal(lastStatus(), undefined);
+	assert.equal(transport.observers.size, 0);
+});
+
+test("an ACP subprocess exit after a successful turn clears detached activity", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-agy-activity-exit-"));
+	const binaryPath = join(dir, "agy");
+	writeFileSync(binaryPath, `#!/usr/bin/env node
+const readline = require("node:readline");
+const send = (message) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\\n");
+readline.createInterface({ input: process.stdin }).on("line", (line) => {
+	const { id, method, params } = JSON.parse(line);
+	if (method === "initialize") send({ id, result: { protocolVersion: 1 } });
+	else if (method === "session/new") send({ id, result: { sessionId: "acp-1" } });
+	else if (method === "session/prompt") {
+		const update = (update) => send({ method: "session/update", params: { sessionId: params.sessionId, update } });
+		update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "hello" } });
+		update(${JSON.stringify(runningSubagent)});
+		send({ id, result: { stopReason: "end_turn" } });
+	} else if (method === "session/cancel") process.exit(1);
+	else send({ id, result: {} });
+});
+`);
+	chmodSync(binaryPath, 0o755);
+	const client = new AgyAcpClient({ binaryPath });
+	const { handle, widget, lastWidget, lastStatus, send } = setupProvider(t, () => client);
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const reply = await send(new AbortController().signal);
+	handle.abandonParkedTurn();
+	assert.equal(reply.stopReason, "stop");
+	assert.equal(widget.isBusy(), true);
+
+	// The mock treats this ACP notification as a signal to exit, after the prompt has completed.
+	client.cancel("acp-1");
+	for (let attempt = 0; widget.isBusy() && attempt < 100; attempt++) await setTimeout(10);
+	assert.equal(widget.isBusy(), false);
+	assert.equal(lastWidget(), undefined);
+	assert.equal(lastStatus(), undefined);
+});
+
+test("an idle-released worker cannot change activity on its replacement", async (t) => {
+	const old = new ActivityTransport();
+	const replacement = new ActivityTransport();
+	const observeOld = old.observeSessionUpdates.bind(old);
+	let notifyOldDisconnect: (() => void) | undefined;
+	old.observeSessionUpdates = (observer, onDisconnect) => {
+		notifyOldDisconnect = onDisconnect;
+		return observeOld(observer, onDisconnect);
+	};
+	const closing = deferred<void>();
+	const closed = deferred<void>();
+	old.closeSession = async () => {
+		closing.resolve();
+		await closed.promise;
+	};
+	let transport = old;
+	const { widget, lastWidget, send } = setupProvider(t, () => transport, 10);
+	for (const worker of [old, replacement]) {
+		worker.promptImpl = async ({ sessionId }) => {
+			worker.emit(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "hello" } });
+			if (worker === replacement) worker.emit(sessionId, runningSubagent);
+			return { stopReason: "end_turn", usage: undefined };
+		};
+	}
+	const timeout = new AbortController();
+	try {
+		assert.equal((await send(new AbortController().signal)).stopReason, "stop");
+		await Promise.race([closing.promise, setTimeout(1000, undefined, { signal: timeout.signal }).then(() => assert.fail("idle release did not start"))]);
+		transport = replacement;
+		assert.equal((await send(new AbortController().signal)).stopReason, "stop");
+		assert.equal(widget.isBusy(), true);
+		old.emit("acp-1", { sessionUpdate: "tool_call_update", toolCallId: "sub-1", status: "completed" });
+		assert.equal(widget.isBusy(), true);
+	} finally {
+		timeout.abort();
+		closed.resolve();
+		await setImmediate();
+	}
+	// A disconnect already queued before unsubscribe can still be delivered.
+	assert.ok(notifyOldDisconnect);
+	notifyOldDisconnect();
+	assert.equal(widget.isBusy(), true);
+	assert.match(lastWidget()?.[1] ?? "", /Explore · running/);
+	replacement.emit("acp-1", { sessionUpdate: "tool_call_update", toolCallId: "sub-1", status: "completed" });
+	assert.equal(widget.isBusy(), false);
 });
 
 test("provider falls back to turn-listener activity when the transport cannot observe post-turn updates", async (t) => {

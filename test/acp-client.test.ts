@@ -671,9 +671,11 @@ process.stdin.on("data", (chunk) => {
 	assert.equal(observed[0]?.sessionId, "sess-obs");
 	assert.equal((observed[0]?.raw as { update?: { state?: string } }).update?.state, "running");
 
-	const dispose = client.observeSessionUpdates?.(() => {
-		assert.fail("disposed observer was called");
-	});
+	let disconnects = 0;
+	client.observeSessionUpdates(() => {}, () => disconnects++);
+	const unsubscribe = client.observeSessionUpdates(() => {}, () => disconnects++);
+	unsubscribe();
 	client.dispose();
-	dispose?.();
+	client.dispose();
+	assert.equal(disconnects, 1);
 });
