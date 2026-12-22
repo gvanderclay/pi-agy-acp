@@ -57,6 +57,7 @@ resolved `agy` binary and profile directory; Pi never runs login for you.
 | `/agy usage` | Queries live session context/tokens and refreshed 5-hour/weekly quota for Pi's isolated ACP profile via ACP `/usage` (zero model tokens when advertised in `available_commands_update`). Falls back to `agy usage --json` (which reports the **default CLI account**) while a turn is active or on older `agy` versions. |
 | `/agy mode [default\|accept-edits\|auto\|plan] [--save]` | Displays or switches Antigravity's native ACP execution mode for the current session (only while idle). Pass `--save` to also persist `agyMode` in `~/.pi/agent/agy-native.json`. Mode is re-applied after `session/resume`, `session/fork`, and `session/load`. |
 | `/agy sessions` | Lists Antigravity sessions for the current `cwd` via ACP `session/list`. In interactive mode on an idle, fresh empty Pi branch (`/new`), lets you pick a session to attach via ACP `session/load` so your next prompt continues it. |
+| `/agy restart` | Disposes the warm `agy acp` worker while idle so the next turn spawns a fresh process (e.g. after `agy update`) and reconnects via `session/resume`. |
 | `/agy login` | Prints the isolated ACP profile sign-in command (`agy acp --gemini-dir ~/.pi/agent/agy-native --login`) without executing it. |
 
 Running `/agy` or `/agy help` prints this command summary.
@@ -93,6 +94,7 @@ with Pi permission gating and no MCP server.
 | `sideRequestModel` | `"<provider>/<modelId>"` | unset | Opt-in non-Agy model for stateless Pi side requests (titles, summaries, handoffs). Rejects `agy-native/*` and Pi virtual/router models. |
 | `processPerSession` | `boolean` | `true` | Passes `--process-per-session` to `agy acp`. |
 | `idleReleaseMinutes` | `number` (integer `>= 0`) | `30` | Releases idle `agy acp` workers after this many quiet minutes (`0` disables). Deferred during active turns, temporary probes, or observed activity; the next turn transparently resumes via `session/resume`. |
+| `watchdogIdleMs` | `number` | `180000` | Idle stall timeout for an active turn with no ACP updates (`0` disables; positive values clamp to `10000`–`3600000` ms). Paused while waiting on Pi approvals, MCP calls, permission/elicitation dialogs, or active Agy subagents/tasks. |
 | `mcpPreDetachMs` | `number` | `0` | Optional early-detach timer before Agy's ~180s MCP timeout. `0` disables; positive values clamp to `5000`–`175000` ms. |
 | `mcpProgressIntervalMs` | `number` | `15000` | Interval for SSE progress/keepalive frames on open MCP calls. Clamped to `1000`–`60000` ms. |
 | `contextWindow` | `number` | unset | Optional context window override, clamped to `65537`–`1048576`. Defaults are `512000` (Gemini), `200000` (Claude), and `128000` (GPT). |
@@ -220,10 +222,14 @@ the provider starts an ephemeral loopback Streamable HTTP MCP server named
   ACP `session/fork` (with the recorded message ID when rewinding before the
   tip). If `session/resume` or `session/fork` fails, the turn fails fast instead
   of replaying history.
-- **Compaction:** `session_before_compact` writes a fixed placeholder summary
-  to Pi's transcript without calling a model, and `compactionSummary` /
-  `branchSummary` entries are filtered out before Agy sees them so Agy keeps
-  its own full conversation intact.
+- **Compaction & session titles:** explicit manual `/compact` forwards to ACP
+  `/compact` (including any custom instructions) when `agy acp` advertises
+  `compact`, writing Agy's compaction summary into Pi's transcript; automatic
+  threshold/overflow compaction stays Pi-only (writing a fixed placeholder
+  summary without touching Agy's history or prompt prefix cache).
+  `compactionSummary` and `branchSummary` entries are filtered out before Agy
+  sees them. When Agy emits `session_info_update.title` for the bound session,
+  unnamed Pi sessions are auto-named via `pi.setSessionName()`.
 - **Turn control:** `Esc` cancels the active ACP turn; typing while Agy works
   sends a steering prompt.
 

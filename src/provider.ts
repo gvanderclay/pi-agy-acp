@@ -103,6 +103,7 @@ export interface AgyNativeProviderHandle {
 	probeAgentInfo(signal?: AbortSignal): Promise<AcpAgentInfo>;
 	probeAuth(signal?: AbortSignal): Promise<void>;
 	queryUsage(signal?: AbortSignal): Promise<{ text: string; sessionId?: string } | undefined>;
+	compactSession(options?: { customInstructions?: string; signal?: AbortSignal }): Promise<string | undefined>;
 	probeMcpServers(): Promise<{ configured: boolean; tools: string[]; ok: boolean; detail?: string }>;
 	dispose(): Promise<void>;
 }
@@ -363,6 +364,16 @@ export function createAgyNativeProvider(options: AgyNativeProviderOptions): AgyN
 			if (isTurnActive()) return undefined;
 			try {
 				return await sessions.queryUsage(signal);
+			} finally {
+				if (!turnActive) sessions.scheduleIdleRelease();
+			}
+		},
+		async compactSession(
+			compactOptions: { customInstructions?: string; signal?: AbortSignal } = {},
+		): Promise<string | undefined> {
+			if (isTurnActive()) return undefined;
+			try {
+				return await sessions.compactSession({ ...compactOptions, ensureMcpServers: bridge.ensureMcpServers });
 			} finally {
 				if (!turnActive) sessions.scheduleIdleRelease();
 			}

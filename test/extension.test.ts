@@ -376,3 +376,102 @@ process.stdin.on("data", (chunk) => {
 	assert.ok(openActive.includes("deferred_b"), openActive.join(","));
 	assert.ok(!openActive.includes("deferred_a"), openActive.join(","));
 });
+
+test("session_info_update names unnamed Pi sessions and manual /compact forwards to ACP /compact", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-agy-ux-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const agentDir = join(dir, "agent");
+	mkdirSync(agentDir, { recursive: true });
+	const reportOut = join(dir, "ux-report.json");
+	const promptsOut = join(dir, "agy-prompts.json");
+
+	const fakeAgy = join(dir, "agy");
+	writeFileSync(fakeAgy, `#!/usr/bin/env node
+import { writeFileSync } from "node:fs";
+let buffer = "";
+const prompts = [];
+const send = (m) => process.stdout.write(JSON.stringify(m) + "\\n");
+process.stdin.on("data", (chunk) => {
+	buffer += chunk;
+	let i;
+	while ((i = buffer.indexOf("\\n")) >= 0) {
+		const msg = JSON.parse(buffer.slice(0, i)); buffer = buffer.slice(i + 1);
+		if (msg.method === "initialize") {
+			send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {}, close: {} } }, agentInfo: { name: "mock", version: "1.6.1" }, authMethods: [] } });
+		} else if (msg.method === "session/new") {
+			send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s-ux", configOptions: [{ id: "model", type: "select", currentValue: "gemini-4-neon", options: [{ value: "gemini-4-neon", name: "Neon" }] }] } });
+			send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-ux", update: { sessionUpdate: "available_commands_update", availableCommands: [{ name: "compact", description: "Compact" }] } } });
+		} else if (msg.method === "session/prompt") {
+			const text = (msg.params.prompt ?? []).map((b) => b.text ?? "").join("");
+			prompts.push(text);
+			writeFileSync(${JSON.stringify(promptsOut)}, JSON.stringify(prompts));
+			if (text.startsWith("/compact")) {
+				send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-ux", update: { sessionUpdate: "session_info_update", title: "Should Not Overwrite" } } });
+				send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-ux", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Agy compacted: " + text } } } });
+			} else {
+				send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-ux", update: { sessionUpdate: "session_info_update", title: "Agy Auto Title" } } });
+				send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-ux", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Hello " + "x".repeat(400) } } } });
+			}
+			send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+		} else if (msg.method === "session/close") {
+			send({ jsonrpc: "2.0", id: msg.id, result: {} });
+		}
+	}
+});
+`);
+	chmodSync(fakeAgy, 0o755);
+
+	const probeExt = join(dir, "probe.mjs");
+	writeFileSync(probeExt, `import { writeFileSync } from "node:fs";
+export default function (pi) {
+	let sawCompaction;
+	pi.on("session_compact", (event) => {
+		sawCompaction = event.compactionEntry.summary;
+	});
+	pi.registerCommand("test-compact", {
+		description: "Trigger manual compaction while idle",
+		handler: async (_args, ctx) => {
+			await ctx.waitForIdle();
+			const autoName = pi.getSessionName();
+			await new Promise((resolve) => {
+				ctx.compact({
+					customInstructions: "preserve token 99",
+					onComplete: () => resolve(),
+					onError: (err) => { sawCompaction = "ERR:" + err.message; resolve(); },
+				});
+			});
+			writeFileSync(${JSON.stringify(reportOut)}, JSON.stringify({ autoName, afterCompactName: pi.getSessionName(), sawCompaction }));
+		},
+	});
+}
+`);
+
+	// Set keepRecentTokens tiny so Pi's prepareCompaction finds a cut point after 1 turn.
+	writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ compaction: { keepRecentTokens: 1, reserveTokens: 100 } }));
+
+	const run = promisify(execFile)(
+		join(root, "node_modules/.bin/pi"),
+		[
+			"-p", "--no-extensions", "--no-skills", "--no-context-files",
+			"-e", join(root, "src/index.ts"), "-e", probeExt,
+			"--model", "agy-native/gemini-4-neon",
+			"remember token 99 " + "y".repeat(400),
+			"/test-compact",
+		],
+		{
+			cwd: dir,
+			env: { PATH: process.env.PATH, HOME: dir, PI_CODING_AGENT_DIR: agentDir, PI_AGY_ACP_BIN: fakeAgy, PI_OFFLINE: "1" },
+			timeout: 15_000,
+			signal: t.signal,
+		},
+	);
+	run.child.stdin?.end();
+	await run;
+
+	const report = JSON.parse(readFileSync(reportOut, "utf8")) as { autoName?: string; afterCompactName?: string; sawCompaction?: string };
+	const prompts = JSON.parse(readFileSync(promptsOut, "utf8")) as string[];
+	assert.equal(report.autoName, "Agy Auto Title");
+	assert.equal(report.afterCompactName, "Agy Auto Title");
+	assert.match(report.sawCompaction ?? "", /Agy compacted: \/compact preserve token 99/);
+	assert.equal(prompts.at(-1), "/compact preserve token 99");
+});

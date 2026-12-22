@@ -303,3 +303,85 @@ test("session-only mode changes reset on clearSessionMode while persisted change
 	assert.equal(sessions.getSessionStatus().mode, "auto");
 	assert.equal(sessions.getSessionStatus().configuredMode, "auto");
 });
+
+test("compactSession runs ACP /compact with instructions when advertised and skips otherwise", async (t) => {
+	const prompts: Array<{ sessionId: string; text: string }> = [];
+	let advertised = false;
+	const { sessions, turn, emit, resumed } = setup(t, {
+		getSessionView: () => ({ branchMark: mark, retired: new Set(), latestTimestamp: () => 10 }),
+	});
+	const transport = await sessions.getTransport();
+	transport.availableCommands = () => (advertised ? [{ name: "compact", description: "Compact" }] : []);
+	transport.prompt = async ({ sessionId, prompt }) => {
+		const text = prompt.map((block) => (block.type === "text" ? block.text : "")).join("");
+		prompts.push({ sessionId, text });
+		emit({ type: "agent_message_chunk", text: "Compacted summary." });
+		return { stopReason: "end_turn", usage: undefined };
+	};
+
+	// Without advertisement, never sends /compact (even if resuming branchMark).
+	assert.equal(await sessions.compactSession({ customInstructions: "keep decisions" }), undefined);
+	assert.deepEqual(prompts, []);
+
+	// With advertisement on an idle-released session, resumes branchMark and sends /compact with instructions.
+	advertised = true;
+	const summary = await sessions.compactSession({ customInstructions: "keep decisions" });
+	assert.equal(summary, "Compacted summary.");
+	assert.deepEqual(resumed, ["parent"]);
+	assert.deepEqual(prompts, [{ sessionId: "parent", text: "/compact keep decisions" }]);
+
+	// Already bound session compacts directly without extra resume.
+	prompts.length = 0;
+	await turn();
+	const bareSummary = await sessions.compactSession();
+	assert.equal(bareSummary, "Compacted summary.");
+	assert.deepEqual(prompts.at(-1), { sessionId: "parent", text: "/compact" });
+});
+
+test("compactSession skips empty, retired, and rewound branches without touching the parent session", async (t) => {
+	let view: { branchMark: typeof mark | undefined; retired: Set<string>; latestTimestamp: () => number } = {
+		branchMark: undefined,
+		retired: new Set(),
+		latestTimestamp: () => 10,
+	};
+	const prompts: string[] = [];
+	const { sessions, resumed } = setup(t, { getSessionView: () => view });
+	const transport = await sessions.getTransport();
+	transport.availableCommands = () => [{ name: "compact", description: "Compact" }];
+	transport.prompt = async ({ prompt }) => {
+		prompts.push(prompt.map((block) => (block.type === "text" ? block.text : "")).join(""));
+		return { stopReason: "end_turn", usage: undefined };
+	};
+
+	assert.equal(await sessions.compactSession(), undefined);
+	view = { branchMark: mark, retired: new Set(["parent"]), latestTimestamp: () => 10 };
+	assert.equal(await sessions.compactSession(), undefined);
+	view = { branchMark: mark, retired: new Set(), latestTimestamp: () => 20 };
+	assert.equal(await sessions.compactSession(), undefined);
+	assert.deepEqual(resumed, []);
+	assert.deepEqual(prompts, []);
+});
+
+test("session_info_update forwards title only for the non-temporary bound session", async (t) => {
+	const titles: string[] = [];
+	const { sessions } = setup(t);
+	const bridge = createTurnBridge({ parkBatchMs: 0, onSessionTitle: (title) => titles.push(title) }, sessions);
+	t.after(async () => {
+		bridge.abandonParkedTurn();
+		await bridge.dispose();
+	});
+	const transport = await sessions.getTransport();
+	let observer: ((sid: string, update: AcpSessionUpdate | undefined, raw: unknown) => void) | undefined;
+	transport.observeSessionUpdates = (fn) => {
+		observer = fn;
+		return () => { observer = undefined; };
+	};
+	const { sessionId } = await sessions.acquireSession(noServers, [], model);
+	const message = newAssistantMessage(model);
+	const writer = createMessageWriter(createAssistantMessageEventStream(), message);
+	await bridge.startTurn({ model, message, writer, context: normalizeContext({ messages: [] }) }, transport, sessionId, [{ type: "text", text: "hi" }]);
+
+	observer?.(sessionId, { type: "session_info_update", title: "Fix Cache Bug", updatedAt: undefined }, {});
+	observer?.("other-session", { type: "session_info_update", title: "Foreign Title", updatedAt: undefined }, {});
+	assert.deepEqual(titles, ["Fix Cache Bug"]);
+});

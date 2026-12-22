@@ -133,6 +133,10 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 		onActivityUpdate: (sessionId, raw) => activity.handleUpdate(sessionId, raw),
 		onActivitySession: (sessionId) => activity.setSession(sessionId),
 		onActivityClear: () => activity.clear(),
+		onSessionTitle: (title) => {
+			if (!session || !onAgy(session) || pi.getSessionName()?.trim()) return;
+			pi.setSessionName(title);
+		},
 		notify: (message) => session?.ui.notify(message, "warning"),
 		mcpToolPatterns: config.mcpTools,
 		permissions: config.permissions,
@@ -407,11 +411,27 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 		return messages.length === event.messages.length ? undefined : { messages };
 	});
 
-	pi.on("session_before_compact", (event, ctx) => {
+	pi.on("session_before_compact", async (event, ctx) => {
 		if (!onAgy(ctx)) return undefined;
+		let summary = COMPACTION_SUMMARY;
+		if (event.reason === "manual") {
+			try {
+				const agySummary = await handle.compactSession({
+					customInstructions: event.customInstructions,
+					signal: event.signal,
+				});
+				if (event.signal.aborted) return { cancel: true };
+				if (agySummary) summary = agySummary;
+			} catch (error) {
+				if (event.signal.aborted) return { cancel: true };
+				const message = error instanceof Error ? error.message : String(error);
+				log?.(`ACP /compact failed: ${message}`);
+				ctx.ui.notify(`Antigravity /compact failed (${message}); compacted Pi transcript only.`, "warning");
+			}
+		}
 		return {
 			compaction: {
-				summary: COMPACTION_SUMMARY,
+				summary,
 				firstKeptEntryId: event.preparation.firstKeptEntryId,
 				tokensBefore: event.preparation.tokensBefore,
 			},

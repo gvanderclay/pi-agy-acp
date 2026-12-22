@@ -165,6 +165,10 @@ export class SessionManager {
 		return false;
 	}
 
+	isBound(sessionId: string): boolean {
+		return this.boundSession?.acpSessionId === sessionId;
+	}
+
 	/** Side requests and model discovery never replace the conversation's bound session. */
 	async withTemporarySession<T>(
 		signal: AbortSignal | undefined,
@@ -237,6 +241,37 @@ export class SessionManager {
 		);
 	}
 
+	private async waitForAvailableCommands(
+		transport: AcpTransport,
+		sessionId: string,
+		waitMs: number,
+		signal?: AbortSignal,
+	): Promise<readonly AcpAvailableCommand[] | undefined> {
+		if (!transport.availableCommands) return undefined;
+		const immediate = transport.availableCommands(sessionId);
+		if (immediate !== undefined || waitMs <= 0) return immediate;
+		return await new Promise<readonly AcpAvailableCommand[] | undefined>((resolvePromise) => {
+			let settled = false;
+			const finish = (value: readonly AcpAvailableCommand[] | undefined) => {
+				if (settled) return;
+				settled = true;
+				clearTimeout(timer);
+				signal?.removeEventListener("abort", onAbort);
+				transport.setUpdateListener(sessionId, undefined);
+				resolvePromise(value);
+			};
+			const onAbort = () => finish(undefined);
+			const timer = setTimeout(() => finish(transport.availableCommands?.(sessionId)), waitMs);
+			timer.unref();
+			signal?.addEventListener("abort", onAbort, { once: true });
+			transport.setUpdateListener(sessionId, (update) => {
+				if (update.type === "available_commands_update") finish(update.commands);
+			});
+			const afterRegister = transport.availableCommands?.(sessionId);
+			if (afterRegister !== undefined) finish(afterRegister);
+		});
+	}
+
 	/** Queries live quota/context via ACP `/usage` only when the server advertises `usage` in `available_commands_update`. */
 	async queryUsage(signal?: AbortSignal): Promise<{ text: string; sessionId?: string } | undefined> {
 		const runOnSession = async (
@@ -244,32 +279,8 @@ export class SessionManager {
 			sessionId: string,
 			waitMs: number,
 		): Promise<string | undefined> => {
-			const hasUsage = (commands: readonly AcpAvailableCommand[] | undefined): boolean =>
-				commands?.some((command) => command.name === "usage") ?? false;
-			let commands = transport.availableCommands?.(sessionId);
-			if (commands === undefined && waitMs > 0) {
-				commands = await new Promise<readonly AcpAvailableCommand[] | undefined>((resolvePromise) => {
-					let settled = false;
-					const finish = (value: readonly AcpAvailableCommand[] | undefined) => {
-						if (settled) return;
-						settled = true;
-						clearTimeout(timer);
-						signal?.removeEventListener("abort", onAbort);
-						transport.setUpdateListener(sessionId, undefined);
-						resolvePromise(value);
-					};
-					const onAbort = () => finish(undefined);
-					const timer = setTimeout(() => finish(transport.availableCommands?.(sessionId)), waitMs);
-					timer.unref();
-					signal?.addEventListener("abort", onAbort, { once: true });
-					transport.setUpdateListener(sessionId, (update) => {
-						if (update.type === "available_commands_update") finish(update.commands);
-					});
-					const immediate = transport.availableCommands?.(sessionId);
-					if (immediate !== undefined) finish(immediate);
-				});
-			}
-			if (!hasUsage(commands)) return undefined;
+			const commands = await this.waitForAvailableCommands(transport, sessionId, waitMs, signal);
+			if (!commands?.some((command) => command.name === "usage")) return undefined;
 			const chunks: string[] = [];
 			transport.setUpdateListener(sessionId, (update) => {
 				if (update.type === "agent_message_chunk") chunks.push(update.text);
@@ -291,6 +302,85 @@ export class SessionManager {
 			runOnSession(transport, sessionId, 1_500),
 		);
 		return text ? { text } : undefined;
+	}
+
+	/** Runs ACP `/compact` on the active branch's Agy session only when the server advertises `compact`. */
+	async compactSession(
+		options: {
+			customInstructions?: string;
+			ensureMcpServers?: () => Promise<AcpMcpServerHttp[]>;
+			signal?: AbortSignal;
+		} = {},
+	): Promise<string | undefined> {
+		if (options.signal?.aborted) return undefined;
+		const view = this.options.getSessionView?.();
+		if (view?.incompatibleReason) return undefined;
+
+		let targetSessionId: string | undefined;
+		if (view) {
+			const mark = view.branchMark;
+			if (!mark) return undefined;
+			const atTip = view.latestTimestamp(mark.acpSessionId) === mark.timestamp;
+			if (!atTip || view.retired.has(mark.acpSessionId)) return undefined;
+			targetSessionId = mark.acpSessionId;
+		} else {
+			targetSessionId = this.boundSession?.acpSessionId;
+		}
+		if (!targetSessionId) return undefined;
+
+		this.clearIdleTimer();
+		try {
+			const transport = await this.getTransport();
+			let resumed = false;
+			if (this.boundSession?.acpSessionId !== targetSessionId) {
+				const mcpServers = await options.ensureMcpServers?.();
+				await this.closeBoundSession();
+				await transport.resumeSession({
+					sessionId: targetSessionId,
+					cwd: this.cwd,
+					systemPromptAppend: this.options.getSystemPromptAppend?.(),
+					mcpServers,
+					signal: options.signal,
+				});
+				try {
+					await this.applyMode(transport, targetSessionId, options.signal);
+				} catch (error) {
+					await transport.closeSession(targetSessionId);
+					throw error;
+				}
+				this.boundSession = { acpSessionId: targetSessionId };
+				resumed = true;
+			}
+
+			const commands = await this.waitForAvailableCommands(
+				transport,
+				targetSessionId,
+				resumed ? 1_500 : 0,
+				options.signal,
+			);
+			if (options.signal?.aborted || !commands?.some((command) => command.name === "compact")) return undefined;
+
+			const instructions = options.customInstructions?.trim();
+			const text = instructions ? `/compact ${instructions}` : "/compact";
+			const chunks: string[] = [];
+			transport.setUpdateListener(targetSessionId, (update) => {
+				if (update.type === "agent_message_chunk") chunks.push(update.text);
+			});
+			try {
+				const result = await transport.prompt({
+					sessionId: targetSessionId,
+					prompt: [{ type: "text", text }],
+					signal: options.signal,
+				});
+				if (result.stopReason === "cancelled" || options.signal?.aborted) return undefined;
+			} finally {
+				transport.setUpdateListener(targetSessionId, undefined);
+			}
+			const summary = chunks.join("").trim();
+			return summary || undefined;
+		} finally {
+			this.scheduleIdleRelease();
+		}
 	}
 
 	/** Creates and closes a temporary session to verify Pi's Agy sign-in without sending a prompt. */

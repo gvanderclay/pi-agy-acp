@@ -54,6 +54,8 @@ export interface TurnBridgeOptions {
 	onActivitySession?: (sessionId: string) => void;
 	/** Clears activity display when a turn fails, is abandoned, or is no longer observable. */
 	onActivityClear?: (sessionId?: string) => void;
+	/** Receives the bound session's title from ACP `session_info_update`. */
+	onSessionTitle?: (title: string) => void;
 }
 
 interface Turn {
@@ -146,17 +148,25 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 		previous?.dispose?.();
 		options.onActivityClear?.(sessionId);
 	};
+	const forwardSessionTitle = (sessionId: string, update: AcpSessionUpdate | undefined): void => {
+		if (!options.onSessionTitle || update?.type !== "session_info_update") return;
+		if (sessions.isTemporary(sessionId) || !sessions.isBound(sessionId)) return;
+		const title = update.title?.trim();
+		if (title) options.onSessionTitle(title);
+	};
+
 	const observeActivity = (transport: AcpTransport): boolean => {
 		if (activityObserver?.transport === transport) return true;
 		if (activityObserver) clearActivityObserver();
-		if (!options.onActivityUpdate || !transport.observeSessionUpdates) return false;
+		if ((!options.onActivityUpdate && !options.onSessionTitle) || !transport.observeSessionUpdates) return false;
 		const observation: ActivityObservation = { transport };
 		activityObserver = observation;
 		try {
 			observation.dispose = transport.observeSessionUpdates(
-				(sessionId, _update, raw) => {
+				(sessionId, update, raw) => {
 					if (activityObserver !== observation || sessions.isTemporary(sessionId)) return;
 					options.onActivityUpdate?.(sessionId, raw);
+					forwardSessionTitle(sessionId, update);
 				},
 				() => {
 					if (activityObserver === observation) clearActivityObserver();
@@ -673,7 +683,10 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 			if (activeBridge !== bridge) return;
 			bridge.onRawUpdate?.(raw);
 			routeUpdate(bridge, update);
-			if (!bridge.activityObserved && !sessions.isTemporary(sessionId)) options.onActivityUpdate?.(sessionId, raw);
+			if (!bridge.activityObserved && !sessions.isTemporary(sessionId)) {
+				options.onActivityUpdate?.(sessionId, raw);
+				forwardSessionTitle(sessionId, update);
+			}
 		});
 		attachSignalToBridge(bridge, streamOptions?.signal);
 		const phasePromise = awaitBridgePhase(bridge);
