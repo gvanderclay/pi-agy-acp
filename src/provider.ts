@@ -17,9 +17,17 @@ import {
 	type StreamOptions,
 	type TranscriptContext,
 } from "@earendil-works/pi-ai";
+import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { AgyAcpClient, resolveAgyBinary, type AcpTransport } from "./acp-client.ts";
-import { isRecord, type AcpAgentInfo, type AcpPromptBlock, type AcpSessionSummary } from "./acp-wire.ts";
+import {
+	isRecord,
+	type AcpAgentInfo,
+	type AcpAvailableCommand,
+	type AcpPromptBlock,
+	type AcpSessionSummary,
+	type AcpTierInfo,
+} from "./acp-wire.ts";
 import { forwardable, type ApprovedToolResult } from "./approval.ts";
 import { createTurnBridge, type TurnBridgeOptions } from "./bridge-turn.ts";
 import { DEFAULT_SYSTEM_PROMPT_SECTIONS, type AgyMode, type AgyPermissionsMode } from "./config.ts";
@@ -27,7 +35,7 @@ import { buildCrossProviderHandoff } from "./handoff.ts";
 import { GATE_URL_ENV, installHook, type GateServer } from "./hook-gate.ts";
 import { AGY_API, AGY_PROVIDER_ID, createModelCatalog } from "./models.ts";
 import { userMessagesToPromptBlocks } from "./prompt.ts";
-import { SessionManager, type SessionManagerOptions } from "./session-manager.ts";
+import { SessionManager, type LoadedSessionReplay, type SessionManagerOptions } from "./session-manager.ts";
 import { isSideRequestReentry, runSideRequest, type SideRequestOptions } from "./side-requests.ts";
 import { createMessageWriter, errorMessage, newAssistantMessage } from "./stream-writer.ts";
 import { latestAgyTurnMark, validateTurnContinuity } from "./tos-policy.ts";
@@ -57,6 +65,8 @@ export interface AgyNativeProviderOptions extends SessionManagerOptions, TurnBri
 	permissions?: AgyPermissionsMode;
 	/** Pass `--sandbox` to `agy acp` to run terminal commands inside Agy's OS sandbox. */
 	sandbox?: boolean;
+	/** Additional workspace directories passed to `agy acp --add-dir` (trusted global config only). */
+	additionalDirs?: readonly string[];
 	/** Test seams. */
 	createTransport?: (env: Record<string, string>, onPermissionRequest: (toolCallId: string | undefined) => boolean) => AcpTransport;
 	installGate?: () => void;
@@ -93,26 +103,57 @@ export interface AgyNativeProviderHandle {
 	syncSession(ctx: SessionSyncContext): void;
 	expectLiveRequest(signal: AbortSignal | undefined): void;
 	/** Lets the Agy tool call behind a Pi approval tool call run, and returns its output. */
-	runApprovedTool(toolCallId: string, signal: AbortSignal | undefined): Promise<ApprovedToolResult>;
+	runApprovedTool(
+		toolCallId: string,
+		signal: AbortSignal | undefined,
+		onUpdate?: (partial: ApprovedToolResult) => void,
+	): Promise<ApprovedToolResult>;
+	steerActiveTurn(prompt: AcpPromptBlock[]): Promise<boolean>;
 	abandonParkedTurn(reason?: string): void;
 	isTurnActive(): boolean;
-	getSessionStatus(): { sessionId?: string; mode?: string; configuredMode?: AgyMode; binaryUpdated?: boolean };
+	getSessionStatus(): {
+		sessionId?: string;
+		mode?: string;
+		configuredMode?: AgyMode;
+		binaryUpdated?: boolean;
+		tier?: AcpTierInfo;
+	};
 	setMode(mode: AgyMode, signal?: AbortSignal, persist?: boolean): Promise<{ sessionId?: string; mode: string }>;
+	setDefaultMode?(mode: AgyMode): void;
 	restart(): Promise<void>;
 	listSessions(options: { cwd: string; signal?: AbortSignal }): Promise<AcpSessionSummary[]>;
-	loadSession(sessionId: string, options: { cwd: string; signal?: AbortSignal }): Promise<{ sessionId: string; mode?: string }>;
+	loadSession(sessionId: string, options: { cwd: string; signal?: AbortSignal }): Promise<LoadedSessionReplay>;
 	probeAgentInfo(signal?: AbortSignal): Promise<AcpAgentInfo>;
 	probeAuth(signal?: AbortSignal): Promise<void>;
 	queryUsage(signal?: AbortSignal): Promise<{ text: string; sessionId?: string } | undefined>;
-	compactSession(options?: { customInstructions?: string; signal?: AbortSignal }): Promise<string | undefined>;
+	availableCommands(signal?: AbortSignal): Promise<readonly AcpAvailableCommand[]>;
+	runAgyCommand(commandText: string, signal?: AbortSignal): Promise<{ text: string; sessionId: string }>;
+	askBtw(question: string, signal?: AbortSignal): Promise<{ text: string; sourceSessionId: string }>;
+	logout(signal?: AbortSignal): Promise<void>;
+	compactSession(options?: {
+		customInstructions?: string;
+		model?: Model<Api>;
+		reasoning?: SimpleStreamOptions["reasoning"];
+		signal?: AbortSignal;
+	}): Promise<string | undefined>;
 	probeMcpServers(): Promise<{ configured: boolean; tools: string[]; ok: boolean; detail?: string }>;
 	dispose(): Promise<void>;
 }
 
 export function createAgyNativeProvider(options: AgyNativeProviderOptions): AgyNativeProviderHandle {
 	const log = options.log ?? (() => {});
+	const hooksPath = join(options.geminiDir, "config", "hooks.json");
+	const scriptPath = join(options.cacheDir, "pi-gate-hook.mjs");
+	const protectedGatePaths = options.protectedGatePaths ?? [hooksPath, scriptPath];
 	const sessions = new SessionManager(options, createTransport);
-	const bridge = createTurnBridge(options, sessions);
+	const bridge = createTurnBridge(
+		{
+			...options,
+			protectedGatePaths,
+			mcpSpillDir: options.mcpSpillDir ?? join(options.cacheDir, "mcp-spill"),
+		},
+		sessions,
+	);
 	let activePiSessionId: string | undefined;
 	let pendingLiveSignal: AbortSignal | undefined;
 	let turnActive = false;
@@ -128,7 +169,6 @@ export function createAgyNativeProvider(options: AgyNativeProviderOptions): AgyN
 
 	async function createTransport(): Promise<AcpTransport> {
 		const useAgyPermissions = options.permissions === "agy";
-		const hooksPath = join(options.geminiDir, "config", "hooks.json");
 		let env: Record<string, string> = {};
 		if (useAgyPermissions) {
 			// Do not remove the shared `pi-gate` entry from `hooks.json`: concurrent
@@ -138,21 +178,35 @@ export function createAgyNativeProvider(options: AgyNativeProviderOptions): AgyN
 		} else {
 			(options.installGate ?? (() => installHook({
 				hooksPath,
-				scriptPath: join(options.cacheDir, "pi-gate-hook.mjs"),
+				scriptPath,
 			})))();
 			const url = await bridge.gate.start();
 			env = { [GATE_URL_ENV]: url };
 		}
 		if (options.createTransport) return options.createTransport(env, bridge.allowPiGatePermission);
+		let logFile: string | undefined;
+		if ((options.retryStormLimitMs ?? 60_000) > 0) {
+			try {
+				mkdirSync(options.cacheDir, { recursive: true, mode: 0o700 });
+				logFile = join(options.cacheDir, `agy-acp-${process.pid}.log`);
+			} catch {
+				logFile = undefined;
+			}
+		}
 		const transport: AcpTransport = new AgyAcpClient({
 			binaryPath: options.binaryPath,
 			geminiDir: options.geminiDir,
 			sandbox: options.sandbox,
 			processPerSession: options.processPerSession,
+			additionalDirs: options.additionalDirs,
+			logFile,
 			env,
 			onPermissionRequest: useAgyPermissions
 				? bridge.handleAgyPermission
-				: (request) => bridge.allowPiGatePermission(request.toolCallId),
+				: (request) =>
+						request.toolCallId?.startsWith("interaction_")
+							? bridge.handleAgyPermission(request)
+							: bridge.allowPiGatePermission(request.toolCallId),
 			onElicitationRequest: options.onElicitationRequest ? (request) => bridge.handleElicitation(transport, request) : undefined,
 			log: (msg) => log(`acp: ${msg}`),
 		});
@@ -226,9 +280,13 @@ export function createAgyNativeProvider(options: AgyNativeProviderOptions): AgyN
 							sessionFile: view?.sessionFile,
 						})
 					: undefined;
-				const promptBlocks: AcpPromptBlock[] = handoffText
-					? [{ type: "text", text: handoffText }, ...userBlocks]
-					: userBlocks;
+				const branchSummaryText = view?.branchSummaryAfterMark?.trim()
+					? `<branch-summary>\nSummary of the abandoned branch before rewinding this conversation with /tree:\n\n${view.branchSummaryAfterMark.trim()}\n</branch-summary>`
+					: undefined;
+				const contextPrefixBlocks: AcpPromptBlock[] = [];
+				if (branchSummaryText) contextPrefixBlocks.push({ type: "text", text: branchSummaryText });
+				if (handoffText) contextPrefixBlocks.push({ type: "text", text: handoffText });
+				const promptBlocks: AcpPromptBlock[] = [...contextPrefixBlocks, ...userBlocks];
 
 				session = await sessions.acquireSession(bridge.ensureMcpServers, context.messages, model, streamOptions, view ?? null);
 				const rewritten = (await streamOptions?.onPayload?.({ sessionId: session.sessionId, prompt: promptBlocks }, model)) as
@@ -242,9 +300,9 @@ export function createAgyNativeProvider(options: AgyNativeProviderOptions): AgyN
 				return;
 			}
 
-			const { transport, sessionId, continuedFrom } = session;
+			const { transport, sessionId, continuedFrom, appliedModelId, appliedThoughtLevel } = session;
 			log(`prompt sid=${sessionId} warm=${!!continuedFrom} blocks=${finalPrompt.length}`);
-			await bridge.startTurn(turn, transport, sessionId, finalPrompt);
+			await bridge.startTurn(turn, transport, sessionId, finalPrompt, { appliedModelId, appliedThoughtLevel });
 		} finally {
 			if (message.stopReason !== "toolUse") turnActive = false;
 		}
@@ -281,6 +339,7 @@ export function createAgyNativeProvider(options: AgyNativeProviderOptions): AgyN
 			checkAvailable,
 			(signal) => sessions.withTemporarySession(signal, ({ config }) => config),
 			log,
+			join(options.cacheDir, "model-probe.lock"),
 		),
 		stream,
 		streamSimple: stream,
@@ -329,12 +388,16 @@ export function createAgyNativeProvider(options: AgyNativeProviderOptions): AgyN
 			pendingLiveSignal = signal;
 		},
 		runApprovedTool: bridge.runApprovedTool,
+		steerActiveTurn: bridge.steerActiveTurn,
 		abandonParkedTurn,
 		isTurnActive,
 		getSessionStatus: () => sessions.getSessionStatus(),
 		async setMode(mode: AgyMode, signal?: AbortSignal, persist = false): Promise<{ sessionId?: string; mode: string }> {
 			assertIdleForMutation();
 			return sessions.changeMode(mode, signal, persist);
+		},
+		setDefaultMode(mode: AgyMode): void {
+			sessions.setDefaultMode(mode);
 		},
 		async restart(): Promise<void> {
 			assertIdleForMutation();
@@ -350,7 +413,7 @@ export function createAgyNativeProvider(options: AgyNativeProviderOptions): AgyN
 		async loadSession(
 			sessionId: string,
 			{ cwd, signal }: { cwd: string; signal?: AbortSignal },
-		): Promise<{ sessionId: string; mode?: string }> {
+		): Promise<LoadedSessionReplay> {
 			assertIdleForMutation();
 			const mcpServers = await bridge.ensureMcpServers();
 			return sessions.loadSession(sessionId, {
@@ -382,8 +445,39 @@ export function createAgyNativeProvider(options: AgyNativeProviderOptions): AgyN
 				if (!turnActive) sessions.scheduleIdleRelease();
 			}
 		},
+		async availableCommands(signal?: AbortSignal): Promise<readonly AcpAvailableCommand[]> {
+			try {
+				return await sessions.getAvailableCommands(signal);
+			} finally {
+				if (!turnActive) sessions.scheduleIdleRelease();
+			}
+		},
+		async runAgyCommand(commandText: string, signal?: AbortSignal): Promise<{ text: string; sessionId: string }> {
+			assertIdleForMutation();
+			try {
+				return await sessions.runSlashCommand(commandText, { ensureMcpServers: bridge.ensureMcpServers, signal });
+			} finally {
+				if (!turnActive) sessions.scheduleIdleRelease();
+			}
+		},
+		async askBtw(question: string, signal?: AbortSignal): Promise<{ text: string; sourceSessionId: string }> {
+			try {
+				return await sessions.askBtw(question, signal);
+			} finally {
+				if (!turnActive) sessions.scheduleIdleRelease();
+			}
+		},
+		async logout(signal?: AbortSignal): Promise<void> {
+			assertIdleForMutation();
+			await sessions.logout(signal);
+		},
 		async compactSession(
-			compactOptions: { customInstructions?: string; signal?: AbortSignal } = {},
+			compactOptions: {
+				customInstructions?: string;
+				model?: Model<Api>;
+				reasoning?: SimpleStreamOptions["reasoning"];
+				signal?: AbortSignal;
+			} = {},
 		): Promise<string | undefined> {
 			if (isTurnActive()) return undefined;
 			try {

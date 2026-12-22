@@ -6,7 +6,10 @@
  */
 
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
 import { isRecord } from "./acp-wire.ts";
 import { fingerprintProjectedTools, type ProjectedTool } from "./tools.ts";
@@ -17,6 +20,13 @@ export const DEFAULT_PRE_DETACH_MS = 0;
 export const DEFAULT_PROGRESS_INTERVAL_MS = 15_000;
 const MCP_PATH = "/mcp";
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
+const MAX_JSON_DEPTH = 64;
+const MAX_JSON_ELEMENTS = 10_000;
+/** Empirically measured `agy 1.6.1` `McpToolConfig.MaxOutputBytes` hard ceiling is 10,240 bytes. */
+export const MAX_MCP_TEXT_RESULT_BYTES = 10_162;
+export const MAX_MCP_IMAGE_DECODED_BYTES = 10_240;
+/** Keys injected by `agy` into MCP tool calls that break Pi tools with `additionalProperties: false`. */
+const AGY_MCP_META_KEYS = ["toolSummary", "toolAction", "explanation", "waitForPreviousTools"] as const;
 const MCP_PROTOCOL_VERSION = "2025-11-25";
 const MAX_PRE_DETACH_MS = 175_000;
 const MAX_PROGRESS_INTERVAL_MS = 60_000;
@@ -27,6 +37,8 @@ export interface McpBridgeServerOptions {
 	preDetachMs?: number;
 	/** SSE keepalive / progress notification interval while parks are open (default 15_000, max 60_000, or 0 to disable). */
 	progressIntervalMs?: number;
+	/** Directory for spilling MCP text results >10,162 bytes to `0o600` temp files (defaults to `os.tmpdir()/pi-agy-mcp-spill`). */
+	spillDir?: string;
 }
 
 export interface McpToolResultPayload {
@@ -44,7 +56,8 @@ export interface ParkedMcpCall {
 }
 
 export type ParkMcpCallHandler = (call: ParkedMcpCall) => boolean;
-export type ParkMcpCancelHandler = (callId: string) => void;
+export type ParkMcpCancelReason = "pre-detach" | "disconnect";
+export type ParkMcpCancelHandler = (callId: string, reason: ParkMcpCancelReason) => void;
 
 interface OpenPark {
 	callId: string;
@@ -93,17 +106,101 @@ function resolveTimerMs(value: number | undefined, defaultMs: number, maxMs: num
 	return Math.min(Math.max(Math.round(value), 1), maxMs);
 }
 
-function normalizeArgs(value: unknown): Record<string, unknown> {
-	return isRecord(value) ? value : {};
+function normalizeArgs(value: unknown, inputSchema: Record<string, unknown>): Record<string, unknown> {
+	if (!isRecord(value)) return {};
+	const declaredProps = isRecord(inputSchema.properties) ? inputSchema.properties : undefined;
+	const cleaned: Record<string, unknown> = {};
+	for (const [key, entry] of Object.entries(value)) {
+		if ((AGY_MCP_META_KEYS as readonly string[]).includes(key) && !(declaredProps && Object.hasOwn(declaredProps, key))) {
+			continue;
+		}
+		cleaned[key] = entry;
+	}
+	return cleaned;
 }
 
-function toMcpContent(parts: readonly (TextContent | ImageContent)[]): Array<Record<string, unknown>> {
+function validateJsonComplexity(value: unknown): boolean {
+	let count = 0;
+	const stack: Array<{ node: unknown; depth: number }> = [{ node: value, depth: 0 }];
+	while (stack.length > 0) {
+		const current = stack.pop()!;
+		if (current.depth > MAX_JSON_DEPTH) return false;
+		count += 1;
+		if (count > MAX_JSON_ELEMENTS) return false;
+		const { node, depth } = current;
+		if (Array.isArray(node)) {
+			for (let i = 0; i < node.length; i++) stack.push({ node: node[i], depth: depth + 1 });
+		} else if (isRecord(node)) {
+			for (const child of Object.values(node)) stack.push({ node: child, depth: depth + 1 });
+		}
+	}
+	return true;
+}
+
+function sliceUtf8Head(text: string, maxBytes: number): string {
+	let bytes = 0;
+	let end = 0;
+	for (const ch of text) {
+		const len = Buffer.byteLength(ch, "utf8");
+		if (bytes + len > maxBytes) break;
+		bytes += len;
+		end += ch.length;
+	}
+	return text.slice(0, end);
+}
+
+function sliceUtf8Tail(text: string, maxBytes: number): string {
+	const chars = [...text];
+	let bytes = 0;
+	let startIndex = chars.length;
+	for (let i = chars.length - 1; i >= 0; i--) {
+		const len = Buffer.byteLength(chars[i]!, "utf8");
+		if (bytes + len > maxBytes) break;
+		bytes += len;
+		startIndex = i;
+	}
+	return chars.slice(startIndex).join("");
+}
+
+function decodedBase64Bytes(data: string): number {
+	const cleaned = data.replace(/\s+/g, "");
+	const padding = cleaned.endsWith("==") ? 2 : cleaned.endsWith("=") ? 1 : 0;
+	return Math.max(0, Math.floor((cleaned.length * 3) / 4) - padding);
+}
+
+function guardMcpText(text: string, spillDir: string): string {
+	const totalBytes = Buffer.byteLength(text, "utf8");
+	if (totalBytes <= MAX_MCP_TEXT_RESULT_BYTES) return text;
+	let spillNote = "";
+	try {
+		mkdirSync(spillDir, { recursive: true, mode: 0o700 });
+		const spillPath = join(spillDir, `mcp-result-${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}.txt`);
+		writeFileSync(spillPath, text, { mode: 0o600 });
+		spillNote = `\n[... truncated for Antigravity's 10,240-byte MCP output limit; full output (${totalBytes} bytes) saved to ${spillPath} — use read_file to inspect ...]\n`;
+	} catch {
+		spillNote = `\n[... truncated (${totalBytes} bytes exceeded Antigravity's 10,240-byte MCP output limit) ...]\n`;
+	}
+	const budget = Math.max(256, MAX_MCP_TEXT_RESULT_BYTES - Buffer.byteLength(spillNote, "utf8"));
+	const headBudget = Math.floor(budget * 0.6);
+	const tailBudget = Math.max(0, budget - headBudget);
+	return `${sliceUtf8Head(text, headBudget)}${spillNote}${sliceUtf8Tail(text, tailBudget)}`;
+}
+
+function toMcpContent(parts: readonly (TextContent | ImageContent)[], spillDir: string): Array<Record<string, unknown>> {
 	const out: Array<Record<string, unknown>> = [];
 	for (const part of parts) {
 		if (part.type === "text") {
-			out.push({ type: "text", text: part.text });
+			out.push({ type: "text", text: guardMcpText(part.text, spillDir) });
 		} else if (part.type === "image") {
-			out.push({ type: "image", data: part.data, mimeType: part.mimeType });
+			const decoded = decodedBase64Bytes(part.data);
+			if (decoded > MAX_MCP_IMAGE_DECODED_BYTES) {
+				out.push({
+					type: "text",
+					text: `[Image (${part.mimeType}, ${decoded} bytes) omitted: exceeds Antigravity's ${MAX_MCP_IMAGE_DECODED_BYTES}-byte MCP tool result limit and would be silently dropped.]`,
+				});
+			} else {
+				out.push({ type: "image", data: part.data, mimeType: part.mimeType });
+			}
 		}
 	}
 	if (out.length === 0) out.push({ type: "text", text: "" });
@@ -126,10 +223,12 @@ export class McpBridgeServer {
 	private callSeq = 0;
 	private readonly preDetachMs: number;
 	private readonly progressIntervalMs: number;
+	private readonly spillDir: string;
 
 	constructor(options: McpBridgeServerOptions = {}) {
 		this.preDetachMs = resolveTimerMs(options.preDetachMs, DEFAULT_PRE_DETACH_MS, MAX_PRE_DETACH_MS);
 		this.progressIntervalMs = resolveTimerMs(options.progressIntervalMs, DEFAULT_PROGRESS_INTERVAL_MS, MAX_PROGRESS_INTERVAL_MS);
+		this.spillDir = options.spillDir ?? join(tmpdir(), "pi-agy-mcp-spill");
 		this.server = createServer((req, res) => {
 			void this.handleRequest(req, res);
 		});
@@ -166,6 +265,7 @@ export class McpBridgeServer {
 					return;
 				}
 				this.port = addr.port;
+				this.server.unref();
 				resolve();
 			};
 			this.server.once("error", onError);
@@ -236,10 +336,28 @@ export class McpBridgeServer {
 		this.sseStreams.clear();
 		for (const waiter of [...this.toolsListWaiters]) waiter();
 		this.toolsListWaiters.clear();
+		this.pruneStaleSpillFiles();
 		if (this.port === null) return;
 		this.port = null;
 		this.server.closeAllConnections();
 		await new Promise<void>((resolve) => this.server.close(() => resolve()));
+	}
+
+	private pruneStaleSpillFiles(): void {
+		const cutoff = Date.now() - 24 * 60 * 60_000;
+		try {
+			for (const name of readdirSync(this.spillDir)) {
+				if (!name.startsWith("mcp-result-")) continue;
+				const fullPath = join(this.spillDir, name);
+				try {
+					if (statSync(fullPath).mtimeMs < cutoff) rmSync(fullPath, { force: true });
+				} catch {
+					// Ignore individual file errors.
+				}
+			}
+		} catch {
+			// Spill directory may not exist.
+		}
 	}
 
 	private isAuthorized(req: IncomingMessage): boolean {
@@ -249,7 +367,14 @@ export class McpBridgeServer {
 	}
 
 	private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
-		const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+		let pathname: string;
+		try {
+			pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+		} catch {
+			res.writeHead(400, { "content-type": "application/json" });
+			res.end(JSON.stringify({ error: "Invalid request URL" }));
+			return;
+		}
 
 		// `agy` probes OAuth discovery paths without custom headers; 404 is expected.
 		if (pathname.startsWith("/.well-known/")) {
@@ -317,7 +442,7 @@ export class McpBridgeServer {
 			return;
 		}
 
-		if (!isRecord(parsed) || typeof parsed.method !== "string") {
+		if (!isRecord(parsed) || typeof parsed.method !== "string" || !validateJsonComplexity(parsed)) {
 			res.writeHead(400, { "content-type": "application/json" });
 			res.end(JSON.stringify({ error: "Invalid JSON-RPC request" }));
 			return;
@@ -411,14 +536,14 @@ export class McpBridgeServer {
 			open.settled = true;
 			this.clearParkTimers(open);
 			this.openParks.delete(callId);
-			this.parkCancelHandler?.(callId);
+			this.parkCancelHandler?.(callId, "disconnect");
 		});
 
 		const parked: ParkedMcpCall = {
 			callId,
 			mcpName: projected.mcpName,
 			piName: projected.piName,
-			args: normalizeArgs(record.arguments),
+			args: normalizeArgs(record.arguments, projected.inputSchema),
 			resolve: (result) => this.finishPark(open, result),
 			reject: (message) =>
 				this.finishPark(open, {
@@ -484,12 +609,12 @@ export class McpBridgeServer {
 							type: "text",
 							text:
 								`Pi tool ${piName} exceeded the synchronous MCP window (${this.preDetachMs}ms) and is still running. ` +
-								"Detached before Antigravity's 180s MCP timeout; do not re-invoke it blindly.",
+								"Detached before Antigravity's 180s MCP timeout; its final result will arrive in a follow-up message once it finishes — do not re-invoke it blindly.",
 						},
 					],
 					isError: false,
 				});
-				this.parkCancelHandler?.(park.callId);
+				this.parkCancelHandler?.(park.callId, "pre-detach");
 			}, this.preDetachMs);
 			timer.unref();
 			park.preDetachTimer = timer;
@@ -548,7 +673,7 @@ export class McpBridgeServer {
 		this.openParks.delete(park.callId);
 		if (park.res.writableEnded || park.res.destroyed) return;
 		this.replyResult(park.res, park.rpcId, {
-			content: toMcpContent(result.content),
+			content: toMcpContent(result.content, this.spillDir),
 			...(result.isError ? { isError: true } : {}),
 		});
 	}

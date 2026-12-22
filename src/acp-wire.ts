@@ -16,10 +16,16 @@ const optionalString = (value: unknown): string | undefined => (typeof value ===
 const optionalNumber = (value: unknown): number | undefined =>
 	typeof value === "number" && Number.isFinite(value) ? value : undefined;
 
+export interface AcpLocation {
+	path: string;
+	line?: number;
+}
+
 export interface AcpPermissionOption {
 	optionId: string;
 	name: string;
 	kind: string;
+	securityWarning?: string;
 }
 
 export interface AcpPermissionRequest {
@@ -28,7 +34,28 @@ export interface AcpPermissionRequest {
 	title: string | undefined;
 	kind: string | undefined;
 	rawInput: unknown;
+	locations?: AcpLocation[];
+	autoReview?: boolean;
 	options: AcpPermissionOption[];
+}
+
+function parseLocations(value: unknown): AcpLocation[] | undefined {
+	if (!Array.isArray(value)) return undefined;
+	const locations = value.flatMap((item): AcpLocation[] => {
+		if (!isRecord(item) || typeof item.path !== "string" || item.path.length === 0) return [];
+		const line = optionalNumber(item.line);
+		return [{ path: item.path, ...(line !== undefined ? { line } : {}) }];
+	});
+	return locations.length > 0 ? locations : undefined;
+}
+
+function parseAutoReview(record: Record<string, unknown>, toolCall: Record<string, unknown>): boolean | undefined {
+	for (const holder of [record, toolCall]) {
+		const meta = isRecord(holder._meta) ? holder._meta : undefined;
+		const agy = isRecord(meta?.antigravity) ? meta.antigravity : undefined;
+		if (typeof agy?.autoReview === "boolean") return agy.autoReview;
+	}
+	return undefined;
 }
 
 export function parsePermissionRequest(params: unknown): AcpPermissionRequest {
@@ -37,18 +64,25 @@ export function parsePermissionRequest(params: unknown): AcpPermissionRequest {
 	const rawOptions = Array.isArray(record.options) ? record.options : [];
 	const options = rawOptions.flatMap((option): AcpPermissionOption[] => {
 		if (!isRecord(option) || typeof option.optionId !== "string") return [];
+		const meta = isRecord(option._meta) ? option._meta : undefined;
+		const securityWarning = optionalString(meta?.["agy.security.warning"]);
 		return [{
 			optionId: option.optionId,
 			name: optionalString(option.name) ?? option.optionId,
 			kind: optionalString(option.kind) ?? "",
+			...(securityWarning ? { securityWarning } : {}),
 		}];
 	});
+	const locations = parseLocations(toolCall.locations);
+	const autoReview = parseAutoReview(record, toolCall);
 	return {
 		sessionId: optionalString(record.sessionId),
 		toolCallId: optionalString(toolCall.toolCallId),
 		title: optionalString(toolCall.title),
 		kind: optionalString(toolCall.kind),
 		rawInput: toolCall.rawInput,
+		...(locations ? { locations } : {}),
+		...(autoReview !== undefined ? { autoReview } : {}),
 		options,
 	};
 }
@@ -164,7 +198,10 @@ export function parseRpcMessage(value: unknown): RpcIncoming | null {
 
 export type AcpPromptBlock =
 	| { type: "text"; text: string }
-	| { type: "image"; data: string; mimeType: string };
+	| { type: "image"; data: string; mimeType: string }
+	| { type: "audio"; data: string; mimeType: string }
+	| { type: "resource_link"; uri: string; name?: string; mimeType?: string }
+	| { type: "resource"; resource: { uri: string; text?: string; blob?: string; mimeType?: string } };
 
 // --- session/update ---------------------------------------------------------
 
@@ -173,20 +210,30 @@ export interface AcpAvailableCommand {
 	description: string | undefined;
 }
 
+export interface AcpPlanEntry {
+	content: string;
+	status: string;
+	priority?: string;
+}
+
 export type AcpSessionUpdate =
 	| { type: "agent_message_chunk"; text: string; messageId?: string }
 	| { type: "agent_thought_chunk"; text: string; messageId?: string }
+	| { type: "user_message_chunk"; text: string; messageId?: string }
 	| { type: "usage_update"; used: number; size: number; turnUsage?: AcpUsage }
 	| {
 			type: "tool_call" | "tool_call_update";
 			toolCallId: string;
+			name?: string;
 			title: string | undefined;
 			kind?: string | undefined;
 			status: string | undefined;
 			rawInput?: unknown;
 			rawOutput: unknown;
 			content: unknown;
+			locations?: AcpLocation[];
 	  }
+	| { type: "plan"; entries: AcpPlanEntry[] }
 	| { type: "session_info_update"; title: string | undefined; updatedAt: string | undefined }
 	| { type: "available_commands_update"; commands: AcpAvailableCommand[] };
 
@@ -226,7 +273,8 @@ export function parseSessionUpdate(params: unknown): AcpSessionUpdate | null {
 	const parent = isRecord(params) ? params : undefined;
 	switch (update?.sessionUpdate) {
 		case "agent_message_chunk":
-		case "agent_thought_chunk": {
+		case "agent_thought_chunk":
+		case "user_message_chunk": {
 			const messageId = extractMessageId(update, parent);
 			return {
 				type: update.sessionUpdate,
@@ -242,18 +290,35 @@ export function parseSessionUpdate(params: unknown): AcpSessionUpdate | null {
 			return { type: "usage_update", used, size, ...(turnUsage ? { turnUsage } : {}) };
 		}
 		case "tool_call":
-		case "tool_call_update":
+		case "tool_call_update": {
 			if (typeof update.toolCallId !== "string") return null;
+			const name = optionalString(update.name);
+			const locations = parseLocations(update.locations);
 			return {
 				type: update.sessionUpdate,
 				toolCallId: update.toolCallId,
+				...(name ? { name } : {}),
 				title: optionalString(update.title),
 				kind: optionalString(update.kind),
 				status: optionalString(update.status),
 				rawInput: update.rawInput,
 				rawOutput: update.rawOutput,
 				content: update.content,
+				...(locations ? { locations } : {}),
 			};
+		}
+		case "plan": {
+			const rawEntries = Array.isArray(update.entries) ? update.entries : [];
+			const entries = rawEntries.flatMap((entry): AcpPlanEntry[] => {
+				if (!isRecord(entry)) return [];
+				const content = optionalString(entry.content);
+				if (!content) return [];
+				const status = optionalString(entry.status) ?? "pending";
+				const priority = optionalString(entry.priority);
+				return [{ content, status, ...(priority ? { priority } : {}) }];
+			});
+			return { type: "plan", entries };
+		}
 		case "session_info_update":
 			return {
 				type: "session_info_update",
@@ -294,6 +359,10 @@ export interface AcpAgentInfo {
 	supportsLoad?: boolean;
 	supportsAdditionalDirectories?: boolean;
 	supportsSystemPromptAppend: boolean;
+	supportsLogout?: boolean;
+	supportsPromptImage?: boolean;
+	supportsPromptAudio?: boolean;
+	supportsEmbeddedContext?: boolean;
 }
 
 function parseAuthMethods(value: unknown): AcpAuthMethod[] {
@@ -316,6 +385,15 @@ export function parseInitializeResult(result: unknown): AcpAgentInfo {
 	const meta = isRecord(caps._meta) ? caps._meta : {};
 	const agyMeta = isRecord(meta.antigravity) ? meta.antigravity : {};
 	const sysPromptMeta = isRecord(agyMeta.systemPrompt) ? agyMeta.systemPrompt : {};
+	const promptCaps = {
+		...(isRecord(caps.prompt_capabilities) ? caps.prompt_capabilities : {}),
+		...(isRecord(caps.promptCapabilities) ? caps.promptCapabilities : {}),
+	};
+	const authCaps = {
+		...(isRecord(caps.auth) ? caps.auth : {}),
+		...(isRecord(record.auth) ? record.auth : {}),
+	};
+	const supportsLogout = "logout" in authCaps;
 	return {
 		protocolVersion: typeof record.protocolVersion === "number" ? record.protocolVersion : ACP_PROTOCOL_VERSION,
 		name: optionalString(info.name) ?? "agy-acp",
@@ -329,6 +407,10 @@ export function parseInitializeResult(result: unknown): AcpAgentInfo {
 		supportsAdditionalDirectories:
 			"additionalDirectories" in sessionCaps || "additional_directories" in sessionCaps,
 		supportsSystemPromptAppend: sysPromptMeta.append === true,
+		...(supportsLogout ? { supportsLogout: true } : {}),
+		...(promptCaps.image === true ? { supportsPromptImage: true } : {}),
+		...(promptCaps.audio === true ? { supportsPromptAudio: true } : {}),
+		...(promptCaps.embeddedContext === true ? { supportsEmbeddedContext: true } : {}),
 	};
 }
 
@@ -346,12 +428,30 @@ export interface AcpSelect {
 	choices: AcpChoice[];
 }
 
+export interface AcpTierInfo {
+	id?: string;
+	name?: string;
+}
+
 export interface AcpSessionConfig {
 	model: AcpSelect | undefined;
 	thoughtLevel: AcpSelect | undefined;
 	mode?: AcpSelect | undefined;
 	/** Raw flattened `models.availableModels` entries (e.g. `gemini-4-neon-xhigh`) for per-model thinking discovery. */
 	availableModelVariants: AcpChoice[];
+	/** Account tier advertised in `_meta.antigravity.tier` (e.g. `{ name: "Google AI Ultra", id: "g1-ultra-lite-tier" }`). */
+	tier?: AcpTierInfo;
+}
+
+function parseTierInfo(result: Record<string, unknown>): AcpTierInfo | undefined {
+	const meta = isRecord(result._meta) ? result._meta : undefined;
+	const agy = isRecord(meta?.antigravity) ? meta.antigravity : undefined;
+	const tier = isRecord(agy?.tier) ? agy.tier : undefined;
+	if (!tier) return undefined;
+	const id = optionalString(tier.id);
+	const name = optionalString(tier.name);
+	if (!id && !name) return undefined;
+	return { ...(id ? { id } : {}), ...(name ? { name } : {}) };
 }
 
 const emptySessionConfig = (): AcpSessionConfig => ({
@@ -411,11 +511,13 @@ export function parseSessionConfig(result: unknown, previous: AcpSessionConfig =
 	const legacyModes = parseLegacyModes(result.modes);
 	const keptModel = !hasConfigOptions || previous.model?.configId === null ? previous.model : undefined;
 	const keptMode = !hasConfigOptions || previous.mode?.configId === null ? previous.mode : undefined;
+	const tier = parseTierInfo(result) ?? previous.tier;
 	return {
 		model: findSelect(result.configOptions, "model") ?? legacy ?? keptModel,
 		thoughtLevel: hasConfigOptions ? findSelect(result.configOptions, "thought_level") : previous.thoughtLevel,
 		mode: findSelect(result.configOptions, "mode") ?? legacyModes ?? keptMode,
 		availableModelVariants: legacy ? legacy.choices : previous.availableModelVariants,
+		...(tier ? { tier } : {}),
 	};
 }
 

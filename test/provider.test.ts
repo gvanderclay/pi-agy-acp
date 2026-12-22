@@ -506,8 +506,13 @@ test("a side request without sideRequestModel is refused without creating an Agy
 test("a side request is refused without sending its transcript or disturbing the live session", async (t) => {
 	const { transport, send, handle, model } = setup();
 	t.after(() => handle.dispose());
+	transport.promptImpl = async ({ sessionId }) => {
+		transport.text(sessionId, "ok");
+		return { stopReason: "end_turn", usage: USAGE };
+	};
 	const first = user("hello", 1);
 	const reply = await send([first]);
+	assert.equal(reply.stopReason, "stop");
 	const side = await handle.provider.streamSimple(model, makeContext([first, reply, user("summarize", 5)])).result();
 	assert.equal(side.stopReason, "error");
 	assert.match(side.errorMessage ?? "", /side request/i);

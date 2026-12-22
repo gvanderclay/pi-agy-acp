@@ -136,10 +136,21 @@ export function projectPiTools(tools: readonly Tool[]): ProjectedTool[] {
 		}
 		usedMcpNames.add(mcpName);
 
+		const rawGuidelines = (tool as { promptGuidelines?: unknown }).promptGuidelines;
+		const guidelines = Array.isArray(rawGuidelines)
+			? rawGuidelines
+					.filter((line): line is string => typeof line === "string" && line.trim().length > 0)
+					.map((line) => line.trim())
+			: [];
+		const baseDescription = tool.description ?? "";
+		const description = guidelines.length > 0
+			? `${baseDescription}${baseDescription ? "\n\n" : ""}Guidelines:\n${guidelines.map((g) => `- ${g}`).join("\n")}`
+			: baseDescription;
+
 		projected.push({
 			mcpName,
 			piName: tool.name,
-			description: tool.description ?? "",
+			description,
 			inputSchema: normalizeInputSchema(tool.parameters),
 		});
 	}

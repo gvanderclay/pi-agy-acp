@@ -7,26 +7,56 @@ const RETRY_NOTICE = /(?<=^|\n)[^\S\n]*(?:⚠\uFE0F?[^\S\n]*)?API error \(attemp
 const FINAL_NOTICE = /^\s*⚠\uFE0F?[^\S\n]*([^\n]+?)\s*$/;
 // A trailing warning line, withheld until the turn either continues or ends on it.
 const TRAILING_WARNING = /(?<=^|\n)[^\S\n]*⚠[^\n]*\s*$/;
+// Transient executor errors must be checked before quota regexes so they remain retryable.
+const TRANSIENT_EXECUTOR_ERROR = /\b(?:output retries exhausted|agent executor error|internal server error|the stream was interrupted)\b|\b(?:UNAVAILABLE|INTERNAL|DEADLINE_EXCEEDED)\b|(?<![a-z0-9])(?:500|502|503|504)(?![a-z0-9])/i;
 // A bare RESOURCE_EXHAUSTED or 429 is transient unless it reports quota exhaustion or a reset-only countdown in hours or days.
 const QUOTA_EXHAUSTED =
-	/\b(?:quota|usage limit|allowance)\b[^.\n]*\b(?:reached|exceeded|exhausted)\b|\b(?:plan|subscription)\b[^.\n]*\b(?:limit|quota|allowance|exhausted)\b|\b(?:weekly|monthly|daily|hourly|\d+-hour)\s+(?:limit|quota|allowance)\b[^.\n]*\b(?:reached|exceeded|exhausted)\b|^RESOURCE_EXHAUSTED \(code 429\):\s*resets in \d+[dh](?:\s*\d+[hms])*\.?$/i;
+	/\b(?:quota|usage limit|allowance)\b[^.\n]*\b(?:reached|exceeded|exhausted)\b|\b(?:individual|plan|subscription)\b[^.\n]*\b(?:limit|quota|allowance|exhausted|reached)\b|\b(?:weekly|monthly|daily|hourly|\d+-hour)\s+(?:limit|quota|allowance)\b[^.\n]*\b(?:reached|exceeded|exhausted)\b|\bQUOTA_EXHAUSTED\b|\bMonthly Google AI Ultra allowance reached\b|^RESOURCE_EXHAUSTED \(code 429\):\s*resets in \d+[dh](?:\s*\d+[hms])*\.?$/i;
 const TRANSIENT_RATE_LIMIT = /\bRESOURCE_EXHAUSTED\b|\brate.?limit|\btoo many requests\b|(?<![a-z0-9])429(?![a-z0-9])/i;
+const CONTEXT_OVERFLOW_TEXT =
+	/\b(?:prompt (?:is )?too long|context[_ ]length[_ ]exceeded|context window exceeded|token limit exceeded|exceeds (?:the )?(?:model'?s )?maximum (?:context length|number of tokens)|input token count.*exceeds the maximum)\b/i;
+const SESSION_NOT_FOUND_TEXT = /\b(?:404\s+NOT_FOUND|Requested entity was not found|session(?: id)? not found)\b/i;
+const PLAIN_USAGE_LIMIT_LINE = /^(?:⚠\uFE0F?\s*)?(?:usage limit reached|individual quota reached|monthly google ai ultra allowance reached)\b.*$/i;
+const SYSTEM_MESSAGE_BLOCK = /<SYSTEM_MESSAGE>[\s\S]*?<\/SYSTEM_MESSAGE>\s*/g;
 const NOTICE_MARK = /^[^\S\n]*(?:⚠\uFE0F?[^\S\n]*)?/;
 const NOTICE_HEAD = "API error (attempt ";
 const NOTICE_ATTEMPT = /^\d*$|^\d+\)(?::.*)?$/;
 
-function formatLimitError(detail: string): string {
+export function formatAgyError(detail: string): string {
+	if (CONTEXT_OVERFLOW_TEXT.test(detail)) {
+		return `context_length_exceeded: Antigravity ${detail}`;
+	}
 	// Pi's retry classifier treats "quota exceeded" as non-retryable and "rate limit" as retryable.
-	return QUOTA_EXHAUSTED.test(detail)
-		? `Antigravity quota exceeded: ${detail}`
-		: `Antigravity rate limited: ${detail}`;
+	if (QUOTA_EXHAUSTED.test(detail)) {
+		return `Antigravity quota exceeded: ${detail}`;
+	}
+	if (TRANSIENT_RATE_LIMIT.test(detail)) {
+		return `Antigravity rate limited: ${detail}`;
+	}
+	if (TRANSIENT_EXECUTOR_ERROR.test(detail)) {
+		return `Antigravity server error (503): ${detail}`;
+	}
+	return `Antigravity rate limited: ${detail}`;
+}
+
+export function isSessionRetiringError(text: string): boolean {
+	return CONTEXT_OVERFLOW_TEXT.test(text) || SESSION_NOT_FOUND_TEXT.test(text);
+}
+
+export function stripLeakedSystemMessages(text: string): string {
+	return text.includes("<SYSTEM_MESSAGE>") ? text.replace(SYSTEM_MESSAGE_BLOCK, "") : text;
 }
 
 function limitNotice(pattern: RegExp, text: string): { detail: string; index: number } | undefined {
 	const match = pattern.exec(text);
 	const detail = match?.[1]?.trim();
 	if (!match || !detail) return undefined;
-	return QUOTA_EXHAUSTED.test(detail) || TRANSIENT_RATE_LIMIT.test(detail) ? { detail, index: match.index } : undefined;
+	return QUOTA_EXHAUSTED.test(detail) ||
+		TRANSIENT_RATE_LIMIT.test(detail) ||
+		TRANSIENT_EXECUTOR_ERROR.test(detail) ||
+		CONTEXT_OVERFLOW_TEXT.test(detail)
+		? { detail, index: match.index }
+		: undefined;
 }
 
 function mayBecomeRetryNotice(line: string): boolean {
@@ -40,52 +70,140 @@ export type StreamKind = "text" | "thinking";
 /**
  * Buffers unfinished trailing lines that may become an Agy retry or quota
  * notice, suppressing quota noise and surfacing a rate-limit error immediately.
+ * Tracks markdown code fences so literal examples inside fenced blocks are
+ * never misclassified as Agy notices.
  */
 export class WarningLineFilter {
 	private held: { kind: StreamKind; text: string } | undefined;
+	private inCodeFence = false;
+	private atLineStart = true;
+
+	private isFenceToggle(line: string): boolean {
+		const trimmed = line.replace(/^[ \t]+/, "");
+		return trimmed.startsWith("```") || trimmed.startsWith("~~~");
+	}
+
+	private updateFenceState(emitted: string): void {
+		if (!emitted) return;
+		let lineStart = this.atLineStart;
+		for (let i = 0; i < emitted.length; i++) {
+			if (lineStart) {
+				let j = i;
+				while (j < emitted.length && (emitted[j] === " " || emitted[j] === "\t")) j++;
+				if (emitted.startsWith("```", j) || emitted.startsWith("~~~", j)) {
+					this.inCodeFence = !this.inCodeFence;
+				}
+			}
+			lineStart = emitted[i] === "\n";
+		}
+		this.atLineStart = lineStart;
+	}
 
 	push(kind: StreamKind, chunk: string, emit: (kind: StreamKind, text: string) => void): string | undefined {
 		if (!chunk) return undefined;
 		if (this.held && this.held.kind !== kind) this.flush(emit);
-		const text = (this.held?.text ?? "") + chunk;
+		const cleaned = kind === "text" ? stripLeakedSystemMessages(chunk) : chunk;
+		if (!cleaned) return undefined;
+		const text = (this.held?.text ?? "") + cleaned;
 		this.held = undefined;
 
-		const retry = limitNotice(RETRY_NOTICE, text);
-		if (retry && text.indexOf("\n", retry.index) !== -1) {
-			const visible = text.slice(0, retry.index);
-			if (visible) emit(kind, visible);
-			return formatLimitError(retry.detail);
+		const emitTracked = (streamKind: StreamKind, value: string): void => {
+			if (!value) return;
+			if (streamKind === "text") this.updateFenceState(value);
+			emit(streamKind, value);
+		};
+
+		if (kind === "thinking") {
+			const retry = limitNotice(RETRY_NOTICE, text);
+			if (retry && text.indexOf("\n", retry.index) !== -1) {
+				const visible = text.slice(0, retry.index);
+				if (visible) emitTracked(kind, visible);
+				return formatAgyError(retry.detail);
+			}
+			const lineStart = text.lastIndexOf("\n") + 1;
+			const retryStart = mayBecomeRetryNotice(text.slice(lineStart)) ? lineStart : text.length;
+			const warningStart = TRAILING_WARNING.exec(text)?.index ?? text.length;
+			const visible = text.slice(0, Math.min(retryStart, warningStart));
+			if (visible.length < text.length) this.held = { kind, text: text.slice(visible.length) };
+			if (visible) emitTracked(kind, visible);
+			return undefined;
 		}
 
-		const lineStart = text.lastIndexOf("\n") + 1;
-		const retryStart = mayBecomeRetryNotice(text.slice(lineStart)) ? lineStart : text.length;
-		const warningStart = TRAILING_WARNING.exec(text)?.index ?? text.length;
-		const visible = text.slice(0, Math.min(retryStart, warningStart));
-		if (visible.length < text.length) this.held = { kind, text: text.slice(visible.length) };
-		if (visible) emit(kind, visible);
+		// Process complete lines in order so opening/closing code fences within the
+		// same chunk accurately guard lines inside fenced blocks.
+		let cursor = 0;
+		let visibleOut = "";
+		while (cursor < text.length) {
+			const nl = text.indexOf("\n", cursor);
+			if (nl === -1) break;
+			const line = text.slice(cursor, nl);
+			const lineWithNl = text.slice(cursor, nl + 1);
+			const startsLine = cursor === 0 ? this.atLineStart : true;
+			if (startsLine && this.isFenceToggle(line)) {
+				this.inCodeFence = !this.inCodeFence;
+				visibleOut += lineWithNl;
+				this.atLineStart = true;
+				cursor = nl + 1;
+				continue;
+			}
+			if (!this.inCodeFence && startsLine) {
+				const retry = limitNotice(RETRY_NOTICE, line);
+				if (retry) {
+					if (visibleOut) emit(kind, visibleOut);
+					return formatAgyError(retry.detail);
+				}
+			}
+			visibleOut += lineWithNl;
+			this.atLineStart = true;
+			cursor = nl + 1;
+		}
+
+		const tail = text.slice(cursor);
+		if (tail.length > 0) {
+			const tailAtLineStart = cursor === 0 ? this.atLineStart : true;
+			if (!this.inCodeFence && tailAtLineStart && (mayBecomeRetryNotice(tail) || TRAILING_WARNING.test(tail))) {
+				this.held = { kind, text: tail };
+			} else {
+				if (tailAtLineStart && this.isFenceToggle(tail)) {
+					this.inCodeFence = !this.inCodeFence;
+				}
+				visibleOut += tail;
+				this.atLineStart = false;
+			}
+		}
+
+		if (visibleOut) emit(kind, visibleOut);
 		return undefined;
 	}
 
 	flush(emit: (kind: StreamKind, text: string) => void): void {
 		const held = this.held;
 		this.held = undefined;
-		if (held) emit(held.kind, held.text);
+		if (held) {
+			if (held.kind === "text") this.updateFenceState(held.text);
+			emit(held.kind, held.text);
+		}
 	}
 
 	finish(emit: (kind: StreamKind, text: string) => void): string | undefined {
 		const held = this.held;
 		this.held = undefined;
 		if (!held) return undefined;
-		const retry = limitNotice(RETRY_NOTICE, held.text);
-		if (retry) return formatLimitError(retry.detail);
-		const limit = limitNotice(FINAL_NOTICE, held.text);
-		if (limit) return formatLimitError(limit.detail);
+		if (!(held.kind === "text" && this.inCodeFence)) {
+			const retry = limitNotice(RETRY_NOTICE, held.text);
+			if (retry) return formatAgyError(retry.detail);
+			const limit = limitNotice(FINAL_NOTICE, held.text);
+			if (limit) return formatAgyError(limit.detail);
+		}
+		if (held.kind === "text") this.updateFenceState(held.text);
 		emit(held.kind, held.text);
 		return undefined;
 	}
 
 	reset(): void {
 		this.held = undefined;
+		this.inCodeFence = false;
+		this.atLineStart = true;
 	}
 }
 
@@ -96,8 +214,20 @@ export function terminalAcpError(message: AssistantMessage, result: AcpPromptRes
 		message.content.some((part) => part.type !== "text")) return undefined;
 	const text = message.content.map((part) => part.type === "text" ? part.text : "").join("").trim();
 	const lines = text.split(/\r?\n/).filter((line) => line.trim());
-	const warning = /^⚠\uFE0F?\s*(?:(?:API error \(attempt \d+\):\s*)?(?:RESOURCE_EXHAUSTED|UNAVAILABLE|INTERNAL|DEADLINE_EXCEEDED|UNAUTHENTICATED|PERMISSION_DENIED|INVALID_ARGUMENT) \(code \d+\): .+|.*(?:quota reached|usage limit reached).*)$/i;
-	return lines.length > 0 && lines.every((line) => warning.test(line.trim())) ? text : undefined;
+	if (lines.length === 0) return undefined;
+	const warning = /^⚠\uFE0F?\s*(?:(?:API error \(attempt \d+\):\s*)?(?:RESOURCE_EXHAUSTED|UNAVAILABLE|INTERNAL|DEADLINE_EXCEEDED|UNAUTHENTICATED|PERMISSION_DENIED|INVALID_ARGUMENT|NOT_FOUND) \(code \d+\): .+|.*(?:quota reached|usage limit reached|quota exceeded|output retries exhausted|agent executor error|prompt (?:is )?too long|context[_ ]length[_ ]exceeded).*)$/i;
+	if (lines.every((line) => warning.test(line.trim()) || PLAIN_USAGE_LIMIT_LINE.test(line.trim()))) {
+		if (CONTEXT_OVERFLOW_TEXT.test(text)) return `context_length_exceeded: ${text}`;
+		if (PLAIN_USAGE_LIMIT_LINE.test(text) && !text.startsWith("⚠")) return `Antigravity quota exceeded: ${text}`;
+		return text;
+	}
+	if (lines.length <= 3 && CONTEXT_OVERFLOW_TEXT.test(text)) {
+		return `context_length_exceeded: ${text}`;
+	}
+	if (lines.length <= 3 && SESSION_NOT_FOUND_TEXT.test(text)) {
+		return text;
+	}
+	return undefined;
 }
 
 /**
@@ -117,6 +247,6 @@ export function blankAcpTurnError(
 	if (hasVisible) return undefined;
 	const reasoningOnly = (result.usage?.thoughtTokens ?? 0) > 0 || (result.usage?.outputTokens ?? 0) > 0;
 	return reasoningOnly
-		? "Antigravity ended the turn with reasoning-only output and no visible text or tool calls."
-		: "Antigravity ended the turn without visible output.";
+		? "Antigravity returned an empty response (reasoning-only output with no visible text or tool calls)."
+		: "Antigravity returned an empty response (ended the turn without visible output).";
 }

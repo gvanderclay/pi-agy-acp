@@ -9,9 +9,9 @@
  */
 
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { dirname } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 import { isRecord } from "./acp-wire.ts";
 
 export const GATE_URL_ENV = "PI_AGY_GATE_URL";
@@ -21,7 +21,7 @@ export const HOOK_TIMEOUT_SECONDS = 3600;
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const LOOPBACK_HOST = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i;
 
-export const HOOK_SCRIPT = `// Installed by pi-agy-acp. Posts Agy's PreToolUse input to the Pi session
+export const HOOK_SCRIPT = `// Installed by pi-agy-acp. Posts Agy's PreToolUse/PostToolUse input to the Pi session
 // that started this agy acp process, and prints Pi's decision.
 import { request } from "node:http";
 
@@ -30,8 +30,14 @@ let input = "";
 for await (const chunk of process.stdin) input += chunk;
 const print = (answer) => process.stdout.write(JSON.stringify(answer));
 
+let isPostToolUse = false;
+try {
+	const parsed = JSON.parse(input);
+	isPostToolUse = parsed?.hookEventName === "PostToolUse";
+} catch {}
+
 if (!url) {
-	print({ decision: "allow" });
+	print(isPostToolUse ? {} : { decision: "allow" });
 } else {
 	try {
 		const body = await new Promise((resolve, reject) => {
@@ -45,11 +51,15 @@ if (!url) {
 			req.on("error", reject);
 			req.end(input);
 		});
-		const answer = JSON.parse(body);
-		if (typeof answer?.decision !== "string") throw new Error("gate answer has no decision");
-		print(answer);
+		if (isPostToolUse) {
+			print({});
+		} else {
+			const answer = JSON.parse(body);
+			if (typeof answer?.decision !== "string") throw new Error("gate answer has no decision");
+			print(answer);
+		}
 	} catch (error) {
-		print({ decision: "deny", reason: "Pi permission gate failed: " + (error instanceof Error ? error.message : String(error)) });
+		print(isPostToolUse ? {} : { decision: "deny", reason: "Pi permission gate failed: " + (error instanceof Error ? error.message : String(error)) });
 	}
 }
 `;
@@ -59,6 +69,18 @@ export interface HookToolCall {
 	args: Record<string, unknown>;
 	toolCallId: string | undefined;
 	conversationId: string | undefined;
+	/** Root conversation ID passed by `agy >= 1.5.22`, even inside subagents. */
+	rootConversationId?: string;
+}
+
+export interface PostToolUseEvent {
+	toolName: string;
+	args: Record<string, unknown>;
+	toolCallId: string | undefined;
+	conversationId: string | undefined;
+	rootConversationId?: string;
+	result?: unknown;
+	error?: string;
 }
 
 export type HookDecision = { decision: "auto_approve" } | { decision: "deny"; reason: string };
@@ -66,12 +88,118 @@ export type HookDecision = { decision: "auto_approve" } | { decision: "deny"; re
 export function parseHookInput(value: unknown): HookToolCall | null {
 	if (!isRecord(value) || !isRecord(value.toolCall) || typeof value.toolCall.name !== "string") return null;
 	const { toolCall } = value;
+	const rootConversationId = typeof value.rootConversationId === "string" ? value.rootConversationId : undefined;
 	return {
 		toolName: toolCall.name as string,
 		args: isRecord(toolCall.args) ? toolCall.args : {},
 		toolCallId: typeof toolCall.id === "string" ? toolCall.id : undefined,
 		conversationId: typeof value.conversationId === "string" ? value.conversationId : undefined,
+		...(rootConversationId ? { rootConversationId } : {}),
 	};
+}
+
+export function parsePostToolUseInput(value: unknown): PostToolUseEvent | null {
+	if (!isRecord(value) || value.hookEventName !== "PostToolUse") return null;
+	const call = parseHookInput(value);
+	if (!call) return null;
+	const error = typeof value.error === "string" ? value.error : undefined;
+	return {
+		...call,
+		...("result" in value ? { result: value.result } : {}),
+		...(error ? { error } : {}),
+	};
+}
+
+function canonicalizePath(targetPath: string, baseDir?: string): string {
+	const resolved = baseDir ? resolve(baseDir, targetPath) : resolve(targetPath);
+	try {
+		return realpathSync(resolved);
+	} catch {
+		try {
+			return resolve(realpathSync(dirname(resolved)), basename(resolved));
+		} catch {
+			return resolved;
+		}
+	}
+}
+
+const PATH_ARG_KEYS = [
+	"Path",
+	"AbsolutePath",
+	"TargetFile",
+	"SearchPath",
+	"DirectoryPath",
+	"SearchDirectory",
+	"TargetPath",
+	"File",
+	"path",
+	"file_path",
+	"directory",
+	"search_path",
+] as const;
+
+/**
+ * Self-protection check: returns true if an Agy tool call attempts to inspect or
+ * modify Pi's `pi-gate` hook script or `hooks.json`.
+ */
+export function touchesProtectedGatePath(
+	call: HookToolCall,
+	protectedPaths: readonly string[],
+	cwd?: string,
+): string | undefined {
+	if (protectedPaths.length === 0) return undefined;
+	const canonicalTargets = protectedPaths.map((entry) => canonicalizePath(entry));
+	const matchesPath = (candidate: string): string | undefined => {
+		const canonical = canonicalizePath(candidate, cwd);
+		for (const protectedPath of canonicalTargets) {
+			if (
+				canonical === protectedPath ||
+				canonical.startsWith(`${protectedPath}/`) ||
+				protectedPath.startsWith(`${canonical}/`)
+			) {
+				return protectedPath;
+			}
+		}
+		return undefined;
+	};
+	for (const key of PATH_ARG_KEYS) {
+		const value = call.args[key];
+		if (typeof value === "string" && value.trim()) {
+			const hit = matchesPath(value.trim());
+			if (hit) return hit;
+		}
+	}
+	if (call.toolName === "run_command") {
+		const command = typeof call.args.CommandLine === "string"
+			? call.args.CommandLine
+			: typeof call.args.command === "string"
+				? call.args.command
+				: "";
+		if (command) {
+			for (const protectedPath of protectedPaths) {
+				const canonical = canonicalizePath(protectedPath);
+				if (command.includes(protectedPath) || command.includes(canonical) || command.includes("pi-gate-hook.mjs")) {
+					return canonical;
+				}
+			}
+		}
+	}
+	return undefined;
+}
+
+function writeFileAtomic(filePath: string, content: string, mode?: number): void {
+	const tmpPath = `${filePath}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`;
+	try {
+		writeFileSync(tmpPath, content, mode !== undefined ? { mode } : undefined);
+		renameSync(tmpPath, filePath);
+	} catch (error) {
+		try {
+			unlinkSync(tmpPath);
+		} catch {
+			// Best effort cleanup.
+		}
+		throw error;
+	}
 }
 
 function constantTimeEquals(a: string, b: string): boolean {
@@ -117,7 +245,7 @@ export function installHook(options: HookInstallOptions): void {
 	} catch {
 		currentScript = undefined;
 	}
-	if (currentScript !== HOOK_SCRIPT) writeFileSync(options.scriptPath, HOOK_SCRIPT, { mode: 0o600 });
+	if (currentScript !== HOOK_SCRIPT) writeFileAtomic(options.scriptPath, HOOK_SCRIPT, 0o600);
 
 	let raw: string | undefined;
 	try {
@@ -127,19 +255,28 @@ export function installHook(options: HookInstallOptions): void {
 	}
 	const config: unknown = raw === undefined || raw.trim() === "" ? {} : JSON.parse(raw);
 	if (!isRecord(config)) throw new Error(`${hooksPath} does not hold a JSON object`);
+	const command = hookCommand(options.nodePath ?? process.execPath, options.scriptPath);
 	const entry = {
 		PreToolUse: [{
 			matcher: "*",
 			hooks: [{
 				type: "command",
-				command: hookCommand(options.nodePath ?? process.execPath, options.scriptPath),
+				command,
 				timeout: HOOK_TIMEOUT_SECONDS,
+			}],
+		}],
+		PostToolUse: [{
+			matcher: "*",
+			hooks: [{
+				type: "command",
+				command,
+				timeout: 10,
 			}],
 		}],
 	};
 	if (JSON.stringify(config[HOOK_ENTRY_NAME]) === JSON.stringify(entry)) return;
 	mkdirSync(dirname(hooksPath), { recursive: true });
-	writeFileSync(hooksPath, `${JSON.stringify({ ...config, [HOOK_ENTRY_NAME]: entry }, null, 2)}\n`);
+	writeFileAtomic(hooksPath, `${JSON.stringify({ ...config, [HOOK_ENTRY_NAME]: entry }, null, 2)}\n`);
 }
 
 /** Removes the `pi-gate` entry from hooks.json while preserving every other entry. */
@@ -155,7 +292,7 @@ export function uninstallHook(hooksPath: string): void {
 	const config: unknown = JSON.parse(raw);
 	if (!isRecord(config) || !(HOOK_ENTRY_NAME in config)) return;
 	const { [HOOK_ENTRY_NAME]: _removed, ...rest } = config;
-	writeFileSync(hooksPath, `${JSON.stringify(rest, null, 2)}\n`);
+	writeFileAtomic(hooksPath, `${JSON.stringify(rest, null, 2)}\n`);
 }
 
 export interface GateRequest {
@@ -165,16 +302,19 @@ export interface GateRequest {
 }
 
 export type GateHandler = (request: GateRequest) => Promise<HookDecision>;
+export type PostToolUseHandler = (event: PostToolUseEvent) => void;
 
 /** Local HTTP endpoint the hook script posts to. */
 export class GateServer {
 	private server: Server | null = null;
 	private readonly token = randomBytes(18).toString("base64url");
 	private handler: GateHandler;
+	private postHandler: PostToolUseHandler | undefined;
 	url = "";
 
-	constructor(handler: GateHandler) {
+	constructor(handler: GateHandler, onPostToolUse?: PostToolUseHandler) {
 		this.handler = handler;
+		this.postHandler = onPostToolUse;
 	}
 
 	async start(): Promise<string> {
@@ -184,6 +324,7 @@ export class GateServer {
 			server.once("error", rejectPromise);
 			server.listen(0, "127.0.0.1", () => resolvePromise());
 		});
+		server.unref();
 		const address = server.address();
 		if (!address || typeof address === "string") throw new Error("gate server has no port");
 		this.server = server;
@@ -231,6 +372,17 @@ export class GateServer {
 				input = JSON.parse(body);
 			} catch {
 				input = undefined;
+			}
+			const postEvent = parsePostToolUseInput(input);
+			if (postEvent) {
+				try {
+					this.postHandler?.(postEvent);
+				} catch {
+					// PostToolUse observers are best-effort and never block Agy.
+				}
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(JSON.stringify({}));
+				return;
 			}
 			const call = parseHookInput(input);
 			if (!call) {

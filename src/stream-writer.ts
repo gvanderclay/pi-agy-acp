@@ -105,8 +105,11 @@ export function finishFromStopReason(writer: MessageWriter, stopReason: AcpPromp
 			writer.done("stop");
 			return;
 		case "max_tokens":
-		case "max_turn_requests":
 			writer.done("length");
+			return;
+		case "max_turn_requests":
+			// Do not emit "length": Pi treats low-output "length" stops as recoverable context overflow.
+			writer.fail("error", "Antigravity reached its maximum tool-call turn limit (max_turn_requests).");
 			return;
 		case "refusal":
 			writer.fail("error", "Antigravity refused to continue this turn.");

@@ -103,6 +103,44 @@ const booleanArg = (args: Record<string, unknown>, ...names: string[]): boolean 
 	return undefined;
 };
 
+const positiveIntArg = (args: Record<string, unknown>, ...names: string[]): number | undefined => {
+	for (const name of names) {
+		const value = args[name];
+		if (typeof value === "number" && Number.isInteger(value) && value > 0) return value;
+	}
+	return undefined;
+};
+
+const capPreview = (value: string): string =>
+	value.length > MAX_PREVIEW_CHARS ? `${value.slice(0, MAX_PREVIEW_CHARS - 1)}…` : value;
+
+function extractEditPreview(args: Record<string, unknown>): { oldText?: string; newText?: string } {
+	const directOld = previewArg(args, "Target", "oldText", "OldText");
+	const directNew = previewArg(args, "Replacement", "newText", "NewText");
+	if (directOld !== undefined || directNew !== undefined) {
+		return {
+			...(directOld !== undefined ? { oldText: directOld } : {}),
+			...(directNew !== undefined ? { newText: directNew } : {}),
+		};
+	}
+	const rawEdits = Array.isArray(args.Edits) ? args.Edits : Array.isArray(args.edits) ? args.edits : undefined;
+	if (!rawEdits || rawEdits.length === 0) return {};
+	const oldParts: string[] = [];
+	const newParts: string[] = [];
+	for (const item of rawEdits) {
+		if (!isRecord(item)) continue;
+		const oldChunk = typeof item.Target === "string" ? item.Target : typeof item.oldText === "string" ? item.oldText : undefined;
+		const newChunk = typeof item.Replacement === "string" ? item.Replacement : typeof item.newText === "string" ? item.newText : undefined;
+		if (oldChunk !== undefined) oldParts.push(oldChunk);
+		if (newChunk !== undefined) newParts.push(newChunk);
+	}
+	const separator = rawEdits.length > 1 ? "\n---\n" : "";
+	return {
+		...(oldParts.length > 0 ? { oldText: capPreview(oldParts.join(separator)) } : {}),
+		...(newParts.length > 0 ? { newText: capPreview(newParts.join(separator)) } : {}),
+	};
+}
+
 /** The Pi approval tool call that stands in for one Agy tool call. */
 export function approvalToolCall(
 	call: HookToolCall,
@@ -110,22 +148,59 @@ export function approvalToolCall(
 	cwd: string,
 ): { name: string; arguments: Record<string, unknown> } {
 	const marker = subagent ? { subagent: true } : {};
-	const path = stringArg(call.args, "Path", "AbsolutePath", "TargetFile");
+	const path = stringArg(
+		call.args,
+		"Path",
+		"AbsolutePath",
+		"TargetFile",
+		"SearchPath",
+		"DirectoryPath",
+		"SearchDirectory",
+		"TargetPath",
+		"File",
+		"path",
+		"file_path",
+		"directory",
+		"search_path",
+	);
 	switch (call.toolName) {
 		case "run_command": {
-			const command = stringArg(call.args, "CommandLine");
-			if (command) return { name: AGY_COMMAND_TOOL, arguments: { command, cwd: stringArg(call.args, "Cwd") ?? cwd, ...marker } };
+			const command = stringArg(call.args, "CommandLine", "command");
+			const bypassSandbox = booleanArg(call.args, "BypassSandbox", "bypassSandbox");
+			if (command) {
+				return {
+					name: AGY_COMMAND_TOOL,
+					arguments: {
+						command,
+						cwd: stringArg(call.args, "Cwd", "cwd") ?? cwd,
+						...(bypassSandbox === true ? { bypassSandbox: true } : {}),
+						...marker,
+					},
+				};
+			}
 			break;
 		}
 		case "read_file":
 		case "view_file":
 			// Pi's own read gets the read-only path rules. If Pi cannot run it, the call fails and Agy is denied.
-			if (path) return { name: "read", arguments: { path } };
+			if (path) {
+				const startLine = positiveIntArg(call.args, "StartLine", "startLine", "offset");
+				const endLine = positiveIntArg(call.args, "EndLine", "endLine");
+				const explicitLimit = positiveIntArg(call.args, "limit", "Limit");
+				const limit = explicitLimit ?? (endLine !== undefined ? Math.max(1, endLine - (startLine ?? 1) + 1) : undefined);
+				return {
+					name: "read",
+					arguments: {
+						path,
+						...(startLine !== undefined ? { offset: startLine } : {}),
+						...(limit !== undefined ? { limit } : {}),
+					},
+				};
+			}
 			break;
 		case "edit_file": {
 			if (path) {
-				const oldText = previewArg(call.args, "Target");
-				const newText = previewArg(call.args, "Replacement");
+				const { oldText, newText } = extractEditPreview(call.args);
 				return {
 					name: AGY_EDIT_TOOL,
 					arguments: {
@@ -140,9 +215,9 @@ export function approvalToolCall(
 		}
 		case "write_file": {
 			if (path) {
-				const content = previewArg(call.args, "Content");
-				const overwrite = booleanArg(call.args, "Overwrite");
-				const append = booleanArg(call.args, "Append");
+				const content = previewArg(call.args, "Content", "content");
+				const overwrite = booleanArg(call.args, "Overwrite", "overwrite");
+				const append = booleanArg(call.args, "Append", "append");
 				return {
 					name: AGY_WRITE_TOOL,
 					arguments: {
@@ -169,8 +244,8 @@ export function approvalToolCall(
 		case "send_message":
 			return { name: AGY_MESSAGE_TOOL, arguments: { arguments: call.args, ...marker } };
 		case "manage_task": {
-			const action = stringArg(call.args, "Action");
-			const taskId = stringArg(call.args, "TaskId");
+			const action = stringArg(call.args, "Action", "action");
+			const taskId = stringArg(call.args, "TaskId", "taskId");
 			return {
 				name: AGY_TASK_TOOL,
 				arguments: {
@@ -202,7 +277,22 @@ export function renderToolUpdate(update: ToolUpdate | undefined): ApprovedToolRe
 	const command = stringArg(input, "CommandLine", "command") ?? stringArg(output, "command") ??
 		(update.kind === "execute" || details.exitCode !== undefined ? update.title : undefined);
 	const cwd = stringArg(input, "Cwd", "cwd");
-	const path = stringArg(input, "Path", "AbsolutePath", "TargetFile", "path", "file_path") ?? stringArg(output, "path");
+	const path =
+		stringArg(
+			input,
+			"Path",
+			"AbsolutePath",
+			"TargetFile",
+			"SearchPath",
+			"DirectoryPath",
+			"SearchDirectory",
+			"TargetPath",
+			"File",
+			"path",
+			"file_path",
+		) ??
+		update.locations?.[0]?.path ??
+		stringArg(output, "path");
 	const query = stringArg(input, "query", "Query") ?? stringArg(output, "query");
 	if (command) details.command = command;
 	if (cwd) details.cwd = cwd;

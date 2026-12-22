@@ -1,10 +1,20 @@
 import type { Api, Message, Model, SimpleStreamOptions } from "@earendil-works/pi-ai";
+import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import type { AcpMcpServerHttp, AcpSessionStartOptions, AcpTransport } from "./acp-client.ts";
-import { isRecord, type AcpAvailableCommand, type AcpSessionConfig, type AcpSessionSummary } from "./acp-wire.ts";
+import {
+	isRecord,
+	type AcpAvailableCommand,
+	type AcpSessionConfig,
+	type AcpSessionSummary,
+	type AcpSessionUpdate,
+	type AcpTierInfo,
+} from "./acp-wire.ts";
 import type { AgyMode } from "./config.ts";
+import { terminalAcpError, WarningLineFilter } from "./errors.ts";
+import { supportsMidBranchForkVersion } from "./log-monitor.ts";
 import { AGY_PROVIDER_ID, applySessionModelAndThinking } from "./models.ts";
-import { errorMessage } from "./stream-writer.ts";
+import { errorMessage, newAssistantMessage } from "./stream-writer.ts";
 
 /** `responseId` prefix naming the Agy session that produced a reply. */
 export const SESSION_RESPONSE_PREFIX = "agy:";
@@ -29,8 +39,18 @@ export interface AgyEntryLike {
 	data?: unknown;
 }
 
+function canonicalDir(dirPath: string): string {
+	const resolved = resolve(dirPath);
+	try {
+		return realpathSync(resolved);
+	} catch {
+		return resolved;
+	}
+}
+
 export function agyTurnMark(message: Message): AgyTurnMark | undefined {
 	if (message.role !== "assistant" || message.provider !== AGY_PROVIDER_ID) return undefined;
+	if (message.stopReason === "error" || message.stopReason === "aborted") return undefined;
 	const id = message.responseId;
 	if (!id?.startsWith(SESSION_RESPONSE_PREFIX)) return undefined;
 	const value = id.slice(SESSION_RESPONSE_PREFIX.length);
@@ -82,6 +102,8 @@ export interface SessionView {
 	branchMark: AgyTurnMark | undefined;
 	/** Full branch conversation messages (including turns hidden by Pi compaction). */
 	branchMessages?: readonly Message[];
+	/** Branch summary text created by `/tree` after the latest Agy turn mark (delivered once). */
+	branchSummaryAfterMark?: string;
 	/** Path to the current Pi session file, if persisted on disk. */
 	sessionFile?: string;
 	/** Display name of the current Pi session, if set. */
@@ -106,6 +128,9 @@ interface BoundSession {
 	acpSessionId: string;
 	lastModelId?: string;
 	lastThoughtLevel?: string;
+	lastModel?: Model<Api>;
+	lastReasoning?: SimpleStreamOptions["reasoning"];
+	tier?: AcpTierInfo;
 }
 
 export interface SessionManagerOptions {
@@ -134,6 +159,15 @@ export interface SessionAcquisition {
 	transport: AcpTransport;
 	sessionId: string;
 	continuedFrom?: AgyTurnMark;
+	appliedModelId?: string;
+	appliedThoughtLevel?: string;
+}
+
+export interface LoadedSessionReplay {
+	sessionId: string;
+	mode?: string;
+	title?: string;
+	replayUpdates?: AcpSessionUpdate[];
 }
 
 export class SessionManager {
@@ -159,6 +193,10 @@ export class SessionManager {
 
 	clearSessionMode(): void {
 		this.sessionMode = undefined;
+	}
+
+	setDefaultMode(mode: AgyMode): void {
+		this.defaultMode = mode;
 	}
 
 	async getTransport(): Promise<AcpTransport> {
@@ -206,17 +244,159 @@ export class SessionManager {
 		await transport.setMode(sessionId, mode, signal);
 	}
 
-	getSessionStatus(): { sessionId?: string; mode?: string; configuredMode?: AgyMode; binaryUpdated?: boolean } {
+	getSessionStatus(): {
+		sessionId?: string;
+		mode?: string;
+		configuredMode?: AgyMode;
+		binaryUpdated?: boolean;
+		tier?: AcpTierInfo;
+	} {
 		const session = this.boundSession;
-		const liveMode = session ? this.transport?.sessionConfig(session.acpSessionId)?.mode?.currentValue : undefined;
+		const liveConfig = session ? this.transport?.sessionConfig(session.acpSessionId) : undefined;
+		const liveMode = liveConfig?.mode?.currentValue;
 		const mode = liveMode ?? this.effectiveMode();
+		const tier = liveConfig?.tier ?? session?.tier;
 		const binaryUpdated = this.transport?.isBinaryStale?.() === true;
 		return {
 			...(session ? { sessionId: session.acpSessionId } : {}),
 			...(mode ? { mode } : {}),
 			...(this.defaultMode ? { configuredMode: this.defaultMode } : {}),
 			...(binaryUpdated ? { binaryUpdated: true } : {}),
+			...(tier ? { tier } : {}),
 		};
+	}
+
+	async retireBoundSession(sessionId: string): Promise<void> {
+		if (this.boundSession?.acpSessionId === sessionId) {
+			await this.closeBoundSession();
+		}
+	}
+
+	async getAvailableCommands(signal?: AbortSignal): Promise<readonly AcpAvailableCommand[]> {
+		if (this.boundSession && this.transport) {
+			return (await this.waitForAvailableCommands(this.transport, this.boundSession.acpSessionId, 500, signal)) ?? [];
+		}
+		return await this.withTemporarySession(signal, async ({ transport, sessionId }) => {
+			return (await this.waitForAvailableCommands(transport, sessionId, 1_500, signal)) ?? [];
+		});
+	}
+
+	async runSlashCommand(
+		commandText: string,
+		options: { ensureMcpServers?: () => Promise<AcpMcpServerHttp[]>; signal?: AbortSignal } = {},
+	): Promise<{ text: string; sessionId: string }> {
+		const trimmed = commandText.trim();
+		const normalized = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
+		const name = normalized.slice(1).split(/\s+/, 1)[0]?.trim();
+		if (!name) throw new Error("Provide a slash command name, e.g. /agy run /usage.");
+
+		this.clearIdleTimer();
+		try {
+			const transport = await this.getTransport();
+			let sessionId = this.boundSession?.acpSessionId;
+			let opened = false;
+			if (!sessionId) {
+				const view = this.options.getSessionView?.();
+				const mark = view?.branchMark;
+				if (mark && view && view.latestTimestamp(mark.acpSessionId) === mark.timestamp && !view.retired.has(mark.acpSessionId)) {
+					const mcpServers = await options.ensureMcpServers?.();
+					await transport.resumeSession({
+						sessionId: mark.acpSessionId,
+						cwd: this.cwd,
+						systemPromptAppend: this.options.getSystemPromptAppend?.(),
+						mcpServers,
+						signal: options.signal,
+					});
+					await this.applyMode(transport, mark.acpSessionId, options.signal);
+					const cfg = transport.sessionConfig(mark.acpSessionId);
+					this.boundSession = { acpSessionId: mark.acpSessionId, tier: cfg?.tier };
+					sessionId = mark.acpSessionId;
+					opened = true;
+				}
+			}
+			if (!sessionId) {
+				throw new Error("No active Antigravity session yet. Send a message first or run /agy commands.");
+			}
+			const commands = await this.waitForAvailableCommands(transport, sessionId, opened ? 1_500 : 250, options.signal);
+			if (!commands?.some((cmd) => cmd.name === name)) {
+				const advertised = commands?.map((cmd) => `/${cmd.name}`).join(", ") || "none";
+				throw new Error(`Antigravity did not advertise '/${name}'. Available: ${advertised}.`);
+			}
+			const chunks: string[] = [];
+			transport.setUpdateListener(sessionId, (update) => {
+				if (update.type === "agent_message_chunk") chunks.push(update.text);
+			});
+			try {
+				await transport.prompt({ sessionId, prompt: [{ type: "text", text: normalized }], signal: options.signal });
+			} finally {
+				transport.setUpdateListener(sessionId, undefined);
+			}
+			return { text: chunks.join("").trim(), sessionId };
+		} finally {
+			this.scheduleIdleRelease();
+		}
+	}
+
+	/**
+	 * Asks a quick side question in a throwaway `session/fork` of the current Agy conversation,
+	 * leaving the main session history and prefix cache completely untouched.
+	 */
+	async askBtw(question: string, signal?: AbortSignal): Promise<{ text: string; sourceSessionId: string }> {
+		const trimmed = question.trim();
+		if (!trimmed) throw new Error("Provide a question, e.g. /agy btw what files did we edit?");
+		const view = this.options.getSessionView?.();
+		const sourceSessionId = this.boundSession?.acpSessionId ?? view?.branchMark?.acpSessionId;
+		if (!sourceSessionId) {
+			throw new Error("No Antigravity session to branch from yet. Start a conversation first.");
+		}
+		this.clearIdleTimer();
+		const temporary: { sessionId?: string } = {};
+		this.temporarySessions.add(temporary);
+		try {
+			const transport = await this.getTransport();
+			const info = transport.agentInfo?.() ?? await transport.ensureReady(signal);
+			if (info.supportsFork === false || !transport.forkSession) {
+				throw new Error("agy acp does not support session/fork.");
+			}
+			const { sessionId: forkId } = await transport.forkSession({
+				sessionId: sourceSessionId,
+				cwd: this.cwd,
+				mcpServers: [],
+				signal,
+			});
+			temporary.sessionId = forkId;
+			try {
+				const chunks: string[] = [];
+				transport.setUpdateListener(forkId, (update) => {
+					if (update.type === "agent_message_chunk") chunks.push(update.text);
+				});
+				const result = await transport.prompt({
+					sessionId: forkId,
+					prompt: [{ type: "text", text: trimmed }],
+					signal,
+				});
+				if (result.stopReason === "cancelled" || signal?.aborted) {
+					throw new Error("Request was aborted");
+				}
+				return { text: chunks.join("").trim() || "(no response)", sourceSessionId };
+			} finally {
+				transport.setUpdateListener(forkId, undefined);
+				await transport.closeSession(forkId);
+			}
+		} finally {
+			this.temporarySessions.delete(temporary);
+			this.scheduleIdleRelease();
+		}
+	}
+
+	async logout(signal?: AbortSignal): Promise<void> {
+		const transport = await this.getTransport();
+		const info = transport.agentInfo?.() ?? await transport.ensureReady(signal);
+		if (!transport.logout || info.supportsLogout === false) {
+			throw new Error("agy acp does not advertise auth/logout.");
+		}
+		await transport.logout(signal);
+		await this.dispose();
 	}
 
 	/** Switches the bound session through ACP when present; updates defaultMode only when `persist` is true. */
@@ -242,8 +422,11 @@ export class SessionManager {
 			throw new Error("agy acp does not support session/list.");
 		}
 		const sessions = await transport.listSessions({ cwd, signal });
+		const targetDir = canonicalDir(cwd);
 		return sessions.filter(
-			(session) => session.cwd !== undefined && (session.cwd === cwd || resolve(session.cwd) === resolve(cwd)),
+			(session) =>
+				session.cwd !== undefined &&
+				(session.cwd === cwd || resolve(session.cwd) === resolve(cwd) || canonicalDir(session.cwd) === targetDir),
 		);
 	}
 
@@ -315,6 +498,8 @@ export class SessionManager {
 		options: {
 			customInstructions?: string;
 			ensureMcpServers?: () => Promise<AcpMcpServerHttp[]>;
+			model?: Model<Api>;
+			reasoning?: SimpleStreamOptions["reasoning"];
 			signal?: AbortSignal;
 		} = {},
 	): Promise<string | undefined> {
@@ -339,6 +524,8 @@ export class SessionManager {
 			const transport = await this.getTransport();
 			let resumed = false;
 			if (this.boundSession?.acpSessionId !== targetSessionId) {
+				const previousModel = this.boundSession?.lastModel;
+				const previousReasoning = this.boundSession?.lastReasoning;
 				const mcpServers = await options.ensureMcpServers?.();
 				await this.closeBoundSession();
 				await transport.resumeSession({
@@ -354,7 +541,27 @@ export class SessionManager {
 					await transport.closeSession(targetSessionId);
 					throw error;
 				}
-				this.boundSession = { acpSessionId: targetSessionId };
+				const cfg = transport.sessionConfig(targetSessionId);
+				this.boundSession = {
+					acpSessionId: targetSessionId,
+					tier: cfg?.tier,
+					lastModel: options.model ?? previousModel,
+					lastReasoning: options.reasoning ?? previousReasoning,
+				};
+				if (this.boundSession.lastModel) {
+					const applied = await applySessionModelAndThinking(
+						transport,
+						targetSessionId,
+						this.boundSession.lastModel,
+						this.boundSession.lastReasoning,
+						true,
+						undefined,
+						undefined,
+						options.signal,
+					);
+					this.boundSession.lastModelId = applied.modelId;
+					this.boundSession.lastThoughtLevel = applied.thoughtLevel;
+				}
 				resumed = true;
 			}
 
@@ -369,21 +576,46 @@ export class SessionManager {
 			const instructions = options.customInstructions?.trim();
 			const text = instructions ? `/compact ${instructions}` : "/compact";
 			const chunks: string[] = [];
+			const warningFilter = new WarningLineFilter();
+			let filterError: string | undefined;
 			transport.setUpdateListener(targetSessionId, (update) => {
-				if (update.type === "agent_message_chunk") chunks.push(update.text);
+				if (update.type === "agent_message_chunk") {
+					const err = warningFilter.push("text", update.text, (_kind, value) => chunks.push(value));
+					if (err) filterError ??= err;
+				}
 			});
+			let promptResult;
 			try {
-				const result = await transport.prompt({
+				promptResult = await transport.prompt({
 					sessionId: targetSessionId,
 					prompt: [{ type: "text", text }],
 					signal: options.signal,
 				});
-				if (result.stopReason === "cancelled" || options.signal?.aborted) return undefined;
+				if (promptResult.stopReason === "cancelled" || promptResult.stopReason === "refusal" || options.signal?.aborted) {
+					return undefined;
+				}
 			} finally {
 				transport.setUpdateListener(targetSessionId, undefined);
 			}
+			const tailError = warningFilter.finish((_kind, value) => chunks.push(value));
+			if (filterError || tailError) return undefined;
 			const summary = chunks.join("").trim();
-			return summary || undefined;
+			if (!summary) return undefined;
+			const probeMessage = newAssistantMessage({
+				id: "compact",
+				name: "compact",
+				api: "agy-native",
+				provider: AGY_PROVIDER_ID,
+				baseUrl: "acp://agy-native",
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 512_000,
+				maxTokens: 65_536,
+			});
+			probeMessage.content.push({ type: "text", text: summary });
+			if (terminalAcpError(probeMessage, promptResult)) return undefined;
+			return summary;
 		} finally {
 			this.scheduleIdleRelease();
 		}
@@ -408,7 +640,7 @@ export class SessionManager {
 	async loadSession(
 		sessionId: string,
 		options: { cwd: string; systemPromptAppend?: string; mcpServers?: AcpMcpServerHttp[]; signal?: AbortSignal },
-	): Promise<{ sessionId: string; mode?: string }> {
+	): Promise<LoadedSessionReplay> {
 		this.clearIdleTimer();
 		try {
 			const transport = await this.getTransport();
@@ -417,14 +649,35 @@ export class SessionManager {
 				throw new Error("agy acp does not support session/load.");
 			}
 			await this.closeBoundSession();
-			const loaded = await transport.loadSession({
-				sessionId,
-				cwd: options.cwd,
-				systemPromptAppend: options.systemPromptAppend,
-				mcpServers: options.mcpServers,
-				signal: options.signal,
+			const replayUpdates: AcpSessionUpdate[] = [];
+			let title: string | undefined;
+			transport.setUpdateListener(sessionId, (update) => {
+				if (
+					update.type === "user_message_chunk" ||
+					update.type === "agent_message_chunk" ||
+					update.type === "agent_thought_chunk" ||
+					update.type === "tool_call" ||
+					update.type === "tool_call_update"
+				) {
+					replayUpdates.push(update);
+				} else if (update.type === "session_info_update" && update.title?.trim()) {
+					title = update.title.trim();
+				}
 			});
-			this.boundSession = { acpSessionId: loaded.sessionId };
+			let loaded;
+			try {
+				loaded = await transport.loadSession({
+					sessionId,
+					cwd: options.cwd,
+					systemPromptAppend: options.systemPromptAppend,
+					mcpServers: options.mcpServers,
+					signal: options.signal,
+				});
+			} finally {
+				transport.setUpdateListener(sessionId, undefined);
+			}
+			const liveCfg = transport.sessionConfig(loaded.sessionId);
+			this.boundSession = { acpSessionId: loaded.sessionId, tier: liveCfg?.tier ?? loaded.config.tier };
 			try {
 				await this.applyMode(transport, loaded.sessionId, options.signal);
 			} catch (error) {
@@ -433,7 +686,12 @@ export class SessionManager {
 				throw error;
 			}
 			const mode = transport.sessionConfig(loaded.sessionId)?.mode?.currentValue ?? this.effectiveMode();
-			const result = { sessionId: loaded.sessionId, ...(mode ? { mode } : {}) };
+			const result: LoadedSessionReplay = {
+				sessionId: loaded.sessionId,
+				...(mode ? { mode } : {}),
+				...(title ? { title } : {}),
+				...(replayUpdates.length > 0 ? { replayUpdates } : {}),
+			};
 			this.scheduleIdleRelease();
 			return result;
 		} catch (error) {
@@ -459,6 +717,9 @@ export class SessionManager {
 			if (info.supportsFork === false) throw new Error("the agent does not support session/fork");
 			if (!transport.forkSession) throw new Error("session/fork is unavailable");
 			if (!atTip && !mark.messageId) throw new Error("the kept reply has no message ID for a rewind");
+			if (!atTip && mark.messageId && !supportsMidBranchForkVersion(info.name, info.version)) {
+				throw new Error(`agy ${info.version} requires >= 1.5.28 for mid-branch session/fork`);
+			}
 			const { sessionId } = await transport.forkSession({
 				...start, sessionId: mark.acpSessionId, ...(mark.messageId ? { messageId: mark.messageId } : {}),
 			});
@@ -518,7 +779,8 @@ export class SessionManager {
 					await transport.closeSession(sessionId);
 					throw error;
 				}
-				this.boundSession = { acpSessionId: sessionId };
+				const liveCfg = transport.sessionConfig(sessionId);
+				this.boundSession = { acpSessionId: sessionId, tier: liveCfg?.tier };
 			}
 
 			// Agy resets the model on session/resume.
@@ -529,7 +791,13 @@ export class SessionManager {
 			);
 			session.lastModelId = applied.modelId;
 			session.lastThoughtLevel = applied.thoughtLevel;
-			return result;
+			session.lastModel = model;
+			session.lastReasoning = streamOptions?.reasoning;
+			return {
+				...result,
+				...(applied.modelId ? { appliedModelId: applied.modelId } : {}),
+				...(applied.thoughtLevel ? { appliedThoughtLevel: applied.thoughtLevel } : {}),
+			};
 		} catch (error) {
 			this.scheduleIdleRelease();
 			throw error;

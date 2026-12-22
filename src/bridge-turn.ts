@@ -1,20 +1,38 @@
 import type { Api, AssistantMessage, Model, StreamOptions, Tool, TranscriptContext } from "@earendil-works/pi-ai";
 import { estimateTokens } from "@earendil-works/pi-coding-agent";
 import type { AcpMcpServerHttp, AcpTransport } from "./acp-client.ts";
-import type { AcpElicitationRequest, AcpElicitationResponse, AcpPermissionRequest, AcpPromptBlock, AcpPromptResult, AcpSessionUpdate } from "./acp-wire.ts";
+import {
+	isRecord,
+	type AcpElicitationRequest,
+	type AcpElicitationResponse,
+	type AcpPermissionRequest,
+	type AcpPlanEntry,
+	type AcpPromptBlock,
+	type AcpPromptResult,
+	type AcpSessionUpdate,
+} from "./acp-wire.ts";
 import { approvalToolCall, renderToolUpdate, toolResultText, type ApprovedToolResult, type ToolUpdate } from "./approval.ts";
 import { selectMcpTools } from "./config.ts";
-import { blankAcpTurnError, terminalAcpError, WarningLineFilter } from "./errors.ts";
-import { GateServer, type GateRequest, type HookDecision, type HookToolCall } from "./hook-gate.ts";
+import { blankAcpTurnError, formatAgyError, isSessionRetiringError, terminalAcpError, WarningLineFilter } from "./errors.ts";
+import {
+	GateServer,
+	touchesProtectedGatePath,
+	type GateRequest,
+	type HookDecision,
+	type HookToolCall,
+	type PostToolUseEvent,
+} from "./hook-gate.ts";
+import { AgyLogMonitor } from "./log-monitor.ts";
 import {
 	isOwnMcpToolName,
 	MCP_SERVER_NAME,
 	MCP_TOKEN_HEADER,
 	McpBridgeServer,
+	type ParkMcpCancelReason,
 	type ParkedMcpCall,
 } from "./mcp-server.ts";
 import { normalizeTurnUsage } from "./models.ts";
-import { extractPostAssistantTail, userMessagesToPromptBlocks } from "./prompt.ts";
+import { extractPostAssistantTail, guardPromptBlockSize, userMessagesToPromptBlocks } from "./prompt.ts";
 import { SESSION_RESPONSE_PREFIX, type SessionManager } from "./session-manager.ts";
 import { errorMessage, finishFromStopReason, type MessageWriter } from "./stream-writer.ts";
 import { projectPiTools } from "./tools.ts";
@@ -23,6 +41,9 @@ const DEFAULT_PARK_BATCH_MS = 10;
 /** Below the hook's one-hour timeout, so Agy gets Pi's reason instead of a hook timeout. */
 const DEFAULT_HOOK_DEADLINE_MS = 55 * 60_000;
 const DEFAULT_WATCHDOG_IDLE_MS = 180_000;
+const DEFAULT_RETRY_STORM_LIMIT_MS = 60_000;
+const MAX_WATCHDOG_STRETCH_MS = 30 * 60_000;
+const TERMINAL_TOOL_STATUSES = new Set(["completed", "failed", "cancelled", "canceled"]);
 
 export interface TurnBridgeOptions {
 	forwardSlashCommands?: boolean;
@@ -30,8 +51,15 @@ export interface TurnBridgeOptions {
 	parkBatchMs?: number;
 	hookDeadlineMs?: number;
 	watchdogIdleMs?: number;
+	retryStormLimitMs?: number;
+	/** File paths protected by `pi-gate` self-protection (`hooks.json`, `pi-gate-hook.mjs`). */
+	protectedGatePaths?: readonly string[];
+	/** Directory for spilling >10,162-byte MCP tool outputs. */
+	mcpSpillDir?: string;
 	isBusy?: () => boolean;
 	log?: (message: string) => void;
+	/** Optional opt-in raw ACP trace writer (`PI_AGY_TRACE=1`). */
+	onTraceUpdate?: (sessionId: string, raw: unknown) => void;
 	/** Optional glob patterns of Pi tools to project to Agy over MCP (empty by default). */
 	mcpToolPatterns?: readonly string[];
 	/** Returns active Pi tools eligible for selective MCP projection. */
@@ -39,7 +67,7 @@ export interface TurnBridgeOptions {
 	mcpPreDetachMs?: number;
 	mcpProgressIntervalMs?: number;
 	mcpServer?: McpBridgeServer;
-	/** Handles Agy's `session/request_permission` prompts when `permissions === "agy"`. */
+	/** Handles Agy's `session/request_permission` prompts when `permissions === "agy"` (or `interaction_*`). */
 	onPermissionRequest?: (
 		request: AcpPermissionRequest,
 		signal: AbortSignal | undefined,
@@ -54,8 +82,20 @@ export interface TurnBridgeOptions {
 	onActivitySession?: (sessionId: string) => void;
 	/** Clears activity display when a turn fails, is abandoned, or is no longer observable. */
 	onActivityClear?: (sessionId?: string) => void;
+	/** Called when a turn settles so stale non-background open tasks can be cleared. */
+	onTurnEnd?: () => void;
 	/** Receives the bound session's title from ACP `session_info_update`. */
 	onSessionTitle?: (title: string) => void;
+	/** Receives Agy's server-side context window occupancy from ACP `usage_update`. */
+	onContextUsage?: (usage: { used: number; size: number; sessionId: string }) => void;
+	/** Receives ACP `plan` (`update_steps`) checklist updates. */
+	onPlanUpdate?: (sessionId: string, entries: readonly AcpPlanEntry[]) => void;
+	/** Receives active tool title updates for Pi's working spinner (`setWorkingMessage`). */
+	onWorkingStatus?: (label: string | undefined) => void;
+	/** Receives ACP updates that arrive outside any active Pi turn (autonomous / scheduled work). */
+	onAutonomousUpdate?: (sessionId: string, update: AcpSessionUpdate | undefined, raw: unknown) => void;
+	/** Called when an unrecoverable session error (context overflow / 404) retires a bound session. */
+	onSessionRetired?: (sessionId: string, reason: string) => void;
 }
 
 interface Turn {
@@ -85,11 +125,14 @@ interface ActiveBridge {
 	transport: AcpTransport;
 	sessionId: string;
 	model: Model<Api>;
+	appliedModelId?: string;
+	appliedThoughtLevel?: string;
 	promptController: AbortController;
 	/** Bumped by a steering prompt; Agy resolves the earlier prompt at once. */
 	promptGeneration: number;
 	formController?: AbortController;
 	writer: MessageWriter | null;
+	streamOptions?: StreamOptions;
 	onRawUpdate?: (params: unknown) => void;
 	detachSignal: (() => void) | null;
 	bufferedUpdates: AcpSessionUpdate[];
@@ -97,8 +140,11 @@ interface ActiveBridge {
 	awaitingResults: Map<string, ParkedHook>;
 	pendingMcpParks: ParkedMcpCall[];
 	awaitingMcpResults: Map<string, ParkedMcpCall>;
+	detachedMcpCalls: Map<string, ParkedMcpCall>;
 	parkBatchTimer: NodeJS.Timeout | null;
 	watchdogTimer: NodeJS.Timeout | null;
+	watchdogStretchMs: number;
+	logMonitor: AgyLogMonitor | null;
 	activePermissions: number;
 	activeElicitations: number;
 	phaseResolve: ((end: PhaseEnd) => void) | null;
@@ -110,6 +156,7 @@ interface ActiveBridge {
 	activityObserved: boolean;
 	tools: Map<string, ToolUpdate>;
 	toolWaiters: Map<string, Array<(update: ToolUpdate | undefined) => void>>;
+	toolProgressListeners: Map<string, Set<(result: ApprovedToolResult) => void>>;
 	warningFilter: WarningLineFilter;
 }
 
@@ -133,12 +180,36 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 	const parkBatchMs = options.parkBatchMs ?? DEFAULT_PARK_BATCH_MS;
 	const hookDeadlineMs = options.hookDeadlineMs ?? DEFAULT_HOOK_DEADLINE_MS;
 	const watchdogIdleMs = options.watchdogIdleMs ?? DEFAULT_WATCHDOG_IDLE_MS;
+	const retryStormLimitMs = options.retryStormLimitMs ?? DEFAULT_RETRY_STORM_LIMIT_MS;
+	const protectedGatePaths = options.protectedGatePaths ?? [];
 	const mcpPatterns = options.mcpToolPatterns ?? [];
 	let activeBridge: ActiveBridge | null = null;
 	let mcpServer: McpBridgeServer | null = options.mcpServer ?? null;
 	let hookSeq = 0;
 	/** Agy tool calls Pi approved; Agy's own permission prompt for them is answered with allow. */
 	const approvedToolCalls = new Set<string>();
+
+	const emitSyntheticResponse = (
+		streamOptions: StreamOptions | undefined,
+		model: Model<Api>,
+		status: number,
+		errorDetail?: string,
+	): void => {
+		if (!streamOptions?.onResponse) return;
+		const headers: Record<string, string> = {};
+		if (status === 429 && errorDetail) {
+			const resetMatch = /resets in\s+(\d+)\s*([smhd])/i.exec(errorDetail);
+			if (resetMatch) {
+				const amount = Number(resetMatch[1]);
+				const unit = resetMatch[2]!.toLowerCase();
+				const mult = unit === "s" ? 1 : unit === "m" ? 60 : unit === "h" ? 3600 : 86400;
+				if (Number.isFinite(amount) && amount > 0) headers["retry-after"] = String(amount * mult);
+			}
+		}
+		void Promise.resolve(streamOptions.onResponse({ status, headers }, model)).catch((err) =>
+			log(`onResponse failed: ${errorMessage(err)}`),
+		);
+	};
 
 	type ActivityObservation = { transport: AcpTransport; dispose?: () => void };
 	let activityObserver: ActivityObservation | undefined;
@@ -158,15 +229,32 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 	const observeActivity = (transport: AcpTransport): boolean => {
 		if (activityObserver?.transport === transport) return true;
 		if (activityObserver) clearActivityObserver();
-		if ((!options.onActivityUpdate && !options.onSessionTitle) || !transport.observeSessionUpdates) return false;
+		if (
+			(!options.onActivityUpdate && !options.onSessionTitle && !options.onAutonomousUpdate && !options.onTraceUpdate) ||
+			!transport.observeSessionUpdates
+		) {
+			return false;
+		}
 		const observation: ActivityObservation = { transport };
 		activityObserver = observation;
 		try {
 			observation.dispose = transport.observeSessionUpdates(
 				(sessionId, update, raw) => {
 					if (activityObserver !== observation || sessions.isTemporary(sessionId)) return;
+					options.onTraceUpdate?.(sessionId, raw);
 					options.onActivityUpdate?.(sessionId, raw);
 					forwardSessionTitle(sessionId, update);
+					const bridge = activeBridge;
+					if (bridge && bridge.sessionId === sessionId) {
+						if (update === undefined) {
+							// Ensure unparsed ACP events (subagent_update, state_update, terminal_update)
+							// still refresh the watchdog and reach onProviderStreamEvent.
+							bridge.onRawUpdate?.(raw);
+							armWatchdog(bridge);
+						}
+					} else if (sessions.isBound(sessionId)) {
+						options.onAutonomousUpdate?.(sessionId, update, raw);
+					}
 				},
 				() => {
 					if (activityObserver === observation) clearActivityObserver();
@@ -225,6 +313,15 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 			log(`hook ${call.toolName} denied: no Pi turn running`);
 			return Promise.resolve(deny("No Pi turn is running, so Pi cannot approve this tool call."));
 		}
+		if (call.rootConversationId !== undefined && call.rootConversationId !== bridge.sessionId) {
+			log(`hook ${call.toolName} denied: mismatched rootConversationId ${call.rootConversationId}`);
+			return Promise.resolve(deny("This tool call belongs to another Antigravity session."));
+		}
+		const protectedHit = touchesProtectedGatePath(call, protectedGatePaths, sessions.cwd);
+		if (protectedHit) {
+			log(`hook ${call.toolName} denied: self-protection (${protectedHit})`);
+			return Promise.resolve(deny("Antigravity cannot inspect or modify Pi's pi-gate hook files."));
+		}
 		if (mcpServer && isOwnMcpToolName(call.toolName)) {
 			log(`hook ${call.toolName} -> auto_approve (own MCP tool)`);
 			return Promise.resolve({ decision: "auto_approve" });
@@ -266,7 +363,32 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 		});
 	};
 
-	const gate = new GateServer(onGateRequest);
+	const onPostToolUse = (event: PostToolUseEvent): void => {
+		const bridge = activeBridge;
+		if (!bridge || bridge.aborted || !event.toolCallId) return;
+		if (event.rootConversationId !== undefined && event.rootConversationId !== bridge.sessionId) return;
+		const isSubagent = event.conversationId !== undefined && event.conversationId !== bridge.sessionId;
+		if (!isSubagent) return;
+		const synthetic: ToolUpdate = {
+			type: "tool_call_update",
+			toolCallId: event.toolCallId,
+			name: event.toolName,
+			title: event.toolName,
+			status: event.error ? "failed" : "completed",
+			rawInput: event.args,
+			rawOutput: event.error ?? event.result ?? "",
+			content: undefined,
+		};
+		const merged = mergeToolUpdate(bridge.tools.get(event.toolCallId), synthetic);
+		bridge.tools.set(event.toolCallId, merged);
+		const waiters = bridge.toolWaiters.get(event.toolCallId);
+		if (waiters) {
+			bridge.toolWaiters.delete(event.toolCallId);
+			for (const wake of waiters) wake(merged);
+		}
+	};
+
+	const gate = new GateServer(onGateRequest, onPostToolUse);
 
 	const onMcpPark = (call: ParkedMcpCall): boolean => {
 		const bridge = activeBridge;
@@ -283,11 +405,18 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 		return true;
 	};
 
-	const onMcpCancel = (callId: string): void => {
+	const onMcpCancel = (callId: string, reason: ParkMcpCancelReason = "disconnect"): void => {
 		const bridge = activeBridge;
 		if (!bridge) return;
 		bridge.pendingMcpParks = bridge.pendingMcpParks.filter((call) => call.callId !== callId);
-		bridge.awaitingMcpResults.delete(callId);
+		const awaiting = bridge.awaitingMcpResults.get(callId);
+		if (awaiting) {
+			bridge.awaitingMcpResults.delete(callId);
+			// Keep tracking the Pi tool call so when Pi finishes it after pre-detach / 180s timeout,
+			// resumeParkedTurn delivers the late result as a follow-up prompt instead of abandoning the turn.
+			bridge.detachedMcpCalls.set(callId, awaiting);
+			log(`mcp ${awaiting.piName} ${callId} detached (${reason}); awaiting late Pi result`);
+		}
 	};
 
 	const ensureMcpServers = async (): Promise<AcpMcpServerHttp[]> => {
@@ -298,6 +427,7 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 		mcpServer ??= new McpBridgeServer({
 			preDetachMs: options.mcpPreDetachMs,
 			progressIntervalMs: options.mcpProgressIntervalMs,
+			spillDir: options.mcpSpillDir,
 		});
 		mcpServer.setParkHandler(onMcpPark, onMcpCancel);
 		await mcpServer.start();
@@ -315,6 +445,7 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 	const releaseToolWaiters = (bridge: ActiveBridge): void => {
 		for (const waiters of bridge.toolWaiters.values()) for (const wake of waiters) wake(undefined);
 		bridge.toolWaiters.clear();
+		bridge.toolProgressListeners.clear();
 	};
 
 	const clearWatchdog = (bridge: ActiveBridge): void => {
@@ -329,6 +460,7 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 		bridge.awaitingResults.size > 0 ||
 		bridge.pendingMcpParks.length > 0 ||
 		bridge.awaitingMcpResults.size > 0 ||
+		bridge.detachedMcpCalls.size > 0 ||
 		bridge.activePermissions > 0 ||
 		bridge.activeElicitations > 0 ||
 		options.isBusy?.() === true;
@@ -336,6 +468,7 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 	const armWatchdog = (bridge: ActiveBridge): void => {
 		clearWatchdog(bridge);
 		if (watchdogIdleMs <= 0 || bridge.aborted || activeBridge !== bridge) return;
+		const effectiveMs = Math.min(MAX_WATCHDOG_STRETCH_MS, Math.max(watchdogIdleMs, bridge.watchdogStretchMs));
 		bridge.watchdogTimer = setTimeout(() => {
 			bridge.watchdogTimer = null;
 			if (bridge.aborted || activeBridge !== bridge) return;
@@ -343,9 +476,9 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 				armWatchdog(bridge);
 				return;
 			}
-			const seconds = Math.max(1, Math.round(watchdogIdleMs / 1_000));
-			failBridgeRateLimit(bridge, `Antigravity stalled with no output for ${seconds}s.`);
-		}, watchdogIdleMs);
+			const seconds = Math.max(1, Math.round(effectiveMs / 1_000));
+			failBridgeRateLimit(bridge, `Antigravity stalled (timed out with no output for ${seconds}s).`);
+		}, effectiveMs);
 		bridge.watchdogTimer.unref();
 	};
 
@@ -358,12 +491,15 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 			bridge.parkBatchTimer = null;
 		}
 		clearWatchdog(bridge);
+		bridge.logMonitor?.stop();
+		bridge.logMonitor = null;
 		bridge.detachSignal?.();
 		bridge.detachSignal = null;
 		bridge.writer = null;
 		bridge.onRawUpdate = undefined;
 		bridge.formController?.abort();
 		releaseToolWaiters(bridge);
+		options.onWorkingStatus?.(undefined);
 
 		if (cancelReason !== undefined) {
 			bridge.aborted = true;
@@ -375,6 +511,7 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 			bridge.pendingMcpParks = [];
 			for (const mcpCall of bridge.awaitingMcpResults.values()) mcpCall.reject(cancelReason);
 			bridge.awaitingMcpResults.clear();
+			bridge.detachedMcpCalls.clear();
 			bridge.promptController.abort();
 		}
 
@@ -383,6 +520,7 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 			approvedToolCalls.clear();
 			bridge.transport.setUpdateListener(bridge.sessionId, undefined);
 			if (!keepActivity || !bridge.activityObserved) clearActivityObserver(bridge.sessionId);
+			else options.onTurnEnd?.();
 			sessions.scheduleIdleRelease();
 		}
 	};
@@ -413,18 +551,45 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 		armWatchdog(bridge);
 		if (update.type === "usage_update") {
 			bridge.latestUsageUpdate = { ...update, turnUsage: update.turnUsage ?? bridge.latestUsageUpdate?.turnUsage };
+			options.onContextUsage?.({ used: update.used, size: update.size, sessionId: bridge.sessionId });
+			return;
+		}
+		if (update.type === "plan") {
+			options.onPlanUpdate?.(bridge.sessionId, update.entries);
 			return;
 		}
 		if (update.type === "tool_call" || update.type === "tool_call_update") {
+			bridge.logMonitor?.noteProgress();
 			const tool = mergeToolUpdate(bridge.tools.get(update.toolCallId), update);
 			bridge.tools.set(update.toolCallId, tool);
-			if (tool.status !== "completed" && tool.status !== "failed") return;
+			if (isRecord(tool.rawInput)) {
+				const notifySecs = tool.rawInput.NotificationTimeoutSeconds;
+				if (typeof notifySecs === "number" && Number.isFinite(notifySecs) && notifySecs > 0) {
+					bridge.watchdogStretchMs = Math.max(bridge.watchdogStretchMs, (notifySecs + 30) * 1_000);
+					armWatchdog(bridge);
+				}
+			}
+			const statusLower = tool.status?.trim().toLowerCase();
+			const isTerminal = statusLower !== undefined && TERMINAL_TOOL_STATUSES.has(statusLower);
+			if (!isTerminal) {
+				const workingLabel = tool.title?.trim() || tool.name?.trim();
+				if (workingLabel) options.onWorkingStatus?.(`Antigravity: ${workingLabel}`);
+				const progressListeners = bridge.toolProgressListeners.get(update.toolCallId);
+				if (progressListeners && progressListeners.size > 0) {
+					const rendered = renderToolUpdate(tool);
+					for (const notifyProgress of [...progressListeners]) notifyProgress(rendered);
+				}
+				return;
+			}
+			options.onWorkingStatus?.(undefined);
+			bridge.toolProgressListeners.delete(update.toolCallId);
 			const waiters = bridge.toolWaiters.get(update.toolCallId);
 			bridge.toolWaiters.delete(update.toolCallId);
 			for (const wake of waiters ?? []) wake(tool);
 			return;
 		}
 		if (update.type !== "agent_message_chunk" && update.type !== "agent_thought_chunk") return;
+		bridge.logMonitor?.noteProgress();
 		if (update.messageId) bridge.messageId = update.messageId;
 		if (!bridge.writer || bridge.writer.isSettled) {
 			bridge.bufferedUpdates.push(update);
@@ -503,12 +668,27 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 
 	const sendPrompt = (bridge: ActiveBridge, prompt: AcpPromptBlock[], steer: boolean): void => {
 		const generation = ++bridge.promptGeneration;
+		const guardedPrompt = guardPromptBlockSize(prompt);
 		armWatchdog(bridge);
+		const logFile = bridge.transport.logFile?.();
+		if (logFile && retryStormLimitMs > 0) {
+			bridge.logMonitor ??= new AgyLogMonitor({
+				logFile,
+				retryStormLimitMs,
+				onStorm: (event) => {
+					if (bridge.aborted || activeBridge !== bridge) return;
+					const seconds = Math.max(1, Math.round(event.elapsedMs / 1_000));
+					log(`retry storm detected (${event.attempts} attempts over ${seconds}s): ${event.detail}`);
+					failBridgeRateLimit(bridge, formatAgyError(event.detail));
+				},
+			});
+			bridge.logMonitor.start();
+		}
 		bridge.formController?.abort();
 		const formController = new AbortController();
 		bridge.formController = formController;
 		void bridge.transport
-			.prompt({ sessionId: bridge.sessionId, prompt, signal: bridge.promptController.signal, steer })
+			.prompt({ sessionId: bridge.sessionId, prompt: guardedPrompt, signal: bridge.promptController.signal, steer })
 			.then(
 				(result): PhaseEnd => {
 					log(`raw ACP usage sid=${bridge.sessionId}: ${JSON.stringify(result.usage ?? null)}`);
@@ -539,6 +719,8 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 		bridge.writer = null;
 		bridge.onRawUpdate = undefined;
 		message.usage.totalTokens = piTranscriptTokens(context, message);
+		if (bridge.appliedModelId) message.responseModel = bridge.appliedModelId;
+		if (bridge.appliedThoughtLevel) message.providerThinkingLevel = bridge.appliedThoughtLevel;
 
 		if (phase.kind === "parked") {
 			bridge.warningFilter.flush((kind, text) => writer.append(kind, text));
@@ -555,12 +737,21 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 		}
 
 		if (phase.kind === "aborted") {
+			if (bridge.stepCount <= 1) delete message.responseId;
 			clearBridge(bridge);
 			writer.fail("aborted", "Request was aborted");
 			return;
 		}
 		if (phase.kind === "error") {
 			const reason = errorMessage(phase.error);
+			if (bridge.stepCount <= 1) delete message.responseId;
+			if (/rate limit|quota exceeded|429|RESOURCE_EXHAUSTED/i.test(reason)) {
+				emitSyntheticResponse(bridge.streamOptions, bridge.model, 429, reason);
+			}
+			if (isSessionRetiringError(reason)) {
+				void sessions.retireBoundSession(bridge.sessionId).catch(() => {});
+				options.onSessionRetired?.(bridge.sessionId, reason);
+			}
 			clearBridge(bridge, { cancelReason: reason });
 			writer.fail("error", reason);
 			return;
@@ -571,12 +762,33 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 		const usage = result.turnUsage ?? bridge.latestUsageUpdate?.turnUsage ?? result.usage;
 		message.usage = normalizeTurnUsage(bridge.model, usage, bridge.latestUsageUpdate);
 		message.usage.totalTokens = piTranscriptTokens(context, message);
-		const terminalError = heldQuotaError ?? terminalAcpError(message, result) ?? blankAcpTurnError(message, result, bridge.stepCount);
-		const keepActivity = !terminalError && result.stopReason !== "cancelled" && result.stopReason !== "refusal";
+		const logErrorReport = bridge.logMonitor?.latestErrorReport();
+		const terminalError =
+			heldQuotaError ??
+			terminalAcpError(message, result) ??
+			blankAcpTurnError(message, result, bridge.stepCount);
+		const finalError =
+			terminalError && logErrorReport && /without visible output/i.test(terminalError)
+				? `${terminalError} (${logErrorReport})`
+				: terminalError;
+		const keepActivity = !finalError && result.stopReason !== "cancelled" && result.stopReason !== "refusal";
 		clearBridge(bridge, { keepActivity });
-		if (terminalError) {
-			writer.fail("error", terminalError);
+		if (finalError) {
+			if (bridge.stepCount <= 1) delete message.responseId;
+			if (/rate limit|quota exceeded|429|RESOURCE_EXHAUSTED/i.test(finalError)) {
+				emitSyntheticResponse(bridge.streamOptions, bridge.model, 429, finalError);
+			}
+			if (isSessionRetiringError(finalError)) {
+				void sessions.retireBoundSession(bridge.sessionId).catch(() => {});
+				options.onSessionRetired?.(bridge.sessionId, finalError);
+			}
+			writer.fail("error", finalError);
 			return;
+		}
+		if (result.stopReason === "cancelled" || result.stopReason === "refusal") {
+			if (bridge.stepCount <= 1) delete message.responseId;
+		} else {
+			emitSyntheticResponse(bridge.streamOptions, bridge.model, 200);
 		}
 		const messageId = result.messageId ?? bridge.messageId;
 		if (result.stopReason === "end_turn" && messageId) {
@@ -602,11 +814,12 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 		const tail = extractPostAssistantTail(context.messages);
 		const resultById = new Map((tail?.toolResults ?? []).map((result) => [result.toolCallId, result]));
 		if (
-			(bridge.awaitingResults.size === 0 && bridge.awaitingMcpResults.size === 0) ||
+			(bridge.awaitingResults.size === 0 && bridge.awaitingMcpResults.size === 0 && bridge.detachedMcpCalls.size === 0) ||
 			!tail ||
 			bridge.model.id !== model.id ||
 			![...bridge.awaitingResults.keys()].every((id) => resultById.has(id)) ||
-			![...bridge.awaitingMcpResults.keys()].every((id) => resultById.has(id))
+			![...bridge.awaitingMcpResults.keys()].every((id) => resultById.has(id)) ||
+			![...bridge.detachedMcpCalls.keys()].every((id) => resultById.has(id))
 		) {
 			abandonParkedTurn("Pi transcript changed before deciding on this tool call.");
 			return false;
@@ -614,6 +827,7 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 		message.responseId = `${SESSION_RESPONSE_PREFIX}${bridge.sessionId}`;
 		writer.ensureStarted();
 		bridge.writer = writer;
+		bridge.streamOptions = streamOptions;
 		bridge.onRawUpdate = rawListener(turn);
 		bridge.activityObserved = observeActivity(bridge.transport);
 		options.onActivitySession?.(bridge.sessionId);
@@ -632,10 +846,31 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 			const result = resultById.get(mcpCall.callId)!;
 			mcpCall.resolve({ content: result.content, isError: result.isError });
 		}
+		const detachedCalls = [...bridge.detachedMcpCalls.values()];
+		bridge.detachedMcpCalls.clear();
+		const followUpBlocks: AcpPromptBlock[] = [];
+		for (const detached of detachedCalls) {
+			const result = resultById.get(detached.callId)!;
+			const status = result.isError ? "error" : "ok";
+			const body = toolResultText(result) || (result.isError ? "Tool failed without output." : "Done.");
+			followUpBlocks.push({
+				type: "text",
+				text: `[Follow-up result for detached Pi tool '${detached.piName}' (${detached.callId}, status=${status})]:\n${body}`,
+			});
+		}
 		const steering = userMessagesToPromptBlocks(tail.steeringUsers, options);
-		if (steering.length > 0) {
-			log(`steering prompt sid=${bridge.sessionId}`);
-			sendPrompt(bridge, steering, true);
+		const outgoingPrompt = [...followUpBlocks, ...steering];
+		if (outgoingPrompt.length > 0) {
+			const rewritten = (await streamOptions?.onPayload?.({ sessionId: bridge.sessionId, prompt: outgoingPrompt }, model)) as
+				| { prompt?: AcpPromptBlock[] }
+				| undefined;
+			const finalOutgoing = rewritten?.prompt ?? outgoingPrompt;
+			const shouldSteer = bridge.terminalOutcome === null;
+			if (bridge.terminalOutcome?.kind === "done") {
+				bridge.terminalOutcome = null;
+			}
+			log(`${shouldSteer ? "steering" : "follow-up"} prompt sid=${bridge.sessionId}`);
+			sendPrompt(bridge, finalOutgoing, shouldSteer);
 		}
 		flushBufferedUpdates(bridge);
 		armWatchdog(bridge);
@@ -644,7 +879,13 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 		return true;
 	};
 
-	const startTurn = async (turn: Turn, transport: AcpTransport, sessionId: string, prompt: AcpPromptBlock[]): Promise<void> => {
+	const startTurn = async (
+		turn: Turn,
+		transport: AcpTransport,
+		sessionId: string,
+		prompt: AcpPromptBlock[],
+		meta?: { appliedModelId?: string; appliedThoughtLevel?: string },
+	): Promise<void> => {
 		const { writer, message, context, model, streamOptions } = turn;
 		message.responseId = `${SESSION_RESPONSE_PREFIX}${sessionId}`;
 		writer.ensureStarted();
@@ -653,9 +894,12 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 			transport,
 			sessionId,
 			model,
+			appliedModelId: meta?.appliedModelId,
+			appliedThoughtLevel: meta?.appliedThoughtLevel,
 			promptController: new AbortController(),
 			promptGeneration: 0,
 			writer,
+			streamOptions,
 			onRawUpdate: rawListener(turn),
 			detachSignal: null,
 			bufferedUpdates: [],
@@ -663,8 +907,11 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 			awaitingResults: new Map(),
 			pendingMcpParks: [],
 			awaitingMcpResults: new Map(),
+			detachedMcpCalls: new Map(),
 			parkBatchTimer: null,
 			watchdogTimer: null,
+			watchdogStretchMs: 0,
+			logMonitor: null,
 			activePermissions: 0,
 			activeElicitations: 0,
 			phaseResolve: null,
@@ -675,6 +922,7 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 			activityObserved: observeActivity(transport),
 			tools: new Map(),
 			toolWaiters: new Map(),
+			toolProgressListeners: new Map(),
 			warningFilter: new WarningLineFilter(),
 		};
 		activeBridge = bridge;
@@ -684,6 +932,7 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 			bridge.onRawUpdate?.(raw);
 			routeUpdate(bridge, update);
 			if (!bridge.activityObserved && !sessions.isTemporary(sessionId)) {
+				options.onTraceUpdate?.(sessionId, raw);
 				options.onActivityUpdate?.(sessionId, raw);
 				forwardSessionTitle(sessionId, update);
 			}
@@ -695,19 +944,44 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 		settlePhase(bridge, phase, writer, message, context);
 	};
 
-	const runApprovedTool = async (toolCallId: string, signal: AbortSignal | undefined): Promise<ApprovedToolResult> => {
+	const runApprovedTool = async (
+		toolCallId: string,
+		signal: AbortSignal | undefined,
+		onUpdate?: (partial: ApprovedToolResult) => void,
+	): Promise<ApprovedToolResult> => {
 		const bridge = activeBridge;
 		const park = bridge?.awaitingResults.get(toolCallId);
 		if (!bridge || !park || park.answered) {
 			return { text: "Agy is no longer waiting for this tool call.", isError: true };
 		}
+		if (signal?.aborted) {
+			park.answer(deny("Aborted before Agy ran this tool call."));
+			return { text: "Aborted while Agy ran this tool call.", isError: true };
+		}
 		park.answer({ decision: "auto_approve" });
-		if (park.subagent) return { text: "Approved. Pi cannot see the output of Agy subagent tool calls.", isError: false };
+		// Subagents on agy <1.5.22 don't send rootConversationId / PostToolUse; preserve immediate return there.
+		if (park.subagent && !park.call.rootConversationId) {
+			return { text: "Approved. Pi cannot see the output of Agy subagent tool calls.", isError: false };
+		}
 		const tool = bridge.tools.get(toolCallId);
-		if (tool?.status === "completed" || tool?.status === "failed") return renderToolUpdate(tool);
+		const statusLower = tool?.status?.trim().toLowerCase();
+		if (statusLower && TERMINAL_TOOL_STATUSES.has(statusLower)) return renderToolUpdate(tool);
+		if (onUpdate && tool) onUpdate(renderToolUpdate(tool));
+		if (onUpdate) {
+			let set = bridge.toolProgressListeners.get(toolCallId);
+			if (!set) {
+				set = new Set();
+				bridge.toolProgressListeners.set(toolCallId, set);
+			}
+			set.add(onUpdate);
+		}
 		const update = await new Promise<ToolUpdate | undefined>((resolvePromise) => {
 			const waiters = bridge.toolWaiters.get(toolCallId) ?? [];
 			const onAbort = () => resolvePromise(undefined);
+			if (signal?.aborted) {
+				resolvePromise(undefined);
+				return;
+			}
 			signal?.addEventListener("abort", onAbort, { once: true });
 			waiters.push((value) => {
 				signal?.removeEventListener("abort", onAbort);
@@ -715,8 +989,27 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 			});
 			bridge.toolWaiters.set(toolCallId, waiters);
 		});
+		if (onUpdate) {
+			const set = bridge.toolProgressListeners.get(toolCallId);
+			set?.delete(onUpdate);
+			if (set && set.size === 0) bridge.toolProgressListeners.delete(toolCallId);
+		}
 		if (signal?.aborted) return { text: "Aborted while Agy ran this tool call.", isError: true };
+		if (update?.status?.trim().toLowerCase() === "cancelled" || update?.status?.trim().toLowerCase() === "canceled") {
+			return { text: "Antigravity cancelled this tool call.", isError: true };
+		}
 		return renderToolUpdate(update);
+	};
+
+	const steerActiveTurn = async (prompt: AcpPromptBlock[]): Promise<boolean> => {
+		const bridge = activeBridge;
+		if (!bridge || bridge.aborted || prompt.length === 0) return false;
+		if (bridge.pendingParks.length > 0 || bridge.awaitingResults.size > 0) return false;
+		if (bridge.pendingMcpParks.length > 0 || bridge.awaitingMcpResults.size > 0) return false;
+		if (bridge.activePermissions > 0 || bridge.activeElicitations > 0) return false;
+		log(`mid-turn steer sid=${bridge.sessionId} blocks=${prompt.length}`);
+		sendPrompt(bridge, prompt, true);
+		return true;
 	};
 
 	return {
@@ -727,6 +1020,7 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 		ensureMcpServers,
 		resumeParkedTurn,
 		startTurn,
+		steerActiveTurn,
 		abandonParkedTurn,
 		runApprovedTool,
 		async dispose(): Promise<void> {

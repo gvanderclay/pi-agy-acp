@@ -19,9 +19,11 @@ const DEFAULT_IDLE_RELEASE_MINUTES = 30;
 const DEFAULT_MCP_PRE_DETACH_MS = 0;
 const DEFAULT_MCP_PROGRESS_INTERVAL_MS = 15_000;
 const DEFAULT_WATCHDOG_IDLE_MS = 180_000;
+const DEFAULT_RETRY_STORM_LIMIT_MS = 60_000;
 const MCP_PRE_DETACH_RANGE = [5_000, 175_000] as const;
 const MCP_PROGRESS_INTERVAL_RANGE = [1_000, 60_000] as const;
 const WATCHDOG_IDLE_RANGE = [10_000, 3_600_000] as const;
+const RETRY_STORM_RANGE = [10_000, 300_000] as const;
 const CONTEXT_WINDOW_RANGE = [65_537, 1_048_576] as const;
 
 export type AgyPermissionsMode = "pi" | "agy";
@@ -54,6 +56,14 @@ export interface AgyNativeConfig {
 	contextWindow?: number;
 	/** Forward Pi slash commands to Agy. */
 	forwardSlashCommands: boolean;
+	/** Auto-name unnamed Pi sessions from ACP `session_info_update.title` (default true). */
+	syncSessionTitle: boolean;
+	/** Additional directories passed to `agy acp --add-dir` (from trusted global config only). */
+	additionalDirs: string[];
+	/** Milliseconds of sustained silent 429/5xx retries in Agy's log before failing fast; 0 disables. */
+	retryStormLimitMs: number;
+	/** Warn if Antigravity `useG1Credits` is enabled in `antigravity-cli/settings.json` (default true). */
+	warnOnCredits: boolean;
 }
 
 export function defaultConfig(): AgyNativeConfig {
@@ -68,6 +78,10 @@ export function defaultConfig(): AgyNativeConfig {
 		mcpProgressIntervalMs: DEFAULT_MCP_PROGRESS_INTERVAL_MS,
 		watchdogIdleMs: DEFAULT_WATCHDOG_IDLE_MS,
 		forwardSlashCommands: false,
+		syncSessionTitle: true,
+		additionalDirs: [],
+		retryStormLimitMs: DEFAULT_RETRY_STORM_LIMIT_MS,
+		warnOnCredits: true,
 	};
 }
 
@@ -98,6 +112,12 @@ function watchdogIdleMsValue(value: unknown): number {
 	if (typeof value !== "number" || !Number.isFinite(value)) return DEFAULT_WATCHDOG_IDLE_MS;
 	if (value <= 0) return 0;
 	return Math.min(WATCHDOG_IDLE_RANGE[1], Math.max(WATCHDOG_IDLE_RANGE[0], Math.round(value)));
+}
+
+function retryStormLimitMsValue(value: unknown): number {
+	if (typeof value !== "number" || !Number.isFinite(value)) return DEFAULT_RETRY_STORM_LIMIT_MS;
+	if (value <= 0) return 0;
+	return Math.min(RETRY_STORM_RANGE[1], Math.max(RETRY_STORM_RANGE[0], Math.round(value)));
 }
 
 function agyModeValue(value: unknown, configPath: string, warn: (message: string) => void): AgyMode | undefined {
@@ -173,6 +193,10 @@ export function loadAgyNativeConfig(
 			watchdogIdleMs: watchdogIdleMsValue(parsed.watchdogIdleMs),
 			...(contextWindow !== undefined ? { contextWindow } : {}),
 			forwardSlashCommands: typeof parsed.forwardSlashCommands === "boolean" ? parsed.forwardSlashCommands : false,
+			syncSessionTitle: typeof parsed.syncSessionTitle === "boolean" ? parsed.syncSessionTitle : true,
+			additionalDirs: stringList(parsed.additionalDirs) ?? [],
+			retryStormLimitMs: retryStormLimitMsValue(parsed.retryStormLimitMs),
+			warnOnCredits: typeof parsed.warnOnCredits === "boolean" ? parsed.warnOnCredits : true,
 		};
 	} catch (error) {
 		warn(`Failed to parse ${configPath}: ${error instanceof Error ? error.message : String(error)}`);

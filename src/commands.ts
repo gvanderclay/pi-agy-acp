@@ -3,26 +3,57 @@
  * Diagnostics never send a model prompt; login is only printed, never run.
  */
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { accessSync, constants as fsConstants, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { ExecOptions, ExecResult, ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import { isRecord, type AcpAgentInfo, type AcpSessionSummary } from "./acp-wire.ts";
+import {
+	isRecord,
+	type AcpAgentInfo,
+	type AcpAvailableCommand,
+	type AcpSessionSummary,
+	type AcpTierInfo,
+} from "./acp-wire.ts";
 import { isReservedPiTool, type AgyMode, type AgyNativeConfig } from "./config.ts";
-import { LOADED_SESSION_ENTRY_TYPE, LOADED_SESSION_MARK_TIMESTAMP } from "./session-manager.ts";
+import { detectWorkspaceAgyConfig, inspectAgyCreditsSetting } from "./log-monitor.ts";
+import { replayUpdatesToPiMessages } from "./permissions-ui.ts";
+import {
+	LOADED_SESSION_ENTRY_TYPE,
+	LOADED_SESSION_MARK_TIMESTAMP,
+	type LoadedSessionReplay,
+} from "./session-manager.ts";
 
 export const AGY_COMMAND_MODES: readonly AgyMode[] = ["default", "accept-edits", "auto", "plan"];
 
 export interface AgyCommandHandle {
-	getSessionStatus(): { sessionId?: string; mode?: string; configuredMode?: AgyMode; binaryUpdated?: boolean };
+	getSessionStatus(): {
+		sessionId?: string;
+		mode?: string;
+		configuredMode?: AgyMode;
+		binaryUpdated?: boolean;
+		tier?: AcpTierInfo;
+	};
 	setMode(mode: AgyMode, signal?: AbortSignal, persist?: boolean): Promise<{ sessionId?: string; mode: string }>;
+	setDefaultMode?(mode: AgyMode): void;
 	restart?(): Promise<void>;
 	listSessions(options: { cwd: string; signal?: AbortSignal }): Promise<AcpSessionSummary[]>;
-	loadSession(sessionId: string, options: { cwd: string; signal?: AbortSignal }): Promise<{ sessionId: string; mode?: string }>;
+	loadSession(sessionId: string, options: { cwd: string; signal?: AbortSignal }): Promise<LoadedSessionReplay>;
 	probeAgentInfo(signal?: AbortSignal): Promise<AcpAgentInfo>;
 	probeAuth(signal?: AbortSignal): Promise<void>;
 	queryUsage?(signal?: AbortSignal): Promise<{ text: string; sessionId?: string } | undefined>;
+	availableCommands?(signal?: AbortSignal): Promise<readonly AcpAvailableCommand[]>;
+	runAgyCommand?(commandText: string, signal?: AbortSignal): Promise<{ text: string; sessionId: string }>;
+	askBtw?(question: string, signal?: AbortSignal): Promise<{ text: string; sourceSessionId: string }>;
+	logout?(signal?: AbortSignal): Promise<void>;
 	probeMcpServers(): Promise<{ configured: boolean; tools: string[]; ok: boolean; detail?: string }>;
 	isTurnActive(): boolean;
+}
+
+export interface AgyUsageEvent {
+	source: "acp" | "cli";
+	text: string;
+	sessionId?: string;
+	report?: ParsedUsageReport;
+	updatedAt: number;
 }
 
 export interface AgyCommandDeps {
@@ -37,6 +68,7 @@ export interface AgyCommandDeps {
 	handle: AgyCommandHandle;
 	getProjectedMcpTools: () => string[];
 	appendEntry: (customType: string, data?: unknown) => void;
+	onUsageReport?: (event: AgyUsageEvent) => void;
 	isDebugEnabled?: () => boolean;
 }
 
@@ -208,7 +240,9 @@ function formatBucket(bucket: ParsedUsageBucket): string {
 	let status: string;
 	if (bucket.remainingFraction !== undefined) {
 		const filled = Math.round(bucket.remainingFraction * 20);
-		status = `[${"#".repeat(filled)}${"-".repeat(20 - filled)}] ${Math.round(bucket.remainingFraction * 100)}%`;
+		const pct = bucket.remainingFraction * 100;
+		const pctText = pct > 0 && pct < 1 ? pct.toFixed(3).replace(/0+$/, "").replace(/\.$/, "") : String(Math.round(pct));
+		status = `[${"#".repeat(filled)}${"-".repeat(20 - filled)}] ${pctText}%`;
 	} else if (bucket.remainingAmount !== undefined) {
 		status = `${bucket.remainingAmount} remaining`;
 	} else {
@@ -272,6 +306,21 @@ function inspectGateHook(geminiDir: string, cacheDir: string): { ok: boolean; de
 	if (!existsSync(scriptPath)) {
 		return { ok: false, detail: `hook entry exists but ${scriptPath} is missing` };
 	}
+	const entry = parsed["pi-gate"];
+	const pre = Array.isArray(entry.PreToolUse) ? entry.PreToolUse[0] : undefined;
+	const firstHook = isRecord(pre) && Array.isArray(pre.hooks) ? pre.hooks[0] : undefined;
+	const cmd = isRecord(firstHook) && typeof firstHook.command === "string" ? firstHook.command : undefined;
+	const nodeMatch = cmd ? /^'([^']+)'/.exec(cmd) : undefined;
+	if (nodeMatch?.[1]) {
+		try {
+			accessSync(nodeMatch[1], fsConstants.X_OK);
+		} catch {
+			return {
+				ok: false,
+				detail: `pi-gate node binary '${nodeMatch[1]}' is missing or not executable (will refresh on next Agy session)`,
+			};
+		}
+	}
 	return { ok: true, detail: `configured in ${hooksPath}` };
 }
 
@@ -294,14 +343,19 @@ async function runStatus(ctx: ExtensionCommandContext, deps: AgyCommandDeps): Pr
 	const version = await readVersion(deps, binary);
 	const status = deps.handle.getSessionStatus();
 	const projected = deps.getProjectedMcpTools();
+	const credits = inspectAgyCreditsSetting(deps.geminiDir);
+	const tierLabel = status.tier?.name ?? status.tier?.id;
 	const lines = [
 		`Antigravity CLI: ${binary ?? "not found (install agy or set PI_AGY_ACP_BIN)"}${version ? ` (version ${version})` : ""}`,
+		...(tierLabel ? [`Account tier: ${tierLabel}`] : []),
 		`Permissions: ${deps.config.permissions === "agy" ? "agy (Agy's native permission engine)" : "pi (Agy tool calls routed through Pi's pi-gate)"}`,
 		`ACP mode: ${status.mode ?? "default (not configured)"}${status.configuredMode ? ` (default: ${status.configuredMode})` : ""}`,
 		`ACP session: ${status.sessionId ?? "none"}`,
 		`Sandbox: ${deps.config.sandbox ? "on" : "off"}`,
+		...(deps.config.additionalDirs.length > 0 ? [`Additional dirs (--add-dir): ${deps.config.additionalDirs.join(", ")}`] : []),
 		`Projected MCP tools: ${projected.length > 0 ? projected.join(", ") : "none"}`,
 		`sideRequestModel: ${deps.config.sideRequestModel ?? "not configured (side requests refused)"}`,
+		...(credits.enabled ? [`AI credits (useG1Credits): ENABLED in ${credits.settingsPath} (paid credits may be spent on quota exhaustion)`] : []),
 		...(status.binaryUpdated ? ["Worker notice: agy binary was updated on disk; run /agy restart when ready."] : []),
 	];
 	notify(ctx, lines.join("\n"));
@@ -383,7 +437,22 @@ async function runDoctor(ctx: ExtensionCommandContext, deps: AgyCommandDeps): Pr
 	for (const warning of deps.configWarnings ?? []) {
 		add("warn", `Config: ${warning}`);
 	}
-	if (deps.handle.getSessionStatus().binaryUpdated) {
+	const status = deps.handle.getSessionStatus();
+	if (status.tier?.name || status.tier?.id) {
+		add("info", `Account tier: ${status.tier.name ?? status.tier.id}`);
+	}
+	const credits = inspectAgyCreditsSetting(deps.geminiDir);
+	if (credits.enabled) {
+		add("warn", `AI credits: useG1Credits is enabled in ${credits.settingsPath} (quota exhaustion may spend paid credits)`);
+	}
+	const repoConfigs = detectWorkspaceAgyConfig(ctx.cwd);
+	if (repoConfigs.length > 0) {
+		add(
+			"warn",
+			`Workspace config: ${repoConfigs.join(", ")} found in cwd — agy acp loads repo .agents/ hooks/MCP without a trust prompt`,
+		);
+	}
+	if (status.binaryUpdated) {
 		add("warn", "Worker: agy binary was updated on disk; run /agy restart when ready.");
 	}
 	const debugEnabled = deps.isDebugEnabled?.() ?? process.env.PI_AGY_ACP_DEBUG === "1";
@@ -397,6 +466,12 @@ async function runUsage(ctx: ExtensionCommandContext, deps: AgyCommandDeps): Pro
 		try {
 			const acpUsage = await deps.handle.queryUsage(ctx.signal);
 			if (acpUsage?.text) {
+				deps.onUsageReport?.({
+					source: "acp",
+					text: acpUsage.text,
+					sessionId: acpUsage.sessionId,
+					updatedAt: Date.now(),
+				});
 				const scope = acpUsage.sessionId ? `Pi's ACP profile, session ${acpUsage.sessionId}` : "Pi's ACP profile";
 				notify(ctx, `Antigravity quota (${scope}):\n${acpUsage.text}`);
 				return;
@@ -427,7 +502,15 @@ async function runUsage(ctx: ExtensionCommandContext, deps: AgyCommandDeps): Pro
 		return;
 	}
 	try {
-		report(formatUsageReport(parseUsageJson(result.stdout)));
+		const parsed = parseUsageJson(result.stdout);
+		const formatted = formatUsageReport(parsed);
+		deps.onUsageReport?.({
+			source: "cli",
+			text: formatted,
+			report: parsed,
+			updatedAt: Date.now(),
+		});
+		report(formatted);
 	} catch (error) {
 		report(errorText(error), "error");
 	}
@@ -456,7 +539,7 @@ async function runMode(ctx: ExtensionCommandContext, deps: AgyCommandDeps, rest:
 	const mode = requested as AgyMode;
 	let changed: { sessionId?: string; mode: string };
 	try {
-		changed = await deps.handle.setMode(mode, ctx.signal, saveDefault);
+		changed = await deps.handle.setMode(mode, ctx.signal, saveDefault && !deps.handle.setDefaultMode);
 	} catch (error) {
 		notify(ctx, `Failed to set Agy mode: ${errorText(error)}`, "error");
 		return;
@@ -470,7 +553,6 @@ async function runMode(ctx: ExtensionCommandContext, deps: AgyCommandDeps, rest:
 		);
 		return;
 	}
-	deps.config.agyMode = mode;
 	try {
 		persistAgyMode(deps.configPath, mode);
 	} catch (error) {
@@ -481,6 +563,8 @@ async function runMode(ctx: ExtensionCommandContext, deps: AgyCommandDeps, rest:
 		);
 		return;
 	}
+	deps.config.agyMode = mode;
+	deps.handle.setDefaultMode?.(mode);
 	notify(
 		ctx,
 		changed.sessionId
@@ -539,13 +623,37 @@ async function runSessions(ctx: ExtensionCommandContext, deps: AgyCommandDeps): 
 	}
 	try {
 		const loaded = await deps.handle.loadSession(selected.sessionId, { cwd: ctx.cwd, signal: ctx.signal });
-		deps.appendEntry(LOADED_SESSION_ENTRY_TYPE, {
-			acpSessionId: loaded.sessionId,
-			timestamp: LOADED_SESSION_MARK_TIMESTAMP,
-		});
+		const replayMessages = loaded.replayUpdates?.length
+			? replayUpdatesToPiMessages(loaded.sessionId, loaded.replayUpdates, ctx.model?.id)
+			: [];
+		if (replayMessages.length > 0 && typeof ctx.newSession === "function") {
+			const created = await ctx.newSession({
+				setup: async (sessionManager) => {
+					const title = loaded.title ?? selected.title?.trim();
+					if (title) sessionManager.appendSessionInfo(title);
+					sessionManager.appendCustomEntry(LOADED_SESSION_ENTRY_TYPE, {
+						acpSessionId: loaded.sessionId,
+						timestamp: LOADED_SESSION_MARK_TIMESTAMP,
+					});
+					for (const message of replayMessages) {
+						sessionManager.appendMessage(message);
+					}
+				},
+			});
+			if (created.cancelled) {
+				notify(ctx, "Session load was cancelled.", "warning");
+				return;
+			}
+		} else {
+			deps.appendEntry(LOADED_SESSION_ENTRY_TYPE, {
+				acpSessionId: loaded.sessionId,
+				timestamp: LOADED_SESSION_MARK_TIMESTAMP,
+			});
+		}
+		const replayNote = replayMessages.length > 0 ? ` (${replayMessages.length} replayed messages)` : "";
 		notify(
 			ctx,
-			`Loaded Antigravity session ${loaded.sessionId}${loaded.mode ? ` (mode ${loaded.mode})` : ""}. Your next prompt will continue it.`,
+			`Loaded Antigravity session ${loaded.sessionId}${loaded.mode ? ` (mode ${loaded.mode})` : ""}${replayNote}. Your next prompt will continue it.`,
 		);
 	} catch (error) {
 		notify(ctx, `Could not load Antigravity session ${selected.sessionId}: ${errorText(error)}`, "error");
@@ -569,6 +677,100 @@ async function runRestart(ctx: ExtensionCommandContext, deps: AgyCommandDeps): P
 	}
 }
 
+async function runCommands(ctx: ExtensionCommandContext, deps: AgyCommandDeps): Promise<void> {
+	if (!deps.handle.availableCommands) {
+		notify(ctx, "Antigravity command discovery is unavailable.", "error");
+		return;
+	}
+	try {
+		const commands = await deps.handle.availableCommands(ctx.signal);
+		if (commands.length === 0) {
+			notify(ctx, "Antigravity did not advertise any slash commands for this session.");
+			return;
+		}
+		const lines = [
+			`Antigravity advertised commands (${commands.length}):`,
+			...commands.map((cmd) => `  /${cmd.name}${cmd.description ? ` — ${cmd.description}` : ""}`),
+			"Run any advertised command on the active session with: /agy run /<command> [args]",
+		];
+		notify(ctx, lines.join("\n"));
+	} catch (error) {
+		notify(ctx, `Could not list Antigravity commands: ${errorText(error)}`, "error");
+	}
+}
+
+async function runAgySlashCommand(ctx: ExtensionCommandContext, deps: AgyCommandDeps, rest: string[]): Promise<void> {
+	const raw = rest.join(" ").trim();
+	if (!raw) {
+		notify(ctx, "Usage: /agy run /<command> [args]. Run /agy commands to list advertised commands.", "error");
+		return;
+	}
+	if (!canMutate(ctx, deps)) {
+		notify(ctx, "Cannot run an Antigravity command while a turn is active or messages are pending.", "error");
+		return;
+	}
+	if (!deps.handle.runAgyCommand) {
+		notify(ctx, "Running Antigravity slash commands is unavailable.", "error");
+		return;
+	}
+	try {
+		const result = await deps.handle.runAgyCommand(raw, ctx.signal);
+		notify(ctx, result.text || `Executed ${raw.startsWith("/") ? raw : `/${raw}`} on session ${result.sessionId}.`);
+	} catch (error) {
+		notify(ctx, `Antigravity command failed: ${errorText(error)}`, "error");
+	}
+}
+
+async function runBtw(ctx: ExtensionCommandContext, deps: AgyCommandDeps, rest: string[]): Promise<void> {
+	const question = rest.join(" ").trim();
+	if (!question) {
+		notify(ctx, "Usage: /agy btw <question> (asks in a throwaway session/fork without touching main history or cache).", "error");
+		return;
+	}
+	if (!deps.handle.askBtw) {
+		notify(ctx, "/agy btw is unavailable.", "error");
+		return;
+	}
+	try {
+		const answer = await deps.handle.askBtw(question, ctx.signal);
+		notify(ctx, `Antigravity (side fork of ${answer.sourceSessionId}):\n${answer.text}`);
+	} catch (error) {
+		notify(ctx, `/agy btw failed: ${errorText(error)}`, "error");
+	}
+}
+
+function runCredits(ctx: ExtensionCommandContext, deps: AgyCommandDeps): void {
+	const credits = inspectAgyCreditsSetting(deps.geminiDir);
+	if (!credits.configured) {
+		notify(ctx, `AI credits (useG1Credits): off / not configured (${credits.settingsPath}).`);
+		return;
+	}
+	notify(
+		ctx,
+		credits.enabled
+			? `AI credits (useG1Credits): ENABLED in ${credits.settingsPath}. Quota exhaustion may automatically spend paid Google AI credits.`
+			: `AI credits (useG1Credits): disabled in ${credits.settingsPath}.`,
+		credits.enabled ? "warning" : "info",
+	);
+}
+
+async function runLogout(ctx: ExtensionCommandContext, deps: AgyCommandDeps): Promise<void> {
+	if (!canMutate(ctx, deps)) {
+		notify(ctx, "Cannot log out while a turn is active or messages are pending.", "error");
+		return;
+	}
+	if (!deps.handle.logout) {
+		notify(ctx, "ACP auth/logout is unavailable.", "error");
+		return;
+	}
+	try {
+		await deps.handle.logout(ctx.signal);
+		notify(ctx, `Signed out of Pi's Antigravity profile (${deps.geminiDir}) and disposed the worker.`);
+	} catch (error) {
+		notify(ctx, `Antigravity logout failed: ${errorText(error)}`, "error");
+	}
+}
+
 function runLogin(ctx: ExtensionCommandContext, deps: AgyCommandDeps): void {
 	const binary = deps.resolveBinary();
 	notify(
@@ -578,25 +780,35 @@ function runLogin(ctx: ExtensionCommandContext, deps: AgyCommandDeps): void {
 }
 
 const AGY_SUBCOMMANDS = [
-	{ name: "status", description: "Show binary, permissions, mode, session, sandbox, MCP tools, sideRequestModel" },
-	{ name: "doctor", description: "Zero-token health check (binary, ACP initialize, auth, hook, MCP, config)" },
+	{ name: "status", description: "Show binary, tier, permissions, mode, session, sandbox, MCP tools, sideRequestModel" },
+	{ name: "doctor", description: "Zero-token health check (binary, ACP initialize, auth, hook, MCP, credits, config)" },
 	{ name: "usage", description: "Show session usage and quota for Pi's ACP profile" },
 	{ name: "mode", description: `Switch Agy mode [${AGY_COMMAND_MODES.join("|")}] [--save]` },
-	{ name: "sessions", description: "List and load Agy sessions for this cwd" },
+	{ name: "sessions", description: "List and load Agy sessions for this cwd (with visual replay)" },
+	{ name: "commands", description: "List native Antigravity slash commands advertised via ACP" },
+	{ name: "run", description: "Run an advertised native Antigravity slash command (/agy run /<cmd>)" },
+	{ name: "btw", description: "Ask a side question in a throwaway session/fork without altering history" },
+	{ name: "credits", description: "Inspect useG1Credits setting for Pi's Antigravity profile" },
 	{ name: "restart", description: "Dispose the warm Antigravity worker so the next turn starts fresh" },
 	{ name: "login", description: "Show the isolated ACP profile sign-in command without running it" },
+	{ name: "logout", description: "Sign out of Pi's isolated Antigravity profile via ACP auth/logout" },
 	{ name: "help", description: "Show /agy command help" },
 ] as const;
 
 const COMMAND_HELP = [
 	"Usage: /agy <command>",
-	"  status                         Show binary, permissions, mode, session, sandbox, MCP tools, sideRequestModel",
-	"  doctor                         Zero-token health check (binary, ACP initialize, auth, hook, MCP, ToS config)",
+	"  status                         Show binary, tier, permissions, mode, session, sandbox, MCP tools, sideRequestModel",
+	"  doctor                         Zero-token health check (binary, ACP initialize, auth, hook, MCP, credits, ToS config)",
 	"  usage                          Show session usage and quota for Pi's ACP profile (falls back to default CLI account)",
 	`  mode [${AGY_COMMAND_MODES.join("|")}] [--save]  Switch Agy mode for this session (or --save as default)`,
 	"  sessions                       List Agy sessions for this cwd; load one interactively into an empty Pi branch",
+	"  commands                       List native Antigravity slash commands advertised over ACP",
+	"  run /<cmd> [args]              Execute an advertised Antigravity slash command on the active session",
+	"  btw <question>                 Ask a side question in a throwaway session/fork without touching main history",
+	"  credits                        Check whether useG1Credits is enabled for Pi's Antigravity profile",
 	"  restart                        Dispose the warm Antigravity worker so the next turn starts fresh",
 	"  login                          Show the isolated ACP profile sign-in command without running it",
+	"  logout                         Sign out of Pi's isolated Antigravity profile via ACP auth/logout",
 ].join("\n");
 
 export function getAgyArgumentCompletions(argumentPrefix: string): Array<{ value: string; label: string; description?: string }> | null {
@@ -660,11 +872,26 @@ export async function handleAgyCommand(
 		case "sessions":
 			await runSessions(ctx, deps);
 			return;
+		case "commands":
+			await runCommands(ctx, deps);
+			return;
+		case "run":
+			await runAgySlashCommand(ctx, deps, rest);
+			return;
+		case "btw":
+			await runBtw(ctx, deps, rest);
+			return;
+		case "credits":
+			runCredits(ctx, deps);
+			return;
 		case "restart":
 			await runRestart(ctx, deps);
 			return;
 		case "login":
 			runLogin(ctx, deps);
+			return;
+		case "logout":
+			await runLogout(ctx, deps);
 			return;
 		default:
 			notify(ctx, `Unknown /agy command "${subcommand}".\n${COMMAND_HELP}`, "error");
@@ -676,7 +903,7 @@ export function registerAgyCommands(
 	deps: AgyCommandDeps,
 ): void {
 	pi.registerCommand("agy", {
-		description: "Antigravity: status, doctor, usage, mode, sessions, restart, login",
+		description: "Antigravity: status, doctor, usage, mode, sessions, commands, run, btw, credits, restart, login, logout",
 		getArgumentCompletions: getAgyArgumentCompletions,
 		handler: async (args, ctx) => {
 			await handleAgyCommand(args, ctx, deps);

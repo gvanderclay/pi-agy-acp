@@ -1,3 +1,5 @@
+import { closeSync, mkdirSync, openSync, statSync, unlinkSync } from "node:fs";
+import { dirname } from "node:path";
 import {
 	calculateCost,
 	type Api,
@@ -15,6 +17,15 @@ export const AGY_PROVIDER_ID = "agy-native";
 export const AGY_API = "agy-native";
 
 const EFFORT_LEVELS = ["none", "low", "medium", "high", "xhigh", "max"] as const;
+const EFFORT_DESCENDING = ["max", "xhigh", "high", "medium", "low", "none"] as const;
+const EFFORT_ASCENDING = ["none", "low", "medium", "high", "xhigh", "max"] as const;
+const MODEL_CACHE_TTL_MS = 15 * 60_000;
+const AGY_INPUT_LIMITS = {
+	maxRequestBytes: 185_000,
+	images: {
+		resize: { maxWidth: 1568, maxHeight: 1568, maxBytes: 4 * 1024 * 1024 },
+	},
+} as const;
 
 function defaultContextWindow(modelId: string): number {
 	const lowered = modelId.toLowerCase();
@@ -37,7 +48,12 @@ function buildThinkingLevelMap(supported: ReadonlySet<string>): ThinkingLevelMap
 	};
 }
 
-function inferSupportedEfforts(baseId: string, variants: readonly AcpChoice[], defaultSelect?: AcpChoice[]): Set<string> {
+function inferSupportedEfforts(
+	baseId: string,
+	variants: readonly AcpChoice[],
+	defaultSelect?: AcpChoice[],
+	activeModelId?: string,
+): Set<string> {
 	const found = new Set<string>();
 	const prefix = `${baseId}-`;
 	for (const variant of variants) {
@@ -51,7 +67,9 @@ function inferSupportedEfforts(baseId: string, variants: readonly AcpChoice[], d
 	// If the model appears verbatim as a variant with no effort suffix (e.g. `gpt-oss-120b-medium`,
 	// `gemini-pro-orchestrator`), it does not support configurable thought_level.
 	if (variants.some((v) => v.value === baseId)) return found;
-	// Fallback when no flattened variants list was returned: use session thought_level choices.
+	// Fallback when no flattened variants list was returned: apply session thought_level choices
+	// only to the active model (or all models if no current model was reported).
+	if (activeModelId && baseId !== activeModelId) return found;
 	for (const choice of defaultSelect ?? []) {
 		const lower = choice.value.toLowerCase();
 		if ((EFFORT_LEVELS as readonly string[]).includes(lower)) found.add(lower);
@@ -74,6 +92,7 @@ function toPiModel(
 		reasoning: thinkingMap !== undefined,
 		...(thinkingMap ? { thinkingLevelMap: thinkingMap } : {}),
 		input: ["text", "image"],
+		inputLimits: AGY_INPUT_LIMITS,
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		contextWindow: contextWindow ?? defaultContextWindow(id),
 		maxTokens: 65_536,
@@ -85,8 +104,9 @@ export function modelsFromSessionConfig(config: AcpSessionConfig, contextWindow?
 	const choices = config.model?.choices ?? [];
 	const variants = config.availableModelVariants;
 	const defaultThoughtChoices = config.thoughtLevel?.choices;
+	const activeModelId = config.model?.currentValue;
 	return choices.map((choice) => {
-		const supported = inferSupportedEfforts(choice.value, variants, defaultThoughtChoices);
+		const supported = inferSupportedEfforts(choice.value, variants, defaultThoughtChoices, activeModelId);
 		const thinkingMap = buildThinkingLevelMap(supported);
 		return toPiModel(choice.value, choice.name, thinkingMap, contextWindow);
 	});
@@ -104,11 +124,49 @@ export const BASELINE_MODELS: readonly Model<typeof AGY_API>[] = [
 	toPiModel("claude-sonnet-5-5", "Claude Sonnet 5.5", STANDARD_THINKING),
 ];
 
+const PROBE_LOCK_STALE_MS = 30_000;
+
+function acquireProbeLock(lockPath: string | undefined): (() => void) | undefined {
+	if (!lockPath) return () => {};
+	const tryCreate = (): boolean => {
+		try {
+			mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
+			const fd = openSync(lockPath, "wx", 0o600);
+			closeSync(fd);
+			return true;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "EEXIST") return true;
+			return false;
+		}
+	};
+	if (!tryCreate()) {
+		try {
+			const ageMs = Date.now() - statSync(lockPath).mtimeMs;
+			if (ageMs > PROBE_LOCK_STALE_MS) {
+				unlinkSync(lockPath);
+				if (!tryCreate()) return undefined;
+			} else {
+				return undefined;
+			}
+		} catch {
+			return undefined;
+		}
+	}
+	return () => {
+		try {
+			unlinkSync(lockPath);
+		} catch {
+			// Best effort cleanup.
+		}
+	};
+}
+
 export function createModelCatalog(
 	contextWindow: number | undefined,
 	checkAvailable: () => boolean,
 	probe: (signal: AbortSignal) => Promise<AcpSessionConfig>,
 	log: (message: string) => void,
+	probeLockPath?: string,
 ) {
 	const withContextWindow = (model: Model<typeof AGY_API>): Model<typeof AGY_API> => ({
 		...model,
@@ -129,7 +187,22 @@ export function createModelCatalog(
 		}
 
 		if (!context.allowNetwork || context.signal.aborted || !checkAvailable()) return;
+		const checkedAt = context.stored?.checkedAt;
+		if (
+			storedModels.length > 0 &&
+			!context.force &&
+			typeof checkedAt === "number" &&
+			Number.isFinite(checkedAt) &&
+			Date.now() - checkedAt < MODEL_CACHE_TTL_MS
+		) {
+			return;
+		}
 
+		const releaseLock = acquireProbeLock(probeLockPath);
+		if (!releaseLock) {
+			log("model discovery skipped: another Pi process is probing models");
+			return;
+		}
 		try {
 			const discovered = modelsFromSessionConfig(await probe(context.signal), contextWindow);
 			if (discovered.length > 0) {
@@ -142,6 +215,8 @@ export function createModelCatalog(
 			}
 		} catch (error) {
 			log(`model discovery failed: ${errorMessage(error)}`);
+		} finally {
+			releaseLock();
 		}
 	};
 
@@ -196,7 +271,17 @@ export function normalizeTurnUsage(
 	return usage;
 }
 
-function pickThoughtLevel(
+function clampFallbackOrder(requested: ModelThinkingLevel | undefined): readonly string[] {
+	if (!requested || requested === "off") return EFFORT_ASCENDING;
+	if (requested === "minimal") return ["low", "medium", "high", "xhigh", "max", "none"];
+	const idx = (EFFORT_DESCENDING as readonly string[]).indexOf(requested);
+	if (idx >= 0) {
+		return [...EFFORT_DESCENDING.slice(idx), ...EFFORT_DESCENDING.slice(0, idx).reverse()];
+	}
+	return ["medium", "high", "low", "xhigh", "max", "none"];
+}
+
+export function pickThoughtLevel(
 	model: Model<Api>,
 	thoughtConfig: AcpSessionConfig["thoughtLevel"],
 	requested: ModelThinkingLevel | undefined,
@@ -215,8 +300,9 @@ function pickThoughtLevel(
 	const direct = findExact(level);
 	if (direct) return direct;
 
-	// If Pi passed `off` (`undefined`) or an unsupported tier, pick the lowest available effort.
-	for (const fallback of ["low", "medium", "high"]) {
+	// Clamp downward from the requested level (e.g. xhigh/max -> high on 3-tier models);
+	// only pick the lowest available effort when Pi requested `off` (`undefined`).
+	for (const fallback of clampFallbackOrder(requested)) {
 		if (available.has(fallback)) return findExact(fallback);
 	}
 	return undefined;
@@ -240,9 +326,7 @@ export function resolveAgyModelValue(
 	const candidates = [
 		typeof mapped === "string" ? mapped : undefined,
 		reasoning,
-		"medium",
-		"high",
-		"low",
+		...clampFallbackOrder(reasoning),
 	].filter((level, index, all): level is string => typeof level === "string" && all.indexOf(level) === index);
 	for (const level of candidates) {
 		const suffixed = `${model.id}-${level}`;
@@ -268,7 +352,7 @@ export async function applySessionModelAndThinking(
 	let pinsEffort = false;
 
 	const modelSelect = config?.model;
-	if (modelSelect?.configId) {
+	if (modelSelect) {
 		const resolved = resolveAgyModelValue(model, reasoning, modelSelect.choices);
 		if (!resolved) {
 			const offered = modelSelect.choices.map((c) => c.value).join(", ");
@@ -276,8 +360,13 @@ export async function applySessionModelAndThinking(
 		}
 		pinsEffort = resolved.pinsEffort;
 		if (force || modelSelect.currentValue !== resolved.value || appliedModel !== resolved.value) {
-			config = await transport.setConfigOption(sessionId, modelSelect.configId, resolved.value, signal);
-			appliedModel = resolved.value;
+			if (modelSelect.configId) {
+				config = await transport.setConfigOption(sessionId, modelSelect.configId, resolved.value, signal);
+				appliedModel = resolved.value;
+			} else if (transport.setModel) {
+				config = await transport.setModel(sessionId, resolved.value, signal);
+				appliedModel = resolved.value;
+			}
 		}
 	}
 

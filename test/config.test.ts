@@ -32,6 +32,10 @@ test("loadAgyNativeConfig returns defaults when absent and parses valid override
 		mcpProgressIntervalMs: 15_000,
 		watchdogIdleMs: 180_000,
 		forwardSlashCommands: false,
+		syncSessionTitle: true,
+		additionalDirs: [],
+		retryStormLimitMs: 60_000,
+		warnOnCredits: true,
 	});
 	assert.equal(defaultConfig().sideRequestModel, undefined);
 	assert.equal(defaultConfig().agyMode, undefined);
@@ -51,6 +55,10 @@ test("loadAgyNativeConfig returns defaults when absent and parses valid override
 		watchdogIdleMs: 90_000,
 		contextWindow: 200_000,
 		forwardSlashCommands: true,
+		syncSessionTitle: false,
+		additionalDirs: ["/tmp/extra"],
+		retryStormLimitMs: 45_000,
+		warnOnCredits: false,
 	});
 	assert.deepEqual(config, {
 		mcpTools: ["delegate", "delegation_*", "session_mail_*"],
@@ -66,6 +74,10 @@ test("loadAgyNativeConfig returns defaults when absent and parses valid override
 		watchdogIdleMs: 90_000,
 		contextWindow: 200_000,
 		forwardSlashCommands: true,
+		syncSessionTitle: false,
+		additionalDirs: ["/tmp/extra"],
+		retryStormLimitMs: 45_000,
+		warnOnCredits: false,
 	});
 
 	for (const agyMode of ["default", "accept-edits", "auto", "plan"]) {

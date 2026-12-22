@@ -15,8 +15,10 @@ const DEFAULT_REFRESH_MS = 1_000;
 const DEFAULT_MAX_ITEMS = 6;
 const MAX_TITLE_CHARS = 80;
 const TERMINAL_TOOL_STATUSES = new Set(["completed", "failed", "cancelled", "canceled"]);
-const SUBAGENT_TOOLS = ["invoke_subagent", "start_subagent"];
+const SUBAGENT_TOOLS = ["invoke_subagent", "start_subagent", "define_subagent", "manage_subagents"];
 const BACKGROUND_TOOLS = ["schedule", "manage_task", "run_workflow"];
+/** Titles that safely imply a background tool (excluding bare "schedule", which matches file names like schedule.ts). */
+const BACKGROUND_TITLE_TOOLS = ["manage_task", "run_workflow"];
 
 type ActivityKind = "subagent" | "task";
 type ActivityUi = Pick<ExtensionUIContext, "setWidget" | "setStatus">;
@@ -154,7 +156,7 @@ function explicitToolKind(state: ToolState): ActivityKind | undefined {
 	if (name && (SUBAGENT_TOOLS.includes(name) || titleMatchesTool(name, SUBAGENT_TOOLS))) return "subagent";
 	if (name && (BACKGROUND_TOOLS.includes(name) || titleMatchesTool(name, BACKGROUND_TOOLS))) return "task";
 	if (titleMatchesTool(state.title, SUBAGENT_TOOLS)) return "subagent";
-	if (titleMatchesTool(state.title, BACKGROUND_TOOLS)) return "task";
+	if (titleMatchesTool(state.title, BACKGROUND_TITLE_TOOLS)) return "task";
 	if (isRecord(state.rawInput)) {
 		if ("DurationSeconds" in state.rawInput || "CronExpression" in state.rawInput) return "task";
 		const flags = [
@@ -227,6 +229,27 @@ export class ActivityWidget {
 	/** Cancels/clears observable work and its UI, e.g. when Pi aborts a turn. */
 	cancel(): void {
 		this.clear();
+	}
+
+	/**
+	 * Drops non-background tool entries whose terminal `tool_call_update` never
+	 * arrived before turn end, keeping real background snapshots/subagents/terminals intact.
+	 */
+	settleOpenTasks(): void {
+		let changed = false;
+		for (const [id, tool] of [...this.toolStates.entries()]) {
+			if (this.background.has(`tool:${id}`)) continue;
+			const isExplicitBackground =
+				isRecord(tool.rawInput) &&
+				("DurationSeconds" in tool.rawInput ||
+					"CronExpression" in tool.rawInput ||
+					tool.rawInput.IsDaemon === true ||
+					tool.rawInput.isDaemon === true);
+			if (isExplicitBackground) continue;
+			this.toolStates.delete(id);
+			changed = true;
+		}
+		if (changed) this.sync();
 	}
 
 	/** Detaches UI and releases all state, timers and references. */

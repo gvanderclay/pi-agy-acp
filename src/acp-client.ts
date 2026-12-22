@@ -4,9 +4,9 @@
  */
 
 import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { accessSync, constants as fsConstants, statSync } from "node:fs";
+import { accessSync, constants as fsConstants, rmSync, statSync } from "node:fs";
+import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
-import { createInterface } from "node:readline";
 import {
 	ACP_AUTH_REQUIRED,
 	ACP_PROTOCOL_VERSION,
@@ -37,6 +37,7 @@ import {
 	type AcpSessionUpdate,
 	type RpcId,
 } from "./acp-wire.ts";
+import { assertValidAgySpawnArgs } from "./tos-policy.ts";
 
 export const CLIENT_NAME = "pi-agy-acp";
 export const CLIENT_VERSION = "0.2.0";
@@ -47,6 +48,51 @@ const PARENT_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 const IS_WINDOWS = process.platform === "win32";
 const LOOPBACK_NO_PROXY = ["127.0.0.1", "localhost", "::1"] as const;
 const MAX_STDERR_LINES = 10;
+const MAX_NDJSON_FRAME_BYTES = 32 * 1024 * 1024;
+const BROWSER_NOISE = "Opening in existing browser session.";
+const STRIPPED_INHERITED_ENV_KEYS = [
+	"GEMINI_API_KEY",
+	"GOOGLE_API_KEY",
+	"GEMINI_HOME",
+	"ELECTRON_RUN_AS_NODE",
+] as const;
+
+function sanitizeJsonString(text: string): string {
+	let out = "";
+	for (let i = 0; i < text.length; i++) {
+		const code = text.charCodeAt(i);
+		if (code >= 0xd800 && code <= 0xdbff) {
+			const next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
+			if (next >= 0xdc00 && next <= 0xdfff) {
+				out += text[i]! + text[i + 1]!;
+				i++;
+			} else {
+				out += "\uFFFD";
+			}
+		} else if (code >= 0xdc00 && code <= 0xdfff) {
+			out += "\uFFFD";
+		} else {
+			out += text[i]!;
+		}
+	}
+	return out;
+}
+
+function buildSubprocessEnv(explicitEnv: Record<string, string> | undefined): Record<string, string | undefined> {
+	const base: Record<string, string | undefined> = { ...process.env };
+	for (const key of STRIPPED_INHERITED_ENV_KEYS) {
+		delete base[key];
+	}
+	return mergeLoopbackNoProxy({ ...base, ...explicitEnv });
+}
+
+function stripChromiumNoise(line: string): string {
+	let cleaned = line;
+	while (cleaned.startsWith(BROWSER_NOISE)) {
+		cleaned = cleaned.slice(BROWSER_NOISE.length).trimStart();
+	}
+	return cleaned;
+}
 
 function mergeLoopbackNoProxy(env: NodeJS.ProcessEnv): Record<string, string | undefined> {
 	const existing = [env.NO_PROXY, env.no_proxy]
@@ -136,8 +182,12 @@ export interface AcpTransport {
 	sessionConfig(sessionId: string): AcpSessionConfig | undefined;
 	availableCommands?(sessionId: string): readonly AcpAvailableCommand[] | undefined;
 	setConfigOption(sessionId: string, configId: string, value: string, signal?: AbortSignal): Promise<AcpSessionConfig>;
+	setModel?(sessionId: string, modelId: string, signal?: AbortSignal): Promise<AcpSessionConfig>;
 	setMode?(sessionId: string, modeId: string, signal?: AbortSignal): Promise<AcpSessionConfig>;
+	logout?(signal?: AbortSignal): Promise<void>;
 	agentInfo?(): AcpAgentInfo | undefined;
+	/** Path to the active `--log-file` passed to `agy acp`, if configured. */
+	logFile?(): string | undefined;
 	/** True when the `agy` executable on disk changed since this worker spawned. */
 	isBinaryStale?(): boolean;
 	/** Routes `session/update` notifications for one session; `undefined` removes the listener. */
@@ -167,6 +217,10 @@ export interface AgyAcpClientOptions {
 	sandbox?: boolean;
 	/** Pass `--process-per-session` to `agy acp` so each session runs in its own worker process (default true). */
 	processPerSession?: boolean;
+	/** Additional workspace directories passed via `--add-dir` (from trusted global config only). */
+	additionalDirs?: readonly string[];
+	/** Optional `--log-file <path>` passed to `agy acp` for silent retry-storm detection. */
+	logFile?: string;
 	/** Added to the environment `agy acp` and its hooks inherit. */
 	env?: Record<string, string>;
 	/** Decides Agy's `session/request_permission` requests; returns an optionId or boolean (true to allow once). */
@@ -195,7 +249,11 @@ export function resolveAgyBinary(override?: string): string | undefined {
 
 	const names = IS_WINDOWS ? ["agy.exe", "agy.cmd", "agy"] : ["agy"];
 	const pathDirs = (process.env.PATH ?? "").split(delimiter).filter(Boolean);
-	const searchDirs = [...pathDirs, "/opt/homebrew/bin", "/usr/local/bin"];
+	const home = homedir();
+	const extraDirs = IS_WINDOWS
+		? [process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, "agy", "bin") : ""].filter(Boolean)
+		: [join(home, ".local", "bin"), "/opt/homebrew/bin", "/usr/local/bin"];
+	const searchDirs = [...pathDirs, ...extraDirs];
 	const seen = new Set<string>();
 
 	for (const dir of searchDirs) {
@@ -319,6 +377,10 @@ export class AgyAcpClient implements AcpTransport {
 
 	agentInfo(): AcpAgentInfo | undefined {
 		return this.info;
+	}
+
+	logFile(): string | undefined {
+		return this.options.logFile;
 	}
 
 	isBinaryStale(): boolean {
@@ -447,6 +509,21 @@ export class AgyAcpClient implements AcpTransport {
 		return nextConfig;
 	}
 
+	async setModel(sessionId: string, modelId: string, signal?: AbortSignal): Promise<AcpSessionConfig> {
+		await this.ensureReady(signal);
+		const conn = this.conn;
+		const existing = conn?.sessions.get(sessionId);
+		const raw = await abortable(
+			this.request("session/set_model", { sessionId, modelId }, this.handshakeTimeoutMs),
+			signal,
+		);
+		const parsed = parseSessionConfig(raw, existing);
+		const model = parsed.model ?? existing?.model ?? { configId: null, currentValue: undefined, choices: [] };
+		const nextConfig: AcpSessionConfig = { ...parsed, model: { ...model, currentValue: modelId } };
+		conn?.sessions.set(sessionId, nextConfig);
+		return nextConfig;
+	}
+
 	async setMode(sessionId: string, modeId: string, signal?: AbortSignal): Promise<AcpSessionConfig> {
 		await this.ensureReady(signal);
 		const conn = this.conn;
@@ -462,6 +539,11 @@ export class AgyAcpClient implements AcpTransport {
 		const nextConfig: AcpSessionConfig = { ...parsed, mode: { ...mode, currentValue: modeId } };
 		conn?.sessions.set(sessionId, nextConfig);
 		return nextConfig;
+	}
+
+	async logout(signal?: AbortSignal): Promise<void> {
+		await this.ensureReady(signal);
+		await abortable(this.request("auth/logout", {}, this.handshakeTimeoutMs), signal);
 	}
 
 	setUpdateListener(sessionId: string, listener: AcpUpdateListener | undefined): void {
@@ -496,27 +578,33 @@ export class AgyAcpClient implements AcpTransport {
 		const conn = this.conn;
 		conn?.cancellingSessions.delete(request.sessionId);
 		const response = this.request("session/prompt", { sessionId: request.sessionId, prompt: request.prompt });
-		const clearCancelling = () => conn?.cancellingSessions.delete(request.sessionId);
-		const finished = response.then(
-			(raw) => {
-				clearCancelling();
-				return parsePromptResult(raw);
-			},
-			(error) => {
-				clearCancelling();
-				throw error;
-			},
-		);
+		const finished = response.then((raw) => parsePromptResult(raw));
 		const signal = request.signal;
 		if (!signal) return await finished;
 		return await new Promise<AcpPromptResult>((resolvePromise, rejectPromise) => {
+			let settled = false;
 			const onAbort = () => {
-				this.cancel(request.sessionId);
-				this.draining = settleWithin(response, CANCEL_GRACE_MS).finally(clearCancelling);
+				if (settled) return;
+				settled = true;
+				if (!conn?.cancellingSessions.has(request.sessionId)) {
+					this.cancel(request.sessionId);
+				}
+				this.draining = settleWithin(response, CANCEL_GRACE_MS);
 				resolvePromise({ stopReason: "cancelled", usage: undefined });
 			};
 			signal.addEventListener("abort", onAbort, { once: true });
-			finished.then(resolvePromise, rejectPromise).finally(() => signal.removeEventListener("abort", onAbort));
+			finished.then(
+				(value) => {
+					if (settled) return;
+					settled = true;
+					resolvePromise(value);
+				},
+				(error) => {
+					if (settled) return;
+					settled = true;
+					rejectPromise(error);
+				},
+			).finally(() => signal.removeEventListener("abort", onAbort));
 		});
 	}
 
@@ -529,6 +617,13 @@ export class AgyAcpClient implements AcpTransport {
 		this.disposed = true;
 		if (this.conn) this.close(this.conn, new Error("AgyAcpClient was disposed"));
 		else this.disconnectObservers();
+		if (this.options.logFile && process.env.PI_AGY_ACP_DEBUG !== "1") {
+			try {
+				rmSync(this.options.logFile, { force: true });
+			} catch {
+				// Best effort cleanup.
+			}
+		}
 	}
 
 	private requireConnection(): Connection {
@@ -577,8 +672,13 @@ export class AgyAcpClient implements AcpTransport {
 		if (this.options.processPerSession !== false) args.push("--process-per-session");
 		if (this.options.geminiDir) args.push("--gemini-dir", this.options.geminiDir);
 		if (this.options.sandbox) args.push("--sandbox");
+		if (this.options.logFile) args.push("--log-file", this.options.logFile);
+		for (const dir of this.options.additionalDirs ?? []) {
+			if (dir.trim()) args.push("--add-dir", dir.trim());
+		}
+		assertValidAgySpawnArgs(args);
 		const proc = spawn(binary, args, {
-			env: mergeLoopbackNoProxy({ ...process.env, ...this.options.env }),
+			env: buildSubprocessEnv(this.options.env),
 			detached: !IS_WINDOWS,
 			stdio: ["pipe", "pipe", "pipe"],
 		});
@@ -608,13 +708,50 @@ export class AgyAcpClient implements AcpTransport {
 				if (conn.stderrTail.length > MAX_STDERR_LINES) conn.stderrTail.shift();
 			}
 		});
-		createInterface({ input: proc.stdout }).on("line", (line) => {
+		let stdoutBuf: Buffer = Buffer.alloc(0);
+		let discardingOversized = false;
+		const consumeLine = (rawLine: string) => {
 			if (this.conn !== conn) return;
 			try {
-				this.handleLine(line);
+				this.handleLine(stripChromiumNoise(rawLine));
 			} catch (error) {
 				this.log(`line handler failed: ${String(error)}`);
 			}
+		};
+		proc.stdout.on("data", (chunk: Buffer) => {
+			if (this.conn !== conn) return;
+			if (discardingOversized) {
+				const nl = chunk.indexOf(0x0a);
+				if (nl < 0) return;
+				discardingOversized = false;
+				chunk = chunk.subarray(nl + 1);
+				if (chunk.length === 0) return;
+			}
+			stdoutBuf = stdoutBuf.length === 0 ? chunk : Buffer.concat([stdoutBuf, chunk]);
+			while (true) {
+				const nl = stdoutBuf.indexOf(0x0a);
+				if (nl < 0) {
+					if (stdoutBuf.length > MAX_NDJSON_FRAME_BYTES) {
+						this.log(`discarded oversized ACP NDJSON frame (>${MAX_NDJSON_FRAME_BYTES} bytes)`);
+						stdoutBuf = Buffer.alloc(0);
+						discardingOversized = true;
+					}
+					break;
+				}
+				const frame = stdoutBuf.subarray(0, nl);
+				stdoutBuf = stdoutBuf.subarray(nl + 1);
+				if (frame.length > MAX_NDJSON_FRAME_BYTES) {
+					this.log(`discarded oversized ACP NDJSON frame (${frame.length} bytes)`);
+					continue;
+				}
+				consumeLine(frame.toString("utf8").replace(/\r$/, ""));
+			}
+		});
+		proc.stdout.on("end", () => {
+			if (this.conn === conn && !discardingOversized && stdoutBuf.length > 0 && stdoutBuf.length <= MAX_NDJSON_FRAME_BYTES) {
+				consumeLine(stdoutBuf.toString("utf8").replace(/\r$/, ""));
+			}
+			stdoutBuf = Buffer.alloc(0);
 		});
 		proc.on("error", (error: NodeJS.ErrnoException) => {
 			this.close(conn, new Error(`Failed to start agy acp ('${binary}'): ${error.message}`));
@@ -644,7 +781,10 @@ export class AgyAcpClient implements AcpTransport {
 	private write(message: object): boolean {
 		const stdin = this.conn?.proc.stdin;
 		if (!stdin?.writable) return false;
-		stdin.write(`${JSON.stringify(message)}\n`);
+		const serialized = JSON.stringify(message, (_key, value: unknown) =>
+			typeof value === "string" ? sanitizeJsonString(value) : value,
+		);
+		stdin.write(`${serialized}\n`);
 		return true;
 	}
 

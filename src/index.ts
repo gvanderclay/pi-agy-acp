@@ -3,11 +3,12 @@
  * stock Antigravity agent (`agy acp`) and routes its tool calls through Pi.
  */
 
-import { appendFileSync, mkdirSync } from "node:fs";
+import { createRequire } from "node:module";
 import { join } from "node:path";
 import type { Message } from "@earendil-works/pi-ai";
 import {
 	getAgentDir,
+	type AgentToolUpdateCallback,
 	type BuildSystemPromptOptions,
 	type ExtensionAPI,
 	type ExtensionContext,
@@ -15,9 +16,25 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { resolveAgyBinary } from "./acp-client.ts";
+import { isRecord, type AcpPermissionRequest } from "./acp-wire.ts";
+import { ActivityWidget } from "./activity-widget.ts";
 import { registerAgyCommands } from "./commands.ts";
 import { loadAgyNativeConfig, selectMcpTools } from "./config.ts";
 import { elicit } from "./elicitation.ts";
+import {
+	createDebugLogger,
+	createTraceWriter,
+	detectWorkspaceAgyConfig,
+	inspectAgyCreditsSetting,
+} from "./log-monitor.ts";
+import {
+	AUTONOMOUS_ENTRY_TYPE,
+	AutonomousCardBuffer,
+	formatAgyToolInput,
+	PlanWidget,
+	promptAgyPermissionDialog,
+	registerAgyEntryRenderers,
+} from "./permissions-ui.ts";
 import {
 	AGY_COMMAND_TOOL,
 	AGY_EDIT_TOOL,
@@ -33,9 +50,6 @@ import {
 	createAgyNativeProvider,
 	type SessionView,
 } from "./provider.ts";
-import { describeAgyHandoff } from "./tos-policy.ts";
-import { ActivityWidget } from "./activity-widget.ts";
-import { isRecord, type AcpPermissionRequest } from "./acp-wire.ts";
 import {
 	agyEntryMarks,
 	retiredAgySessions,
@@ -44,28 +58,9 @@ import {
 	type AgyTurnMark,
 } from "./session-manager.ts";
 import { approvalRenderers } from "./tool-renderers.ts";
+import { describeAgyHandoff } from "./tos-policy.ts";
 
 const COMPACTION_SUMMARY = "Pi compacted its copy of this conversation without a summary. Antigravity keeps the full conversation in its own session.";
-
-function createDebugLogger(cacheDir: string): (message: string) => void {
-	const logPath = join(cacheDir, "debug.log");
-	let target: "unopened" | "file" | "stderr" = "unopened";
-	return (message) => {
-		const line = `${new Date().toISOString()} [agy-native:${process.pid}] ${message}\n`;
-		if (target !== "stderr") {
-			try {
-				if (target === "unopened") mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
-				appendFileSync(logPath, line, { mode: 0o600 });
-				target = "file";
-				return;
-			} catch (error) {
-				target = "stderr";
-				process.stderr.write(`[agy-native] Cannot write ${logPath}: ${error instanceof Error ? error.message : String(error)}\n`);
-			}
-		}
-		process.stderr.write(line);
-	};
-}
 
 function latestMark(entries: readonly AgyEntryLike[]): AgyTurnMark | undefined {
 	let latest: AgyTurnMark | undefined;
@@ -84,40 +79,140 @@ function branchConversationMessages(entries: readonly SessionEntry[]): Message[]
 	});
 }
 
+function findBranchSummaryAfterMark(entries: readonly SessionEntry[], mark: AgyTurnMark | undefined): string | undefined {
+	if (!mark) return undefined;
+	let markIdx = -1;
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const entry = entries[i]!;
+		const marks = agyEntryMarks([entry]);
+		const hit = marks.find(
+			(candidate) =>
+				candidate.acpSessionId === mark.acpSessionId &&
+				candidate.timestamp === mark.timestamp &&
+				candidate.messageId === mark.messageId,
+		);
+		if (hit) {
+			markIdx = i;
+			break;
+		}
+	}
+	if (markIdx < 0) return undefined;
+	const summaries: string[] = [];
+	for (let i = markIdx + 1; i < entries.length; i++) {
+		const entry = entries[i]!;
+		if (entry.type === "branch_summary" && typeof entry.summary === "string" && entry.summary.trim()) {
+			summaries.push(entry.summary.trim());
+		}
+	}
+	return summaries.length > 0 ? summaries.join("\n\n") : undefined;
+}
+
+function collectAgyFileOps(entries: readonly SessionEntry[]): { edited: string[]; written: string[] } {
+	const edited = new Set<string>();
+	const written = new Set<string>();
+	for (const entry of entries) {
+		if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+		for (const part of entry.message.content) {
+			if (part.type !== "toolCall") continue;
+			const args = isRecord(part.arguments) ? part.arguments : undefined;
+			const path = typeof args?.path === "string" ? args.path.trim() : "";
+			if (!path) continue;
+			if (part.name === AGY_EDIT_TOOL) edited.add(path);
+			else if (part.name === AGY_WRITE_TOOL) written.add(path);
+		}
+	}
+	return { edited: [...edited], written: [...written] };
+}
+
 export default function agyNativeExtension(pi: ExtensionAPI): void {
-	const cacheDir = join(getAgentDir(), "cache", "agy-native");
-	const log = process.env.PI_AGY_ACP_DEBUG === "1" ? createDebugLogger(cacheDir) : undefined;
+	const agentDir = getAgentDir();
+	const cacheDir = join(agentDir, "cache", "agy-native");
+	const geminiDir = join(agentDir, "agy-native");
+	const debugLogger = process.env.PI_AGY_ACP_DEBUG === "1" ? createDebugLogger(cacheDir) : undefined;
+	const log = debugLogger?.log;
+	const traceWriter = createTraceWriter(cacheDir);
 	const configWarnings: string[] = [];
-	const config = loadAgyNativeConfig(join(getAgentDir(), "agy-native.json"), log, configWarnings);
+	const config = loadAgyNativeConfig(join(agentDir, "agy-native.json"), log, configWarnings);
 	log?.(`Loaded provider from ${import.meta.url} (mcpTools=${config.mcpTools.length}, permissions=${config.permissions}, sandbox=${config.sandbox})`);
 
 	let session: ExtensionContext | undefined;
 	// The permission extension may announce during its session_start before ours runs.
 	const readySessions = new Set<string>();
+	const formatterDisposers: Array<() => void> = [];
+	let formattersSessionId: string | undefined;
+
+	const registerPermissionFormatters = (sessionId: string): void => {
+		if (formattersSessionId === sessionId) return;
+		formattersSessionId = sessionId;
+		void (async () => {
+			try {
+				const pkgPath = createRequire(join(agentDir, "npm", "package.json")).resolve("@gotgenes/pi-permission-system");
+				const mod = (await import(pkgPath)) as {
+					getPermissionsService?: (id: string) => {
+						registerToolInputFormatter?: (
+							toolName: string,
+							formatter: (input: Record<string, unknown>) => string | undefined,
+						) => () => void;
+					} | undefined;
+				};
+				const service = mod.getPermissionsService?.(sessionId);
+				if (!service?.registerToolInputFormatter || formattersSessionId !== sessionId) return;
+				for (const toolName of AGY_TOOL_NAMES) {
+					try {
+						const dispose = service.registerToolInputFormatter(toolName, (input) =>
+							formatAgyToolInput(toolName, input),
+						);
+						formatterDisposers.push(dispose);
+					} catch {
+						// Already registered on this node.
+					}
+				}
+			} catch {
+				// @gotgenes/pi-permission-system is optional; degrade gracefully.
+			}
+		})();
+	};
+
+	const disposeFormatters = (): void => {
+		for (const dispose of formatterDisposers.splice(0)) {
+			try {
+				dispose();
+			} catch {
+				// Best effort.
+			}
+		}
+		formattersSessionId = undefined;
+	};
+
 	pi.events.on("permissions:ready", (event) => {
-		if (isRecord(event) && typeof event.sessionId === "string") readySessions.add(event.sessionId);
+		if (isRecord(event) && typeof event.sessionId === "string") {
+			readySessions.add(event.sessionId);
+			registerPermissionFormatters(event.sessionId);
+		}
 	});
+
 	// The run's prompt options; handlers that run after this one still edit the same object.
 	let promptOptions: BuildSystemPromptOptions | undefined;
 
 	const activity = new ActivityWidget();
+	const planWidget = new PlanWidget();
+	const autonomousCards = new AutonomousCardBuffer({
+		isActiveSession: (piSessionId) => session?.sessionManager.getSessionId() === piSessionId,
+		onFlush: (_piSessionId, card) => {
+			pi.appendEntry(AUTONOMOUS_ENTRY_TYPE, card);
+			if (session?.hasUI) {
+				const preview = card.text.split("\n")[0]?.slice(0, 80) || card.tools.join(", ");
+				session.ui.notify(`Antigravity · on its own: ${preview}`, "info");
+			}
+		},
+	});
+	registerAgyEntryRenderers(pi);
 
 	const promptAgyPermission = async (
 		request: AcpPermissionRequest,
 		signal: AbortSignal | undefined,
 	): Promise<boolean | string> => {
-		const ctx = session;
-		if (!ctx?.hasUI) return false;
-		const title = request.title?.trim() || (request.kind ? `Agy permission: ${request.kind}` : "Agy permission request");
-		if (request.options.length > 0) {
-			const labels = request.options.map((option) => option.name);
-			const chosen = await ctx.ui.select(title, labels, { signal });
-			if (chosen === undefined) return false;
-			const match = request.options.find((option) => option.name === chosen);
-			return match?.optionId ?? false;
-		}
-		const detail = request.rawInput !== undefined ? JSON.stringify(request.rawInput) : title;
-		return await ctx.ui.confirm(title, detail, { signal });
+		return await promptAgyPermissionDialog(request, session, signal);
 	};
 
 	const getAvailableTools = () => {
@@ -125,24 +220,51 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 		return pi.getAllTools().filter((tool) => tool.exposure !== "hidden" && active.has(tool.name));
 	};
 
+	const onAgy = (ctx: ExtensionContext): boolean => ctx.model?.provider === AGY_PROVIDER_ID;
+
 	const handle = createAgyNativeProvider({
 		cacheDir,
-		geminiDir: join(getAgentDir(), "agy-native"),
+		geminiDir,
 		log,
+		onTraceUpdate: traceWriter,
 		isBusy: () => activity.isBusy(),
 		onActivityUpdate: (sessionId, raw) => activity.handleUpdate(sessionId, raw),
-		onActivitySession: (sessionId) => activity.setSession(sessionId),
-		onActivityClear: () => activity.clear(),
+		onActivitySession: (sessionId) => {
+			activity.setSession(sessionId);
+			planWidget.setSession(sessionId);
+		},
+		onActivityClear: () => {
+			activity.clear();
+			planWidget.clear();
+		},
+		onTurnEnd: () => activity.settleOpenTasks(),
+		onPlanUpdate: (sessionId, entries) => planWidget.update(sessionId, entries),
+		onWorkingStatus: (label) => {
+			if (session?.hasUI && typeof session.ui.setWorkingMessage === "function") {
+				session.ui.setWorkingMessage(label);
+			}
+		},
+		onContextUsage: (usage) => {
+			pi.events.emit("agy-native:context", usage);
+		},
+		onAutonomousUpdate: (sessionId, update) => {
+			autonomousCards.push(sessionId, update);
+		},
+		onSessionRetired: (sessionId, reason) => {
+			pi.appendEntry(RETIRED_SESSION_ENTRY_TYPE, { acpSessionIds: [sessionId], reason });
+		},
 		onSessionTitle: (title) => {
-			if (!session || !onAgy(session) || pi.getSessionName()?.trim()) return;
+			if (!config.syncSessionTitle || !session || !onAgy(session) || pi.getSessionName()?.trim()) return;
 			pi.setSessionName(title);
 		},
 		notify: (message) => session?.ui.notify(message, "warning"),
 		mcpToolPatterns: config.mcpTools,
 		permissions: config.permissions,
 		sandbox: config.sandbox,
+		additionalDirs: config.additionalDirs,
 		processPerSession: config.processPerSession,
 		idleReleaseMinutes: config.idleReleaseMinutes,
+		retryStormLimitMs: config.retryStormLimitMs,
 		forwardSlashCommands: config.forwardSlashCommands,
 		sideRequestModel: config.sideRequestModel,
 		resolveModel: (provider, id) => {
@@ -181,10 +303,13 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 				const previous = latest.get(mark.acpSessionId);
 				latest.set(mark.acpSessionId, previous === undefined ? mark.timestamp : Math.max(previous, mark.timestamp));
 			}
+			const branchMark = latestMark(branch);
 			const messages = branchConversationMessages(branch);
+			const branchSummaryAfterMark = findBranchSummaryAfterMark(branch, branchMark);
 			const view: SessionView = {
-				branchMark: latestMark(branch),
+				branchMark,
 				branchMessages: messages,
+				...(branchSummaryAfterMark ? { branchSummaryAfterMark } : {}),
 				sessionFile: manager.getSessionFile(),
 				sessionName: pi.getSessionName(),
 				latestTimestamp: (acpSessionId: string) => latest.get(acpSessionId),
@@ -196,25 +321,43 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 
 	pi.registerProvider(handle.provider);
 	registerAgyCommands(pi, {
-		configPath: join(getAgentDir(), "agy-native.json"),
+		configPath: join(agentDir, "agy-native.json"),
 		config,
 		configWarnings,
-		geminiDir: join(getAgentDir(), "agy-native"),
+		geminiDir,
 		cacheDir,
-		debugLogPath: join(cacheDir, "debug.log"),
+		debugLogPath: debugLogger?.currentLogPath() ?? join(cacheDir, "debug.log"),
 		resolveBinary: () => resolveAgyBinary(),
 		exec: (command, args, options) => pi.exec(command, args, options),
 		handle,
 		getProjectedMcpTools: () => selectMcpTools(getAvailableTools(), config.mcpTools).map((tool) => tool.name),
 		appendEntry: (customType, data) => pi.appendEntry(customType, data),
+		onUsageReport: (event) => pi.events.emit("agy-native:usage", event),
 	});
 
-	const run = (toolCallId: string, signal: AbortSignal | undefined) =>
-		handle.runApprovedTool(toolCallId, signal).then((output) => ({
-			content: [{ type: "text" as const, text: output.text }],
-			details: output.details,
-			...(output.isError ? { isError: true } : {}),
-		}));
+	const run = (
+		toolCallId: string,
+		signal: AbortSignal | undefined,
+		onUpdate?: AgentToolUpdateCallback<unknown>,
+	) =>
+		handle
+			.runApprovedTool(
+				toolCallId,
+				signal,
+				onUpdate
+					? (partial) =>
+							onUpdate({
+								content: [{ type: "text" as const, text: partial.text }],
+								details: partial.details,
+							})
+					: undefined,
+			)
+			.then((output) => ({
+				content: [{ type: "text" as const, text: output.text }],
+				details: output.details,
+				...(output.isError ? { isError: true } : {}),
+			}));
+
 	const subagent = Type.Optional(Type.Boolean({ description: "True when an Agy subagent made the call" }));
 	// A hidden tool is registered but never declared or callable. An inactive one is not enough: when an
 	// extension registers a tool, Pi re-activates every inactive tool a `--tools` allowlist names.
@@ -226,12 +369,14 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 			parameters: Type.Object({
 				command: Type.String({ description: "Command line" }),
 				cwd: Type.String({ description: "Working directory" }),
+				bypassSandbox: Type.Optional(Type.Boolean({ description: "Whether Antigravity requested bypassing the OS sandbox" })),
 				subagent,
 			}),
+			annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
 			defaultActive: false,
 			exposure,
 			...approvalRenderers(AGY_COMMAND_TOOL),
-			execute: (toolCallId, _params, signal) => run(toolCallId, signal),
+			execute: (toolCallId, _params, signal, onUpdate) => run(toolCallId, signal, onUpdate),
 		});
 		pi.registerTool({
 			name: AGY_EDIT_TOOL,
@@ -243,10 +388,11 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 				newText: Type.Optional(Type.String({ description: "Bounded preview of replacement text" })),
 				subagent,
 			}),
+			annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
 			defaultActive: false,
 			exposure,
 			...approvalRenderers(AGY_EDIT_TOOL),
-			execute: (toolCallId, _params, signal) => run(toolCallId, signal),
+			execute: (toolCallId, _params, signal, onUpdate) => run(toolCallId, signal, onUpdate),
 		});
 		pi.registerTool({
 			name: AGY_WRITE_TOOL,
@@ -259,20 +405,22 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 				append: Type.Optional(Type.Boolean({ description: "Whether content is appended to an existing file" })),
 				subagent,
 			}),
+			annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
 			defaultActive: false,
 			exposure,
 			...approvalRenderers(AGY_WRITE_TOOL),
-			execute: (toolCallId, _params, signal) => run(toolCallId, signal),
+			execute: (toolCallId, _params, signal, onUpdate) => run(toolCallId, signal, onUpdate),
 		});
 		pi.registerTool({
 			name: AGY_SEARCH_TOOL,
 			label: "Agy web search",
 			description: "A web search Antigravity wants to run. Only the agy-native provider calls this tool.",
 			parameters: Type.Object({ query: Type.String({ description: "Search query" }), subagent }),
+			annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
 			defaultActive: false,
 			exposure,
 			...approvalRenderers(AGY_SEARCH_TOOL),
-			execute: (toolCallId, _params, signal) => run(toolCallId, signal),
+			execute: (toolCallId, _params, signal, onUpdate) => run(toolCallId, signal, onUpdate),
 		});
 		const agyArguments = Type.Record(Type.String(), Type.Unknown(), { description: "Antigravity tool arguments" });
 		pi.registerTool({
@@ -284,20 +432,22 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 				arguments: agyArguments,
 				subagent,
 			}),
+			annotations: { readOnlyHint: false, openWorldHint: true },
 			defaultActive: false,
 			exposure,
 			...approvalRenderers(AGY_SUBAGENT_TOOL),
-			execute: (toolCallId, _params, signal) => run(toolCallId, signal),
+			execute: (toolCallId, _params, signal, onUpdate) => run(toolCallId, signal, onUpdate),
 		});
 		pi.registerTool({
 			name: AGY_MESSAGE_TOOL,
 			label: "Agy message",
 			description: "A message between Antigravity's agent and its subagents. Only the agy-native provider calls this tool.",
 			parameters: Type.Object({ arguments: agyArguments, subagent }),
+			annotations: { readOnlyHint: false, openWorldHint: false },
 			defaultActive: false,
 			exposure,
 			...approvalRenderers(AGY_MESSAGE_TOOL),
-			execute: (toolCallId, _params, signal) => run(toolCallId, signal),
+			execute: (toolCallId, _params, signal, onUpdate) => run(toolCallId, signal, onUpdate),
 		});
 		pi.registerTool({
 			name: AGY_TASK_TOOL,
@@ -309,10 +459,11 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 				arguments: agyArguments,
 				subagent,
 			}),
+			annotations: { readOnlyHint: false, openWorldHint: false },
 			defaultActive: false,
 			exposure,
 			...approvalRenderers(AGY_TASK_TOOL),
-			execute: (toolCallId, _params, signal) => run(toolCallId, signal),
+			execute: (toolCallId, _params, signal, onUpdate) => run(toolCallId, signal, onUpdate),
 		});
 		pi.registerTool({
 			name: AGY_OTHER_TOOL,
@@ -324,10 +475,11 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 				path: Type.Optional(Type.String({ description: "File the call touches, if any" })),
 				subagent,
 			}),
+			annotations: { readOnlyHint: false, openWorldHint: true },
 			defaultActive: false,
 			exposure,
 			...approvalRenderers(AGY_OTHER_TOOL),
-			execute: (toolCallId, _params, signal) => run(toolCallId, signal),
+			execute: (toolCallId, _params, signal, onUpdate) => run(toolCallId, signal, onUpdate),
 		});
 	};
 	registerApprovalTools("hidden");
@@ -336,15 +488,15 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 	const consideredDeferredTools = new Set<string>();
 
 	/** The approval tools (in Pi permission mode) and projected deferred MCP tools run only for Agy. */
-	const syncTools = (onAgy: boolean): void => {
-		const exposeApproval = onAgy && config.permissions === "pi";
+	const syncTools = (onAgyModel: boolean): void => {
+		const exposeApproval = onAgyModel && config.permissions === "pi";
 		if (exposed !== exposeApproval) {
 			exposed = exposeApproval;
 			registerApprovalTools(exposeApproval ? "direct" : "hidden");
 		}
 		const active = new Set(pi.getActiveTools());
 		const before = active.size;
-		if (onAgy) {
+		if (onAgyModel) {
 			if (exposeApproval) {
 				for (const name of AGY_TOOL_NAMES) active.add(name);
 			}
@@ -371,7 +523,7 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 		}
 		if (active.size !== before) {
 			pi.setActiveTools([...active]);
-			if (onAgy && activatedMcpTools.size > 0) {
+			if (onAgyModel && activatedMcpTools.size > 0) {
 				const applied = new Set(pi.getActiveTools());
 				for (const name of [...activatedMcpTools]) {
 					if (!applied.has(name)) activatedMcpTools.delete(name);
@@ -379,22 +531,102 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 			}
 		}
 	};
-	const onAgy = (ctx: ExtensionContext): boolean => ctx.model?.provider === AGY_PROVIDER_ID;
+
+	let warnedCredits = false;
+	let warnedUntrustedCwd: string | undefined;
 
 	pi.on("session_start", (event, ctx) => {
 		session = ctx;
+		promptOptions = undefined;
 		activity.attach(ctx);
+		planWidget.attach(ctx);
+		const piSessionId = ctx.sessionManager.getSessionId();
+		autonomousCards.setActivePiSession(piSessionId);
+		if (readySessions.has(piSessionId)) registerPermissionFormatters(piSessionId);
+
 		if (event.reason === "fork") {
 			const ids = [...new Set(agyEntryMarks(ctx.sessionManager.getEntries()).map((mark) => mark.acpSessionId))];
 			if (ids.length > 0) pi.appendEntry(RETIRED_SESSION_ENTRY_TYPE, { acpSessionIds: ids });
 		}
 		consideredDeferredTools.clear();
-		handle.syncSession({ piSessionId: ctx.sessionManager.getSessionId(), cwd: ctx.cwd });
+		handle.syncSession({ piSessionId, cwd: ctx.cwd });
 		syncTools(onAgy(ctx));
+
+		if (onAgy(ctx) && ctx.hasUI) {
+			if (config.warnOnCredits && !warnedCredits) {
+				const credits = inspectAgyCreditsSetting(geminiDir);
+				if (credits.enabled) {
+					warnedCredits = true;
+					ctx.ui.notify(
+						`Antigravity useG1Credits is enabled (${credits.settingsPath}): quota exhaustion may spend paid AI credits.`,
+						"warning",
+					);
+				}
+			}
+			const trusted = typeof ctx.isProjectTrusted === "function" ? ctx.isProjectTrusted() : true;
+			if (!trusted && warnedUntrustedCwd !== ctx.cwd) {
+				const repoConfigs = detectWorkspaceAgyConfig(ctx.cwd);
+				if (repoConfigs.length > 0) {
+					warnedUntrustedCwd = ctx.cwd;
+					ctx.ui.notify(
+						`Untrusted workspace contains ${repoConfigs.join(", ")} — agy acp loads repo .agents/ hooks/MCP without prompting.`,
+						"warning",
+					);
+				}
+			}
+		}
+	});
+
+	pi.on("session_before_switch", (_event, ctx) => {
+		if (!onAgy(ctx)) return undefined;
+		if (activity.isBusy() && ctx.hasUI) {
+			ctx.ui.notify(
+				"Antigravity still has running subagents or background tasks; switching sessions will clear local activity tracking.",
+				"warning",
+			);
+		}
+		return undefined;
+	});
+
+	pi.on("session_before_tree", (event, ctx) => {
+		if (!onAgy(ctx)) return undefined;
+		const branchToTarget = ctx.sessionManager.getBranch(event.preparation.targetId);
+		const targetMark = latestMark(branchToTarget);
+		if (!targetMark) return undefined;
+		const allMarks = agyEntryMarks(ctx.sessionManager.getEntries());
+		const latestTs = allMarks
+			.filter((m) => m.acpSessionId === targetMark.acpSessionId)
+			.reduce((max, m) => Math.max(max, m.timestamp), -Infinity);
+		if (targetMark.timestamp < latestTs && !targetMark.messageId && ctx.hasUI) {
+			ctx.ui.notify(
+				"Warning: target Antigravity turn has no messageId; continuing after /tree rewind may require /new.",
+				"warning",
+			);
+		}
+		return undefined;
+	});
+
+	pi.on("session_before_fork", (event, ctx) => {
+		if (!onAgy(ctx)) return undefined;
+		const branchToEntry = ctx.sessionManager.getBranch(event.entryId);
+		const targetMark = latestMark(branchToEntry);
+		if (!targetMark) return undefined;
+		const allMarks = agyEntryMarks(ctx.sessionManager.getEntries());
+		const latestTs = allMarks
+			.filter((m) => m.acpSessionId === targetMark.acpSessionId)
+			.reduce((max, m) => Math.max(max, m.timestamp), -Infinity);
+		if (targetMark.timestamp < latestTs && !targetMark.messageId && ctx.hasUI) {
+			ctx.ui.notify(
+				"Warning: target Antigravity turn has no messageId; forking mid-branch may fail if agy cannot rewind.",
+				"warning",
+			);
+		}
+		return undefined;
 	});
 
 	pi.on("session_tree", (_event, ctx) => {
 		activity.clear();
+		planWidget.clear();
 		handle.syncSession({ piSessionId: ctx.sessionManager.getSessionId(), cwd: ctx.cwd });
 	});
 
@@ -406,7 +638,8 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 		if (handoff) ctx.ui.notify(handoff.notice, "info");
 	});
 
-	// Agy keeps the full conversation, so it is not sent the fixed summary written below.
+	// Agy keeps the full conversation, so it is not sent Pi's compaction or pre-mark branch summaries.
+	// Post-mark `/tree` branch summaries are forwarded once via `SessionView.branchSummaryAfterMark`.
 	pi.on("context", (event, ctx) => {
 		if (!onAgy(ctx)) return undefined;
 		const messages = event.messages.filter((message) => message.role !== "compactionSummary" && message.role !== "branchSummary");
@@ -415,11 +648,21 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 
 	pi.on("session_before_compact", async (event, ctx) => {
 		if (!onAgy(ctx)) return undefined;
+		// Fold files Antigravity edited/wrote into Pi's compaction fileOps for /handoff and transcript metadata.
+		const fileOps = collectAgyFileOps(event.branchEntries);
+		if (event.preparation?.fileOps) {
+			for (const filePath of fileOps.edited) event.preparation.fileOps.edited.add(filePath);
+			for (const filePath of fileOps.written) event.preparation.fileOps.written.add(filePath);
+		}
+
 		let summary = COMPACTION_SUMMARY;
 		if (event.reason === "manual") {
 			try {
+				const level = pi.getThinkingLevel();
 				const agySummary = await handle.compactSession({
 					customInstructions: event.customInstructions,
+					model: ctx.model,
+					reasoning: level === "off" ? undefined : level,
 					signal: event.signal,
 				});
 				if (event.signal.aborted) return { cancel: true };
@@ -457,6 +700,7 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 		if (event.aborted) {
 			handle.abandonParkedTurn("Pi cancelled the turn.");
 			activity.cancel();
+			planWidget.clear();
 			return;
 		}
 		handle.abandonParkedTurn();
@@ -464,8 +708,12 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 
 	pi.on("session_shutdown", async () => {
 		session = undefined;
+		promptOptions = undefined;
 		readySessions.clear();
+		disposeFormatters();
 		activity.dispose();
+		planWidget.dispose();
+		autonomousCards.dispose();
 		await handle.dispose();
 	});
 }

@@ -5,8 +5,76 @@
 import type { Message, ToolResultMessage, UserMessage } from "@earendil-works/pi-ai";
 import type { AcpPromptBlock } from "./acp-wire.ts";
 
+/** Safe ceiling below `agy 1.6.x`'s empirically observed ~191,400-byte silent prompt truncation limit. */
+export const MAX_ACP_PROMPT_TEXT_BYTES = 185_000;
+
 export interface PromptRenderOptions {
 	forwardSlashCommands?: boolean;
+}
+
+function sliceUtf8Head(text: string, maxBytes: number): string {
+	let bytes = 0;
+	let end = 0;
+	for (const ch of text) {
+		const len = Buffer.byteLength(ch, "utf8");
+		if (bytes + len > maxBytes) break;
+		bytes += len;
+		end += ch.length;
+	}
+	return text.slice(0, end);
+}
+
+function sliceUtf8Tail(text: string, maxBytes: number): string {
+	const chars = [...text];
+	let bytes = 0;
+	let startIndex = chars.length;
+	for (let i = chars.length - 1; i >= 0; i--) {
+		const len = Buffer.byteLength(chars[i]!, "utf8");
+		if (bytes + len > maxBytes) break;
+		bytes += len;
+		startIndex = i;
+	}
+	return chars.slice(startIndex).join("");
+}
+
+/**
+ * Ensures total UTF-8 text across `blocks` stays under `maxBytes` (default 185 KB)
+ * while preserving the trailing user message intact (trimming earlier context blocks first).
+ */
+export function guardPromptBlockSize(
+	blocks: readonly AcpPromptBlock[],
+	maxBytes = MAX_ACP_PROMPT_TEXT_BYTES,
+): AcpPromptBlock[] {
+	let totalBytes = 0;
+	for (const block of blocks) {
+		if (block.type === "text") totalBytes += Buffer.byteLength(block.text, "utf8");
+	}
+	if (totalBytes <= maxBytes) return [...blocks];
+
+	const cloned = blocks.map((block) => (block.type === "text" ? { ...block } : block));
+	let excess = totalBytes - maxBytes;
+	for (let i = 0; i < cloned.length && excess > 0; i++) {
+		const block = cloned[i]!;
+		if (block.type !== "text") continue;
+		const bytes = Buffer.byteLength(block.text, "utf8");
+		const marker = "\n[... prompt truncated to fit Antigravity's 185 KB step limit ...]\n";
+		const markerBytes = Buffer.byteLength(marker, "utf8");
+		const targetBytes = Math.max(0, bytes - excess);
+		if (targetBytes <= markerBytes + 64) {
+			if (i < cloned.length - 1) {
+				block.text = "[... earlier prompt block omitted to fit Antigravity's 185 KB step limit ...]";
+				excess -= Math.max(0, bytes - Buffer.byteLength(block.text, "utf8"));
+				continue;
+			}
+		}
+		const keepBytes = Math.max(64, targetBytes - markerBytes);
+		const headBytes = Math.floor(keepBytes * 0.4);
+		const tailBytes = Math.max(0, keepBytes - headBytes);
+		const nextText = `${sliceUtf8Head(block.text, headBytes)}${marker}${sliceUtf8Tail(block.text, tailBytes)}`;
+		excess -= Math.max(0, bytes - Buffer.byteLength(nextText, "utf8"));
+		block.text = nextText;
+	}
+	return cloned;
 }
 
 export function userMessageToPromptBlocks(message: UserMessage, options?: PromptRenderOptions): AcpPromptBlock[] {
