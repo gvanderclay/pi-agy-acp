@@ -205,16 +205,24 @@ the provider starts an ephemeral loopback Streamable HTTP MCP server named
 ## Sessions, Model Switching, Forking & Compaction
 
 - **Same-provider switching (`agy → agy`):** switching between `agy-native/*`
-  models or changing thinking effort (`off`/`none`, `low`, `medium`, `high`,
-  `xhigh`, `max` as advertised) updates the active ACP session natively via
-  `session/set_config_option` with full server-side history preserved.
-- **Cross-provider switching (strict, no replay):** transcript replay and delta
-  injection are removed. Selecting another model alone does not lock out
-  Antigravity—switching back before another provider answers still works. Once
-  another provider has answered in the session (`non-agy → agy` with existing
-  turns, or `agy → non-agy → agy`), `model_select` shows a warning toast and
-  sending fails fast before launching `agy`. Start `/new` to use Antigravity.
-  This guard checks the full branch and survives Pi compaction.
+  models (e.g. `gemini-4-neon` → `gemini-helium`) or changing thinking effort
+  (`off`/`none`, `low`, `medium`, `high`, `xhigh`, `max` as advertised) updates
+  the active ACP session natively via `session/set_config_option` with full
+  server-side history preserved and zero handoff overhead.
+- **Cross-provider switching (Paseo-style bounded handoff, no raw replay):**
+  selecting another model alone does not disturb Antigravity—switching back
+  before another provider answers reuses the warm ACP session untouched. Once
+  another provider has answered:
+  - **`other → agy`:** `model_select` shows an info notice, and your first
+    message starts a fresh ACP session (`session/new`) with a bounded
+    `<chat-history-summary>` (at most 80 items / 100,000 chars; thinking blocks
+    and raw tool outputs stripped; each tool call summarized to a single <=200
+    char line; Pi session file path included).
+  - **`agy → other → agy`:** keeps/resumes the existing Agy ACP session
+    (preserving its earlier history and prefix cache) and prepends a bounded
+    `<chat-history-summary>` covering only the intervening foreign turns.
+  - Subsequent turns send only the new user prompt. Failed `session/resume` or
+    `session/fork` still fails fast without replaying history.
 - **Reuse, resume, `/fork`, and `/tree`:** each Agy reply records its ACP
   session ID (and optional message ID). Subsequent turns reuse the currently
   bound worker/session in place, and reconnect via `session/resume` after a
@@ -285,7 +293,7 @@ Google.
 | Stock binary & auth | Spawns stock `agy acp` with honest `clientInfo` (`pi-agy-acp`) for model turns and sessions (plus `agy --version` and `agy usage --json` for read-only diagnostics/quota). Never reads, copies, or forwards OAuth/credential/token files; never sets `SSH_CONNECTION`; never runs login automatically. |
 | Prompt & built-in ownership | Never passes `--agent`, `--dangerously-skip-permissions`, or `--include-default-customizations=false`. Only appends configured role sections and `--append-system-prompt` via `_meta.antigravity.systemPrompt.append`. Built-in Pi tools (`read`, `write`, `edit`, `bash`, `codemode`, `grep`, `find`, `ls`, `builtin:*`) and `agy_*` are never projected over MCP. |
 | No stateless Agy proxying | Stateless side requests never execute on `agy-native`; they fail fast by default or delegate to an explicitly configured non-Agy, non-virtual `sideRequestModel`. |
-| Conversation state ownership | Uses official ACP `session/new`, `session/resume`, `session/fork`, `session/list`, and `session/load`. Contains no SQLite access and no transcript replay/delta injection. |
+| Conversation state ownership | Uses official ACP `session/new`, `session/resume`, `session/fork`, `session/list`, and `session/load`. Contains no SQLite access and never falls back to raw transcript replay on failed `resume`/`fork`. Cross-provider switches use a one-time, Paseo-style bounded `<chat-history-summary>` (80 items / 100k chars, no thinking or raw tool outputs). |
 | Extension boundaries | Uses only official ACP JSON-RPC, official `PreToolUse` hooks (`config/hooks.json`), and an opt-in token-authenticated loopback HTTP MCP server (`host`). Activity UI reads ACP updates only (no private state-file polling). |
 | Security & headless defaults | Loopback `Host`/`Origin` validation, `timingSafeEqual` token auth, and 4 MiB body limits on both HTTP servers. Config is global-only (`~/.pi/agent/agy-native.json`). Headless permissions and elicitation fail closed unless explicitly authorized. |
 

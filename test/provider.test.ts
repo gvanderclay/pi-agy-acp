@@ -517,21 +517,78 @@ test("a side request is refused without sending its transcript or disturbing the
 	assert.equal(transport.prompts[1].sessionId, "acp-1");
 });
 
-test("returning to Agy after another model answered does not touch the bound session", async (t) => {
+test("returning to Agy after another model answered keeps the bound session and sends a bounded intervening summary once", async (t) => {
 	const { transport, send, handle } = setup();
 	t.after(() => handle.dispose());
+	transport.promptImpl = async ({ sessionId }) => {
+		transport.text(sessionId, "Agy reply");
+		return { stopReason: "end_turn", usage: USAGE };
+	};
 	const first = user("hello", 1);
 	const reply = await send([first]);
 	const other: AssistantMessage = {
 		...reply, provider: "anthropic", model: "claude", responseId: undefined,
 		content: [{ type: "text", text: "Claude answered" }], timestamp: reply.timestamp + 2,
 	};
-	const result = await send([first, reply, user("question for claude", reply.timestamp + 1), other, user("back", reply.timestamp + 3)]);
-	assert.equal(result.stopReason, "error");
-	assert.match(result.errorMessage ?? "", /Another model answered after Antigravity/);
+	const afterSwitch = [first, reply, user("question for claude", reply.timestamp + 1), other, user("back", reply.timestamp + 3)];
+	const returned = await send(afterSwitch);
+	assert.equal(returned.stopReason, "stop");
 	assert.equal(transport.createdSessions.length, 1);
 	assert.equal(transport.resumedSessions.length, 0);
-	assert.deepEqual(transport.prompts.map(promptText), ["hello"]);
+	assert.equal(transport.prompts.length, 2);
+	assert.equal(transport.prompts[1].sessionId, "acp-1");
+	assert.equal(transport.prompts[1].prompt.length, 2);
+	assert.match(promptText(transport.prompts[1]), /<chat-history-summary>[\s\S]*Intervening chat history[\s\S]*question for claude[\s\S]*Claude answered[\s\S]*<\/chat-history-summary>/);
+	assert.doesNotMatch(promptText(transport.prompts[1]), /\[User\] hello/);
+	assert.equal(transport.prompts[1].prompt[1]?.type === "text" ? transport.prompts[1].prompt[1].text : "", "back");
+
+	// Next Agy turn after returning sends only the new user prompt (no repeated summary).
+	const next = await send([...afterSwitch, returned, user("follow up", returned.timestamp + 1)]);
+	assert.equal(next.stopReason, "stop");
+	assert.equal(promptText(transport.prompts[2]), "follow up");
+});
+
+test("switching from another model into Agy starts a fresh session with a bounded summary once", async (t) => {
+	const { transport, send, handle } = setup();
+	t.after(() => handle.dispose());
+	transport.promptImpl = async ({ sessionId }) => {
+		transport.text(sessionId, "Agy took over");
+		return { stopReason: "end_turn", usage: USAGE };
+	};
+	const foreign: AssistantMessage = {
+		role: "assistant",
+		content: [
+			{ type: "thinking", thinking: "hidden" },
+			{ type: "text", text: "OpenAI answered" },
+			{ type: "toolCall", id: "t1", name: "edit", arguments: { path: "src/app.ts" } },
+		],
+		api: "openai-responses",
+		provider: "openai",
+		model: "gpt-5",
+		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+		stopReason: "stop",
+		timestamp: 2,
+	};
+	const tr: ToolResultMessage = {
+		role: "toolResult",
+		toolCallId: "t1",
+		toolName: "edit",
+		content: [{ type: "text", text: "RAW TOOL DUMP" }],
+		isError: false,
+		timestamp: 3,
+	};
+	const messages: Message[] = [user("initial question", 1), foreign, tr, user("continue on agy", 4)];
+	const firstAgy = await send(messages);
+	assert.equal(firstAgy.stopReason, "stop");
+	assert.equal(transport.createdSessions.length, 1);
+	assert.match(promptText(transport.prompts[0]), /<chat-history-summary>[\s\S]*openai\/gpt-5[\s\S]*initial question[\s\S]*OpenAI answered[\s\S]*\[Edit\] src\/app\.ts[\s\S]*<\/chat-history-summary>/);
+	assert.doesNotMatch(promptText(transport.prompts[0]), /RAW TOOL DUMP|hidden/);
+	assert.equal(transport.prompts[0].prompt[1]?.type === "text" ? transport.prompts[0].prompt[1].text : "", "continue on agy");
+
+	const secondAgy = await send([...messages, firstAgy, user("next question", firstAgy.timestamp + 1)]);
+	assert.equal(secondAgy.stopReason, "stop");
+	assert.equal(transport.createdSessions.length, 1);
+	assert.equal(promptText(transport.prompts[1]), "next question");
 });
 
 test("a diverged branch without a native continuation fails instead of sending kept messages", async (t) => {

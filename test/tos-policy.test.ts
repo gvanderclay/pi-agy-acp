@@ -7,7 +7,7 @@ import { normalizeContext, type AssistantMessage, type Message, type UserMessage
 import { loadAgyNativeConfig, selectMcpTools } from "../src/config.ts";
 import { BASELINE_MODELS, createAgyNativeProvider, type AgyNativeProviderHandle } from "../src/provider.ts";
 import { newAssistantMessage } from "../src/stream-writer.ts";
-import { assertValidAgySpawnArgs, isSessionIncompatibleWithAgy, validateTurnContinuity } from "../src/tos-policy.ts";
+import { assertValidAgySpawnArgs, describeAgyHandoff, validateTurnContinuity } from "../src/tos-policy.ts";
 
 const neon = BASELINE_MODELS.find((model) => model.id === "gemini-4-neon")!;
 const carbon = BASELINE_MODELS.find((model) => model.id === "gemini-4-carbon")!;
@@ -75,22 +75,21 @@ test("only user messages after the continued mark can become a follow-up prompt"
 	}, ...users];
 	assert.deepEqual(validateTurnContinuity({ warm: false, conversation: users, mark: undefined }), { ok: true, unseenUsers: users });
 	assert.deepEqual(validateTurnContinuity({ warm: true, conversation, mark }), { ok: true, unseenUsers: users });
-	assert.equal(isSessionIncompatibleWithAgy(conversation), undefined);
+	assert.equal(describeAgyHandoff(conversation), undefined);
 	assert.deepEqual(validateTurnContinuity({ warm: false, conversation: users, mark }), {
 		ok: false,
 		reason: "Antigravity could not resume or fork this conversation without replaying history. Start a new Pi session (/new) to continue with Antigravity.",
 	});
 });
 
-test("a retired parent is eligible for a native fork, but not after a foreign answer", () => {
-	const retired = new Set(["original"]);
-	assert.equal(isSessionIncompatibleWithAgy([agy], retired), undefined);
-	assert.equal(isSessionIncompatibleWithAgy([agy, foreign], retired), isSessionIncompatibleWithAgy([agy, foreign]));
+test("a retired parent stays pure without foreign answers, and detects intervening handoff after a foreign answer", () => {
+	assert.equal(describeAgyHandoff([agy]), undefined);
+	assert.equal(describeAgyHandoff([agy, foreign])?.kind, "intervening");
+	assert.equal(describeAgyHandoff([user("hi", 1), foreign])?.kind, "initial");
 });
 
-test("a full-branch refusal survives compaction and prevents ACP startup", async (t) => {
-	const incompatibleReason = isSessionIncompatibleWithAgy([agy, foreign]);
-	assert.ok(incompatibleReason);
+test("an explicit incompatibleReason fails fast and prevents ACP startup", async (t) => {
+	const incompatibleReason = "Session explicitly blocked";
 	let starts = 0;
 	const handle = createAgyNativeProvider({
 		geminiDir: tmpdir(), cacheDir: tmpdir(), permissions: "agy",
@@ -107,34 +106,36 @@ test("a full-branch refusal survives compaction and prevents ACP startup", async
 	assert.equal(starts, 0);
 });
 
-test("both foreign-model switches fail with the selection warning before creating a transport", async (t) => {
-	let starts = 0;
-	const handle = createAgyNativeProvider({
-		geminiDir: tmpdir(), cacheDir: tmpdir(), permissions: "agy",
-		createTransport: () => { starts++; throw new Error("unexpected transport"); },
+test("cross-provider switches build bounded handoff slices without raw replay on normal turns", () => {
+	const initial = validateTurnContinuity({
+		warm: false,
+		conversation: [user("first", 1), foreign, user("switch", 5)],
+		mark: undefined,
 	});
-	t.after(() => handle.dispose());
-	handle.syncSession({ piSessionId: "pi", cwd: tmpdir() });
-	for (const { messages, reason } of [
-		{
-			messages: [agy, { ...foreign, timestamp: agy.timestamp }, user("switch", 5)],
-			reason: "Another model answered after Antigravity in this session. Antigravity cannot replay other models' turns; start a new Pi session (/new) or stay on the other model.",
-		},
-		{
-			messages: [user("first", 1), foreign, user("switch", 5)],
-			reason: "Antigravity cannot continue a session with turns from another model. Start a new Pi session (/new) to use Antigravity.",
-		},
-		{
-			messages: [user("first", 1), agy, user("other", 3), foreign, user("back", 5)],
-			reason: "Another model answered after Antigravity in this session. Antigravity cannot replay other models' turns; start a new Pi session (/new) or stay on the other model.",
-		},
-	]) {
-		assert.equal(isSessionIncompatibleWithAgy(messages), reason);
-		const reply = await send(handle, messages);
-		assert.equal(reply.stopReason, "error");
-		assert.equal(reply.errorMessage, reason);
-		assert.equal(starts, 0);
-	}
+	assert.equal(initial.ok, true);
+	assert.equal(initial.handoff?.kind, "initial");
+	assert.deepEqual(initial.handoff?.messages, [user("first", 1), foreign]);
+	assert.deepEqual(initial.unseenUsers, [user("switch", 5)]);
+
+	const intervening = validateTurnContinuity({
+		warm: true,
+		conversation: [user("first", 1), agy, user("other", 3), foreign, user("back", 5)],
+		mark: { acpSessionId: "original", timestamp: agy.timestamp },
+	});
+	assert.equal(intervening.ok, true);
+	assert.equal(intervening.handoff?.kind, "intervening");
+	assert.deepEqual(intervening.handoff?.messages, [user("other", 3), foreign]);
+	assert.deepEqual(intervening.unseenUsers, [user("back", 5)]);
+
+	// Tied timestamp foreign reply still triggers intervening handoff when anchor was compacted.
+	const tied = validateTurnContinuity({
+		warm: true,
+		conversation: [{ ...foreign, timestamp: agy.timestamp }, user("switch", 5)],
+		mark: { acpSessionId: "original", timestamp: agy.timestamp },
+	});
+	assert.equal(tied.ok, true);
+	assert.equal(tied.handoff?.kind, "intervening");
+	assert.deepEqual(tied.unseenUsers, [user("switch", 5)]);
 });
 
 for (const forwardSlashCommands of [false, true]) {

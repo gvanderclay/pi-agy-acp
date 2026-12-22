@@ -867,7 +867,7 @@ test("session/list is scoped to cwd and session/load persists into the next prom
 	assert.equal(handle.getSessionStatus().mode, "accept-edits");
 });
 
-test("/agy sessions load persists a branch marker that continues the next prompt and still guards foreign answers", async (t) => {
+test("/agy sessions load persists a branch marker that continues the next prompt and hands off intervening foreign answers", async (t) => {
 	let view = {
 		branchMark: undefined as { acpSessionId: string; timestamp: number } | undefined,
 		incompatibleReason: undefined as string | undefined,
@@ -909,10 +909,13 @@ test("/agy sessions load persists a branch marker that continues the next prompt
 		stopReason: "stop",
 		timestamp: 3000,
 	};
-	const blocked = await send([user("next prompt", 0), foreign, user("after", 3001)]);
-	assert.equal(blocked.stopReason, "error");
-	assert.match(blocked.errorMessage ?? "", /Another model answered after Antigravity/);
-	assert.equal(transport.prompts.length, 1);
+	const continued = await send([user("next prompt", 0), foreign, user("after", 3001)]);
+	assert.equal(continued.stopReason, "stop");
+	assert.equal(transport.createdSessions.length, 0);
+	assert.equal(transport.prompts.length, 2);
+	assert.equal(transport.prompts[1]?.sessionId, "s-loaded");
+	assert.match(transport.prompts[1]?.prompt[0]?.type === "text" ? transport.prompts[1].prompt[0].text : "", /<chat-history-summary>[\s\S]*other model[\s\S]*<\/chat-history-summary>/);
+	assert.equal(transport.prompts[1]?.prompt[1]?.type === "text" ? transport.prompts[1].prompt[1].text : "", "after");
 
 	const forkEntries = [
 		...entries,

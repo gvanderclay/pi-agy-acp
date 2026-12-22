@@ -76,10 +76,16 @@ export function retiredAgySessions(entries: readonly AgyEntryLike[]): Set<string
 
 /** What the Pi session file says about Agy sessions, beyond the messages in the request. */
 export interface SessionView {
-	/** Full-branch refusal, including turns hidden by Pi compaction. */
+	/** Explicit refusal reason (if a caller wants to block ACP startup). */
 	incompatibleReason?: string;
 	/** The newest Agy reply on the current branch, even if compaction dropped it from the request. */
 	branchMark: AgyTurnMark | undefined;
+	/** Full branch conversation messages (including turns hidden by Pi compaction). */
+	branchMessages?: readonly Message[];
+	/** Path to the current Pi session file, if persisted on disk. */
+	sessionFile?: string;
+	/** Display name of the current Pi session, if set. */
+	sessionName?: string;
 	/** The newest Agy reply anywhere in the session file for this Agy session. */
 	latestTimestamp(acpSessionId: string): number | undefined;
 	/** Agy sessions this Pi session must not continue (they belong to the session it was forked from). */

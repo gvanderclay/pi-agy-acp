@@ -23,6 +23,7 @@ import { isRecord, type AcpAgentInfo, type AcpPromptBlock, type AcpSessionSummar
 import { forwardable, type ApprovedToolResult } from "./approval.ts";
 import { createTurnBridge, type TurnBridgeOptions } from "./bridge-turn.ts";
 import { DEFAULT_SYSTEM_PROMPT_SECTIONS, type AgyMode, type AgyPermissionsMode } from "./config.ts";
+import { buildCrossProviderHandoff } from "./handoff.ts";
 import { GATE_URL_ENV, installHook, type GateServer } from "./hook-gate.ts";
 import { AGY_API, AGY_PROVIDER_ID, createModelCatalog } from "./models.ts";
 import { userMessagesToPromptBlocks } from "./prompt.ts";
@@ -203,18 +204,31 @@ export function createAgyNativeProvider(options: AgyNativeProviderOptions): AgyN
 					return;
 				}
 				const conversation = forwardable(context.messages, context.messages);
+				const branchConversation = view?.branchMessages ? forwardable(view.branchMessages, view.branchMessages) : undefined;
 				const mark = view ? view.branchMark : latestAgyTurnMark(conversation);
-				const continuity = validateTurnContinuity({ warm: mark !== undefined, conversation, mark });
+				const continuity = validateTurnContinuity({ warm: mark !== undefined, conversation, mark, branchConversation });
 				if (!continuity.ok) {
 					writer.fail("error", continuity.reason);
 					return;
 				}
 				if (await bridge.resumeParkedTurn(turn)) return;
-				const promptBlocks = userMessagesToPromptBlocks(continuity.unseenUsers, options);
-				if (promptBlocks.length === 0) {
+				const userBlocks = userMessagesToPromptBlocks(continuity.unseenUsers, options);
+				if (userBlocks.length === 0) {
 					writer.fail("error", "No prompt content found to send to Antigravity.");
 					return;
 				}
+				const handoffText = continuity.handoff
+					? buildCrossProviderHandoff({
+							kind: continuity.handoff.kind,
+							messages: continuity.handoff.messages,
+							cwd: sessions.cwd,
+							sessionName: view?.sessionName,
+							sessionFile: view?.sessionFile,
+						})
+					: undefined;
+				const promptBlocks: AcpPromptBlock[] = handoffText
+					? [{ type: "text", text: handoffText }, ...userBlocks]
+					: userBlocks;
 
 				session = await sessions.acquireSession(bridge.ensureMcpServers, context.messages, model, streamOptions, view ?? null);
 				const rewritten = (await streamOptions?.onPayload?.({ sessionId: session.sessionId, prompt: promptBlocks }, model)) as

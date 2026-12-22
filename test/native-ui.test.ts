@@ -238,21 +238,21 @@ test("Pi cancels the wire reply when a pending form is answered after its Agy tu
 	assert.ok(dialogSignal?.aborted);
 });
 
-test("Pi warns on selection only for an incompatible current branch, including turns hidden by compaction", async (t) => {
-	const warnings: string[] = [];
+test("Pi notifies on model switch only when foreign turns need handoff, including turns hidden by compaction", async (t) => {
+	const notices: string[] = [];
 	const { session, fake, neon, carbon } = await setup(t, {
-		notify: (message, type) => { if (type === "warning") warnings.push(message); },
+		notify: (message, type) => { if (type === "info") notices.push(message); },
 	});
 	const manager = session.sessionManager;
 	await session.setModel(fake);
 	await session.setModel(neon);
-	assert.equal(warnings.length, 0);
+	assert.equal(notices.length, 0);
 	await session.setModel(fake);
 	const beforeForeign = manager.getLeafId()!;
 	manager.appendMessage({ ...newAssistantMessage(fake), timestamp: 1 });
 	await session.setModel(neon);
-	assert.match(warnings[0], /turns from another model.*\/new/);
-	warnings.length = 0;
+	assert.match(notices[0], /Switching to Antigravity: a bounded summary of prior turns/);
+	notices.length = 0;
 	manager.branch(beforeForeign);
 	const anchor = manager.appendMessage({ ...newAssistantMessage(neon), timestamp: 1, responseId: "agy:original" });
 	await session.setModel(carbon);
@@ -260,13 +260,47 @@ test("Pi warns on selection only for an incompatible current branch, including t
 	manager.appendMessage({ ...newAssistantMessage(fake), timestamp: 2 });
 	manager.appendCompaction("summary", null, 100);
 	assert.ok(!manager.buildSessionContext().messages.some((m) => m.role === "assistant"));
-	assert.equal(warnings.length, 0);
+	assert.equal(notices.length, 0);
 	await session.setModel(neon);
-	assert.match(warnings[0], /Another model answered after Antigravity.*\/new/);
+	assert.match(notices[0], /Returning to Antigravity: a bounded summary of intervening turns/);
 	await session.setModel(fake);
 	manager.branch(anchor);
 	await session.setModel(neon);
-	assert.equal(warnings.length, 1);
+	assert.equal(notices.length, 1);
+});
+
+test("switching fake -> agy -> agy -> fake -> compaction -> agy hands off bounded context only after foreign replies", async (t) => {
+	const { session, fake, neon, carbon } = await setup(t);
+	const manager = session.sessionManager;
+
+	// 1) Foreign model answers first, then switch to Agy (neon) -> initial <chat-history-summary> prepended.
+	await session.setModel(fake);
+	await session.prompt("start on fake");
+	await session.setModel(neon);
+	await session.prompt("continue");
+	const firstAgyPrompt = JSON.parse(session.getLastAssistantText() ?? "null") as Array<{ type: string; text?: string }>;
+	assert.equal(firstAgyPrompt.length, 2);
+	assert.match(firstAgyPrompt[0]?.text ?? "", /<chat-history-summary>[\s\S]*fake\/model[\s\S]*start on fake[\s\S]*<\/chat-history-summary>/);
+	assert.equal(firstAgyPrompt[1]?.text, "continue");
+
+	// 2) Same-provider switch (agy neon -> agy carbon) sends ONLY the new user message (no handoff summary).
+	await session.setModel(carbon);
+	await session.prompt("continue");
+	const secondAgyPrompt = JSON.parse(session.getLastAssistantText() ?? "null") as Array<{ type: string; text?: string }>;
+	assert.deepEqual(secondAgyPrompt, [{ type: "text", text: "continue" }]);
+
+	// 3) Foreign model answers again, Pi compacts it away, then return to Agy -> intervening summary still delivered via full branch.
+	await session.setModel(fake);
+	await session.prompt("mid-session fake question");
+	manager.appendCompaction("compacted away", null, 100);
+	assert.ok(!manager.buildSessionContext().messages.some((m) => m.role === "assistant"));
+	await session.setModel(neon);
+	await session.prompt("continue");
+	const returnedAgyPrompt = JSON.parse(session.getLastAssistantText() ?? "null") as Array<{ type: string; text?: string }>;
+	assert.equal(returnedAgyPrompt.length, 2);
+	assert.match(returnedAgyPrompt[0]?.text ?? "", /<chat-history-summary>[\s\S]*Intervening chat history[\s\S]*mid-session fake question[\s\S]*<\/chat-history-summary>/);
+	assert.doesNotMatch(returnedAgyPrompt[0]?.text ?? "", /start on fake/);
+	assert.equal(returnedAgyPrompt[1]?.text, "continue");
 });
 
 test("all registered approval cards render partial, failed and expandable output within the available width", async (t) => {

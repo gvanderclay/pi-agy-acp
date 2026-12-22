@@ -33,7 +33,7 @@ import {
 	createAgyNativeProvider,
 	type SessionView,
 } from "./provider.ts";
-import { isSessionIncompatibleWithAgy } from "./tos-policy.ts";
+import { describeAgyHandoff } from "./tos-policy.ts";
 import { ActivityWidget } from "./activity-widget.ts";
 import { isRecord, type AcpPermissionRequest } from "./acp-wire.ts";
 import {
@@ -182,9 +182,11 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 				latest.set(mark.acpSessionId, previous === undefined ? mark.timestamp : Math.max(previous, mark.timestamp));
 			}
 			const messages = branchConversationMessages(branch);
-			const view = {
+			const view: SessionView = {
 				branchMark: latestMark(branch),
-				incompatibleReason: isSessionIncompatibleWithAgy(messages),
+				branchMessages: messages,
+				sessionFile: manager.getSessionFile(),
+				sessionName: pi.getSessionName(),
 				latestTimestamp: (acpSessionId: string) => latest.get(acpSessionId),
 				retired: retiredAgySessions(all),
 			};
@@ -400,8 +402,8 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 		syncTools(event.model.provider === AGY_PROVIDER_ID);
 		if (event.model.provider !== AGY_PROVIDER_ID) return;
 		if (event.previousModel?.provider === AGY_PROVIDER_ID) return;
-		const reason = isSessionIncompatibleWithAgy(branchConversationMessages(ctx.sessionManager.getBranch()));
-		if (reason) ctx.ui.notify(reason, "warning");
+		const handoff = describeAgyHandoff(branchConversationMessages(ctx.sessionManager.getBranch()));
+		if (handoff) ctx.ui.notify(handoff.notice, "info");
 	});
 
 	// Agy keeps the full conversation, so it is not sent the fixed summary written below.
