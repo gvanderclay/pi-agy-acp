@@ -95,8 +95,9 @@ export interface AgyNativeProviderHandle {
 	runApprovedTool(toolCallId: string, signal: AbortSignal | undefined): Promise<ApprovedToolResult>;
 	abandonParkedTurn(reason?: string): void;
 	isTurnActive(): boolean;
-	getSessionStatus(): { sessionId?: string; mode?: string; configuredMode?: AgyMode };
-	setMode(mode: AgyMode, signal?: AbortSignal): Promise<{ sessionId?: string; mode: string }>;
+	getSessionStatus(): { sessionId?: string; mode?: string; configuredMode?: AgyMode; binaryUpdated?: boolean };
+	setMode(mode: AgyMode, signal?: AbortSignal, persist?: boolean): Promise<{ sessionId?: string; mode: string }>;
+	restart(): Promise<void>;
 	listSessions(options: { cwd: string; signal?: AbortSignal }): Promise<AcpSessionSummary[]>;
 	loadSession(sessionId: string, options: { cwd: string; signal?: AbortSignal }): Promise<{ sessionId: string; mode?: string }>;
 	probeAgentInfo(signal?: AbortSignal): Promise<AcpAgentInfo>;
@@ -303,6 +304,9 @@ export function createAgyNativeProvider(options: AgyNativeProviderOptions): AgyN
 		gate: bridge.gate,
 		syncSession(ctx: SessionSyncContext): void {
 			abandonParkedTurn("Pi switched session or branch.");
+			if (activePiSessionId !== undefined && activePiSessionId !== ctx.piSessionId) {
+				sessions.clearSessionMode();
+			}
 			activePiSessionId = ctx.piSessionId;
 			sessions.cwd = ctx.cwd;
 		},
@@ -313,9 +317,13 @@ export function createAgyNativeProvider(options: AgyNativeProviderOptions): AgyN
 		abandonParkedTurn,
 		isTurnActive,
 		getSessionStatus: () => sessions.getSessionStatus(),
-		async setMode(mode: AgyMode, signal?: AbortSignal): Promise<{ sessionId?: string; mode: string }> {
+		async setMode(mode: AgyMode, signal?: AbortSignal, persist = false): Promise<{ sessionId?: string; mode: string }> {
 			assertIdleForMutation();
-			return sessions.changeMode(mode, signal);
+			return sessions.changeMode(mode, signal, persist);
+		},
+		async restart(): Promise<void> {
+			assertIdleForMutation();
+			await sessions.dispose();
 		},
 		async listSessions({ cwd, signal }: { cwd: string; signal?: AbortSignal }): Promise<AcpSessionSummary[]> {
 			try {

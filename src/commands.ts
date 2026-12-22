@@ -13,8 +13,9 @@ import { LOADED_SESSION_ENTRY_TYPE, LOADED_SESSION_MARK_TIMESTAMP } from "./sess
 export const AGY_COMMAND_MODES: readonly AgyMode[] = ["default", "accept-edits", "auto", "plan"];
 
 export interface AgyCommandHandle {
-	getSessionStatus(): { sessionId?: string; mode?: string; configuredMode?: AgyMode };
-	setMode(mode: AgyMode, signal?: AbortSignal): Promise<{ sessionId?: string; mode: string }>;
+	getSessionStatus(): { sessionId?: string; mode?: string; configuredMode?: AgyMode; binaryUpdated?: boolean };
+	setMode(mode: AgyMode, signal?: AbortSignal, persist?: boolean): Promise<{ sessionId?: string; mode: string }>;
+	restart?(): Promise<void>;
 	listSessions(options: { cwd: string; signal?: AbortSignal }): Promise<AcpSessionSummary[]>;
 	loadSession(sessionId: string, options: { cwd: string; signal?: AbortSignal }): Promise<{ sessionId: string; mode?: string }>;
 	probeAgentInfo(signal?: AbortSignal): Promise<AcpAgentInfo>;
@@ -27,6 +28,7 @@ export interface AgyCommandHandle {
 export interface AgyCommandDeps {
 	configPath: string;
 	config: AgyNativeConfig;
+	configWarnings?: readonly string[];
 	geminiDir: string;
 	cacheDir: string;
 	debugLogPath: string;
@@ -165,7 +167,7 @@ function findUsageContainers(value: unknown, depth = 0): { groups: unknown[] } |
 	if (!isRecord(value)) return undefined;
 	if (Array.isArray(value.groups)) return { groups: value.groups };
 	if (Array.isArray(value.buckets)) return { groups: [value] };
-	for (const key of ["quotaSummary", "quota_summary", "quota", "result", "data"]) {
+	for (const key of ["command", "quotaSummary", "quota_summary", "quota", "result", "data"]) {
 		if (key in value) {
 			const found = findUsageContainers(value[key], depth + 1);
 			if (found) return found;
@@ -300,6 +302,7 @@ async function runStatus(ctx: ExtensionCommandContext, deps: AgyCommandDeps): Pr
 		`Sandbox: ${deps.config.sandbox ? "on" : "off"}`,
 		`Projected MCP tools: ${projected.length > 0 ? projected.join(", ") : "none"}`,
 		`sideRequestModel: ${deps.config.sideRequestModel ?? "not configured (side requests refused)"}`,
+		...(status.binaryUpdated ? ["Worker notice: agy binary was updated on disk; run /agy restart when ready."] : []),
 	];
 	notify(ctx, lines.join("\n"));
 }
@@ -325,7 +328,7 @@ async function runDoctor(ctx: ExtensionCommandContext, deps: AgyCommandDeps): Pr
 		const authMethods = agentInfo.authMethods.map((method) => method.id).join(", ") || "none advertised";
 		add(
 			"ok",
-			`ACP initialize: ${agentInfo.name} ${agentInfo.version}; resume=${agentInfo.supportsResume ? "yes" : "no"}, fork=${agentInfo.supportsFork === true ? "yes" : "no"}, list=${agentInfo.supportsList === true ? "yes" : "no"}, systemPrompt.append=${agentInfo.supportsSystemPromptAppend ? "yes" : "no"}; auth methods: ${authMethods}`,
+			`ACP initialize: ${agentInfo.name} ${agentInfo.version}; resume=${agentInfo.supportsResume ? "yes" : "no"}, fork=${agentInfo.supportsFork === true ? "yes" : "no"}, list=${agentInfo.supportsList === true ? "yes" : "no"}, load=${agentInfo.supportsLoad === true ? "yes" : "no"}, systemPrompt.append=${agentInfo.supportsSystemPromptAppend ? "yes" : "no"}; auth methods: ${authMethods}`,
 		);
 	} catch (error) {
 		add("fail", `ACP initialize: ${errorText(error)}`);
@@ -377,6 +380,12 @@ async function runDoctor(ctx: ExtensionCommandContext, deps: AgyCommandDeps): Pr
 		add("ok", "ToS policy configuration: no reserved Pi tools projected; side requests never run on Agy (configuration check only, not binary provenance)");
 	}
 
+	for (const warning of deps.configWarnings ?? []) {
+		add("warn", `Config: ${warning}`);
+	}
+	if (deps.handle.getSessionStatus().binaryUpdated) {
+		add("warn", "Worker: agy binary was updated on disk; run /agy restart when ready.");
+	}
 	const debugEnabled = deps.isDebugEnabled?.() ?? process.env.PI_AGY_ACP_DEBUG === "1";
 	add("info", `Debug log: ${deps.debugLogPath} (${debugEnabled ? "enabled" : "disabled; set PI_AGY_ACP_DEBUG=1 to enable"})`);
 
@@ -447,7 +456,7 @@ async function runMode(ctx: ExtensionCommandContext, deps: AgyCommandDeps, rest:
 	const mode = requested as AgyMode;
 	let changed: { sessionId?: string; mode: string };
 	try {
-		changed = await deps.handle.setMode(mode, ctx.signal);
+		changed = await deps.handle.setMode(mode, ctx.signal, saveDefault);
 	} catch (error) {
 		notify(ctx, `Failed to set Agy mode: ${errorText(error)}`, "error");
 		return;
@@ -543,6 +552,23 @@ async function runSessions(ctx: ExtensionCommandContext, deps: AgyCommandDeps): 
 	}
 }
 
+async function runRestart(ctx: ExtensionCommandContext, deps: AgyCommandDeps): Promise<void> {
+	if (!canMutate(ctx, deps)) {
+		notify(ctx, "Cannot restart Antigravity worker while a turn is active or messages are pending.", "error");
+		return;
+	}
+	if (!deps.handle.restart) {
+		notify(ctx, "Worker restart is unavailable.", "error");
+		return;
+	}
+	try {
+		await deps.handle.restart();
+		notify(ctx, "Antigravity worker restarted. Your next prompt will start a fresh process and resume the conversation.");
+	} catch (error) {
+		notify(ctx, `Failed to restart Antigravity worker: ${errorText(error)}`, "error");
+	}
+}
+
 function runLogin(ctx: ExtensionCommandContext, deps: AgyCommandDeps): void {
 	const binary = deps.resolveBinary();
 	notify(
@@ -551,6 +577,17 @@ function runLogin(ctx: ExtensionCommandContext, deps: AgyCommandDeps): void {
 	);
 }
 
+const AGY_SUBCOMMANDS = [
+	{ name: "status", description: "Show binary, permissions, mode, session, sandbox, MCP tools, sideRequestModel" },
+	{ name: "doctor", description: "Zero-token health check (binary, ACP initialize, auth, hook, MCP, config)" },
+	{ name: "usage", description: "Show session usage and quota for Pi's ACP profile" },
+	{ name: "mode", description: `Switch Agy mode [${AGY_COMMAND_MODES.join("|")}] [--save]` },
+	{ name: "sessions", description: "List and load Agy sessions for this cwd" },
+	{ name: "restart", description: "Dispose the warm Antigravity worker so the next turn starts fresh" },
+	{ name: "login", description: "Show the isolated ACP profile sign-in command without running it" },
+	{ name: "help", description: "Show /agy command help" },
+] as const;
+
 const COMMAND_HELP = [
 	"Usage: /agy <command>",
 	"  status                         Show binary, permissions, mode, session, sandbox, MCP tools, sideRequestModel",
@@ -558,8 +595,44 @@ const COMMAND_HELP = [
 	"  usage                          Show session usage and quota for Pi's ACP profile (falls back to default CLI account)",
 	`  mode [${AGY_COMMAND_MODES.join("|")}] [--save]  Switch Agy mode for this session (or --save as default)`,
 	"  sessions                       List Agy sessions for this cwd; load one interactively into an empty Pi branch",
+	"  restart                        Dispose the warm Antigravity worker so the next turn starts fresh",
 	"  login                          Show the isolated ACP profile sign-in command without running it",
 ].join("\n");
+
+export function getAgyArgumentCompletions(argumentPrefix: string): Array<{ value: string; label: string; description?: string }> | null {
+	const trimmedStart = argumentPrefix.trimStart();
+	const hasTrailingSpace = /\s$/.test(argumentPrefix);
+	const tokens = trimmedStart ? trimmedStart.split(/\s+/) : [];
+	if (tokens.length === 0 || (tokens.length === 1 && !hasTrailingSpace)) {
+		const needle = (tokens[0] ?? "").toLowerCase();
+		const matches = AGY_SUBCOMMANDS.filter((item) => item.name.startsWith(needle)).map((item) => ({
+			value: item.name,
+			label: item.name,
+			description: item.description,
+		}));
+		return matches.length > 0 ? matches : null;
+	}
+	if (tokens[0]?.toLowerCase() === "mode") {
+		if (tokens.length === 1 || (tokens.length === 2 && !hasTrailingSpace)) {
+			const needle = (tokens[1] ?? "").toLowerCase();
+			const matches = AGY_COMMAND_MODES.filter((mode) => mode.startsWith(needle)).map((mode) => ({
+				value: `mode ${mode}`,
+				label: mode,
+			}));
+			return matches.length > 0 ? matches : null;
+		}
+		if (
+			AGY_COMMAND_MODES.includes(tokens[1]?.toLowerCase() as AgyMode) &&
+			(tokens.length === 2 || (tokens.length === 3 && !hasTrailingSpace))
+		) {
+			const needle = (tokens[2] ?? "").toLowerCase();
+			if ("--save".startsWith(needle)) {
+				return [{ value: `mode ${tokens[1]!.toLowerCase()} --save`, label: "--save", description: "Save as default in agy-native.json" }];
+			}
+		}
+	}
+	return null;
+}
 
 export async function handleAgyCommand(
 	args: string,
@@ -587,6 +660,9 @@ export async function handleAgyCommand(
 		case "sessions":
 			await runSessions(ctx, deps);
 			return;
+		case "restart":
+			await runRestart(ctx, deps);
+			return;
 		case "login":
 			runLogin(ctx, deps);
 			return;
@@ -600,7 +676,8 @@ export function registerAgyCommands(
 	deps: AgyCommandDeps,
 ): void {
 	pi.registerCommand("agy", {
-		description: "Antigravity: status, doctor, usage, mode, sessions, login",
+		description: "Antigravity: status, doctor, usage, mode, sessions, restart, login",
+		getArgumentCompletions: getAgyArgumentCompletions,
 		handler: async (args, ctx) => {
 			await handleAgyCommand(args, ctx, deps);
 		},

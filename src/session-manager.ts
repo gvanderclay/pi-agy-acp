@@ -137,13 +137,22 @@ export class SessionManager {
 	private boundSession: BoundSession | undefined;
 	private transport: AcpTransport | undefined;
 	private idleTimer: NodeJS.Timeout | undefined;
-	private agyMode: AgyMode | undefined;
+	private defaultMode: AgyMode | undefined;
+	private sessionMode: AgyMode | undefined;
 	cwd = process.cwd();
 
 	constructor(options: SessionManagerOptions, createTransport: () => Promise<AcpTransport>) {
 		this.options = options;
-		this.agyMode = options.agyMode;
+		this.defaultMode = options.agyMode;
 		this.createTransport = createTransport;
+	}
+
+	private effectiveMode(): AgyMode | undefined {
+		return this.sessionMode ?? this.defaultMode;
+	}
+
+	clearSessionMode(): void {
+		this.sessionMode = undefined;
 	}
 
 	async getTransport(): Promise<AcpTransport> {
@@ -181,33 +190,38 @@ export class SessionManager {
 	}
 
 	private async applyMode(transport: AcpTransport, sessionId: string, signal?: AbortSignal): Promise<void> {
-		if (!this.agyMode) return;
+		const mode = this.effectiveMode();
+		if (!mode) return;
 		if (!transport.setMode) throw new Error("agy acp does not support session modes.");
-		await transport.setMode(sessionId, this.agyMode, signal);
+		await transport.setMode(sessionId, mode, signal);
 	}
 
-	getSessionStatus(): { sessionId?: string; mode?: string; configuredMode?: AgyMode } {
+	getSessionStatus(): { sessionId?: string; mode?: string; configuredMode?: AgyMode; binaryUpdated?: boolean } {
 		const session = this.boundSession;
 		const liveMode = session ? this.transport?.sessionConfig(session.acpSessionId)?.mode?.currentValue : undefined;
-		const mode = liveMode ?? this.agyMode;
+		const mode = liveMode ?? this.effectiveMode();
+		const binaryUpdated = this.transport?.isBinaryStale?.() === true;
 		return {
 			...(session ? { sessionId: session.acpSessionId } : {}),
 			...(mode ? { mode } : {}),
-			...(this.agyMode ? { configuredMode: this.agyMode } : {}),
+			...(this.defaultMode ? { configuredMode: this.defaultMode } : {}),
+			...(binaryUpdated ? { binaryUpdated: true } : {}),
 		};
 	}
 
-	/** Switches the bound session through ACP when present, and keeps the default for future sessions. */
-	async changeMode(mode: AgyMode, signal?: AbortSignal): Promise<{ sessionId?: string; mode: string }> {
+	/** Switches the bound session through ACP when present; updates defaultMode only when `persist` is true. */
+	async changeMode(mode: AgyMode, signal?: AbortSignal, persist = false): Promise<{ sessionId?: string; mode: string }> {
 		const session = this.boundSession;
 		const transport = this.transport;
 		if (session && transport) {
 			if (!transport.setMode) throw new Error("agy acp does not support session modes.");
 			const config = await transport.setMode(session.acpSessionId, mode, signal);
-			this.agyMode = mode;
+			this.sessionMode = mode;
+			if (persist) this.defaultMode = mode;
 			return { sessionId: session.acpSessionId, mode: config?.mode?.currentValue ?? mode };
 		}
-		this.agyMode = mode;
+		this.sessionMode = mode;
+		if (persist) this.defaultMode = mode;
 		return { mode };
 	}
 
@@ -322,7 +336,7 @@ export class SessionManager {
 				await transport.closeSession(loaded.sessionId);
 				throw error;
 			}
-			const mode = transport.sessionConfig(loaded.sessionId)?.mode?.currentValue ?? this.agyMode;
+			const mode = transport.sessionConfig(loaded.sessionId)?.mode?.currentValue ?? this.effectiveMode();
 			const result = { sessionId: loaded.sessionId, ...(mode ? { mode } : {}) };
 			this.scheduleIdleRelease();
 			return result;

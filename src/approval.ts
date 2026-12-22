@@ -23,6 +23,42 @@ export const AGY_TOOL_NAMES = [
 ] as const;
 
 const MAX_PREVIEW_CHARS = 2000;
+const MAX_MIRROR_OUTPUT_BYTES = 20_480;
+
+function sliceUtf8Head(text: string, maxBytes: number): string {
+	let bytes = 0;
+	let end = 0;
+	for (const ch of text) {
+		const len = Buffer.byteLength(ch, "utf8");
+		if (bytes + len > maxBytes) break;
+		bytes += len;
+		end += ch.length;
+	}
+	return text.slice(0, end);
+}
+
+function sliceUtf8Tail(text: string, maxBytes: number): string {
+	const chars = [...text];
+	let bytes = 0;
+	let startIndex = chars.length;
+	for (let i = chars.length - 1; i >= 0; i--) {
+		const len = Buffer.byteLength(chars[i], "utf8");
+		if (bytes + len > maxBytes) break;
+		bytes += len;
+		startIndex = i;
+	}
+	return chars.slice(startIndex).join("");
+}
+
+function capMirrorOutput(text: string, maxBytes = MAX_MIRROR_OUTPUT_BYTES): string {
+	const totalBytes = Buffer.byteLength(text, "utf8");
+	if (totalBytes <= maxBytes) return text;
+	const half = Math.floor((maxBytes - 64) / 2);
+	const head = sliceUtf8Head(text, half);
+	const tail = sliceUtf8Tail(text, half);
+	const omitted = Math.max(1, totalBytes - Buffer.byteLength(head, "utf8") - Buffer.byteLength(tail, "utf8"));
+	return `${head}\n[... ${omitted} bytes omitted ...]\n${tail}`;
+}
 
 export interface ApprovedToolResult {
 	text: string;
@@ -191,9 +227,9 @@ export function renderToolUpdate(update: ToolUpdate | undefined): ApprovedToolRe
 	}
 	const patch = stringArg(output, "diff", "patch");
 	if (patch && !details.diffs) details.diffs = [{ path: path ?? "", diff: patch }];
-	if (typeof output.output === "string") details.output = output.output;
-	else if (texts.length) details.output = texts.join("\n");
-	else if (typeof raw === "string") details.output = raw;
+	if (typeof output.output === "string") details.output = capMirrorOutput(output.output);
+	else if (texts.length) details.output = capMirrorOutput(texts.join("\n"));
+	else if (typeof raw === "string") details.output = capMirrorOutput(raw);
 
 	const lines: string[] = [];
 	if (details.output) lines.push(details.output);
@@ -204,7 +240,7 @@ export function renderToolUpdate(update: ToolUpdate | undefined): ApprovedToolRe
 	if (!lines.length && raw != null && details.output === undefined && details.exitCode === undefined) {
 		lines.push(JSON.stringify(raw));
 	}
-	const text = lines.join("\n") || (isError ? "Agy reported that the tool call failed." : "Done.");
+	const text = capMirrorOutput(lines.join("\n")) || (isError ? "Agy reported that the tool call failed." : "Done.");
 	return { text, isError, details };
 }
 

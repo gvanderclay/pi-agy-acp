@@ -9,7 +9,7 @@ import {
 	type McpBridgeServerOptions,
 	type ParkedMcpCall,
 } from "../src/mcp-server.ts";
-import type { ProjectedTool } from "../src/tools.ts";
+import { projectPiTools, type ProjectedTool } from "../src/tools.ts";
 
 interface HttpResult {
 	status: number;
@@ -636,4 +636,27 @@ test("client disconnect invokes cancellation and clears timers", async () => {
 		sse?.close();
 		await server.stop();
 	}
+});
+
+test("projectPiTools reserves agy 1.6.1 prefix budget (<=46 chars) and sorts deterministically", () => {
+	const longA = "a".repeat(60) + "_one";
+	const longB = "a".repeat(60) + "_two";
+	const schema = { type: "object", properties: {} } as never;
+	const first = projectPiTools([
+		{ name: "zeta_tool", description: "z", parameters: schema },
+		{ name: longA, description: "a1", parameters: schema },
+		{ name: longB, description: "a2", parameters: schema },
+		{ name: "alpha_tool", description: "a", parameters: schema },
+	]);
+	const reversed = projectPiTools([
+		{ name: "alpha_tool", description: "a", parameters: schema },
+		{ name: longB, description: "a2", parameters: schema },
+		{ name: longA, description: "a1", parameters: schema },
+		{ name: "zeta_tool", description: "z", parameters: schema },
+	]);
+	for (const tool of first) {
+		assert.ok(tool.mcpName.length <= 46, `expected <= 46 chars, got ${tool.mcpName.length}: ${tool.mcpName}`);
+	}
+	assert.deepEqual(first.map((t) => t.piName), [longA, longB, "alpha_tool", "zeta_tool"]);
+	assert.deepEqual(first.map((t) => t.mcpName), reversed.map((t) => t.mcpName));
 });

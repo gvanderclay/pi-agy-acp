@@ -313,4 +313,15 @@ test("ACP search, path, command and patch data survive alongside output and fail
 		command: "apply", cwd: home, path: "a.ts", query: "term", output: "conflict", exitCode: 1,
 		diffs: [{ path: "a.ts", diff: "-one\n+two" }],
 	});
+
+	const huge = "HEADER\n" + "x".repeat(40_000) + "\nFOOTER";
+	const capped = renderToolUpdate({
+		type: "tool_call_update", toolCallId: "tc-huge", title: "build", kind: "execute", status: "completed",
+		rawInput: { CommandLine: "pnpm build" }, content: undefined, rawOutput: { output: huge, exitCode: 0 },
+	});
+	assert.ok(Buffer.byteLength(capped.text, "utf8") <= 21_500, `expected capped text, got ${Buffer.byteLength(capped.text, "utf8")}`);
+	assert.ok(Buffer.byteLength(capped.details?.output ?? "", "utf8") <= 21_500);
+	assert.match(capped.text, /HEADER/);
+	assert.match(capped.text, /FOOTER/);
+	assert.match(capped.text, /bytes omitted/);
 });

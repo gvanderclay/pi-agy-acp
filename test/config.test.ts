@@ -9,12 +9,12 @@ import { agyRoleInstructions } from "../src/provider.ts";
 
 const makeTool = (name: string): Tool => ({ name, description: name, parameters: { type: "object", properties: {} } as never });
 
-function loadConfig(t: { after: (fn: () => void) => void }, value: unknown, log?: (message: string) => void) {
+function loadConfig(t: { after: (fn: () => void) => void }, value: unknown, log?: (message: string) => void, warnings?: string[]) {
 	const dir = mkdtempSync(join(tmpdir(), "pi-agy-config-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const file = join(dir, "agy-native.json");
 	writeFileSync(file, JSON.stringify(value));
-	return loadAgyNativeConfig(file, log);
+	return loadAgyNativeConfig(file, log, warnings);
 }
 
 test("loadAgyNativeConfig returns defaults when absent and parses valid overrides", (t) => {
@@ -30,6 +30,7 @@ test("loadAgyNativeConfig returns defaults when absent and parses valid override
 		idleReleaseMinutes: 30,
 		mcpPreDetachMs: 0,
 		mcpProgressIntervalMs: 15_000,
+		watchdogIdleMs: 180_000,
 		forwardSlashCommands: false,
 	});
 	assert.equal(defaultConfig().sideRequestModel, undefined);
@@ -47,6 +48,7 @@ test("loadAgyNativeConfig returns defaults when absent and parses valid override
 		idleReleaseMinutes: 0,
 		mcpPreDetachMs: 60_000,
 		mcpProgressIntervalMs: 5_000,
+		watchdogIdleMs: 90_000,
 		contextWindow: 200_000,
 		forwardSlashCommands: true,
 	});
@@ -61,6 +63,7 @@ test("loadAgyNativeConfig returns defaults when absent and parses valid override
 		idleReleaseMinutes: 0,
 		mcpPreDetachMs: 60_000,
 		mcpProgressIntervalMs: 5_000,
+		watchdogIdleMs: 90_000,
 		contextWindow: 200_000,
 		forwardSlashCommands: true,
 	});
@@ -107,6 +110,16 @@ test("loadAgyNativeConfig clamps bounded fields and falls back on invalid values
 	assert.equal(loadConfig(t, { idleReleaseMinutes: 1.5 }).idleReleaseMinutes, 30);
 	assert.equal(loadConfig(t, { idleReleaseMinutes: 0 }).idleReleaseMinutes, 0);
 	assert.equal(loadConfig(t, { idleReleaseMinutes: "10" }).idleReleaseMinutes, 30);
+	assert.equal(loadConfig(t, { watchdogIdleMs: 0 }).watchdogIdleMs, 0);
+	assert.equal(loadConfig(t, { watchdogIdleMs: 1 }).watchdogIdleMs, 10_000);
+	assert.equal(loadConfig(t, { watchdogIdleMs: 9_999_999 }).watchdogIdleMs, 3_600_000);
+	assert.equal(loadConfig(t, { watchdogIdleMs: "slow" }).watchdogIdleMs, 180_000);
+
+	const warnings: string[] = [];
+	loadConfig(t, { agyMode: "yolo", sideRequestModel: "agy-native/gemini-4-neon" }, undefined, warnings);
+	assert.equal(warnings.length, 2);
+	assert.match(warnings[0] ?? "", /sideRequestModel/);
+	assert.match(warnings[1] ?? "", /agyMode/);
 });
 
 test("loadAgyNativeConfig accepts provider/model sideRequestModel values and rejects agy-native with a warning", (t) => {

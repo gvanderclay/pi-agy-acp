@@ -8,7 +8,7 @@ import { test, type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { promisify } from "node:util";
 import { normalizeContext, type AssistantMessage, type Message } from "@earendil-works/pi-ai";
-import type { ExecOptions, ExecResult, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import type { ExecOptions, ExecResult, ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import type {
 	AcpPromptCall,
 	AcpSessionForkOptions,
@@ -32,6 +32,7 @@ import {
 	parseAgyCommand,
 	parseUsageJson,
 	persistAgyMode,
+	registerAgyCommands,
 	type AgyCommandDeps,
 	type AgyCommandHandle,
 } from "../src/commands.ts";
@@ -504,7 +505,7 @@ test("/agy doctor reports actual checks and honest failures", async (t) => {
 	assert.equal(harness.notifications.at(-1)?.type, "info");
 	assert.match(output, /ok\s+Binary: \/opt\/homebrew\/bin\/agy/);
 	assert.match(output, /ok\s+Version: 1\.6\.1/);
-	assert.match(output, /ACP initialize: Antigravity ACP Server 1\.6\.1; resume=yes, fork=yes, list=yes, systemPrompt\.append=yes; auth methods: oauth-personal/);
+	assert.match(output, /ACP initialize: Antigravity ACP Server 1\.6\.1; resume=yes, fork=yes, list=yes, load=yes, systemPrompt\.append=yes; auth methods: oauth-personal/);
 	assert.match(output, /ok\s+Auth: temporary session\/new succeeded/);
 	assert.match(output, /ok\s+pi-gate hook: configured/);
 	assert.match(output, /ok\s+MCP self-test: tools\/list returned delegate/);
@@ -990,4 +991,62 @@ test("/agy usage prefers Pi ACP profile /usage when advertised and falls back to
 	const liveUsage = await handle.queryUsage?.();
 	assert.deepEqual(liveUsage, { text: "### Quota\n- Live ACP 100%" });
 	assert.deepEqual(transport.prompts.map((p) => p.prompt), [[{ type: "text", text: "/usage" }]]);
+});
+
+test("parseUsageJson parses agy 1.6.1 command.data.groups envelope", () => {
+	const parsed = parseUsageJson(JSON.stringify({
+		status: "SUCCESS",
+		command: {
+			name: "usage",
+			data: {
+				groups: [
+					{
+						name: "Gemini Models",
+						buckets: [
+							{ id: "gemini-weekly", name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: 0.99 },
+							{ id: "gemini-5h", name: "Five Hour Limit Remaining", window: "5h", remaining_fraction: 1 },
+						],
+					},
+				],
+			},
+		},
+	}));
+	assert.equal(parsed.groups.length, 1);
+	assert.equal(parsed.groups[0]?.name, "Gemini Models");
+	assert.equal(parsed.groups[0]?.buckets.length, 2);
+});
+
+test("/agy restart, tab completion, config warnings, and binary-update notices work cleanly", async (t) => {
+	let restarts = 0;
+	const { deps } = stubDeps(t, {
+		configWarnings: ["Ignoring invalid agyMode \"yolo\""],
+		handle: stubHandle({
+			getSessionStatus: () => ({ sessionId: "acp-1", mode: "default", binaryUpdated: true }),
+			restart: async () => { restarts += 1; },
+		}),
+	});
+	const harness = makeCtx();
+	await handleAgyCommand("status", harness.ctx, deps);
+	assert.match(harness.notifications.at(-1)?.message ?? "", /updated on disk.*\/agy restart/i);
+
+	await handleAgyCommand("doctor", harness.ctx, deps);
+	const doctorOut = harness.notifications.at(-1)?.message ?? "";
+	assert.match(doctorOut, /warn\s+Config: Ignoring invalid agyMode/i);
+	assert.match(doctorOut, /warn\s+Worker: .*updated on disk.*\/agy restart/i);
+
+	await handleAgyCommand("restart", harness.ctx, deps);
+	assert.equal(restarts, 1);
+	assert.match(harness.notifications.at(-1)?.message ?? "", /restarted|disposed/i);
+
+	let registered: Parameters<ExtensionAPI["registerCommand"]>[1] | undefined;
+	registerAgyCommands({
+		registerCommand: (_name, options) => { registered = options; },
+	}, deps);
+	assert.ok(registered?.getArgumentCompletions, "expected tab completions");
+	const subCompletions = (await registered.getArgumentCompletions!("re"))?.map((item) => item.value) ?? [];
+	assert.deepEqual(subCompletions, ["restart"]);
+	const modeCompletions = (await registered.getArgumentCompletions!("mode p"))?.map((item) => item.value) ?? [];
+	assert.deepEqual(modeCompletions, ["mode plan"]);
+	const saveCompletions = (await registered.getArgumentCompletions!("mode plan --"))?.map((item) => item.value) ?? [];
+	assert.deepEqual(saveCompletions, ["mode plan --save"]);
 });

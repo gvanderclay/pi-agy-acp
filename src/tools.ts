@@ -16,12 +16,14 @@ export interface ProjectedTool {
 }
 
 const EMPTY_INPUT_SCHEMA = { type: "object", properties: {} } as const;
+/** Reserves 18 chars of agy 1.6.1's 64-char limit for `mcp_host_<8hex>_` disambiguation. */
+const MAX_MCP_NAME_LEN = 46;
 
 function sanitizeMcpName(name: string): string {
 	const safe = name
 		.replace(/[^a-zA-Z0-9_-]+/g, "_")
 		.replace(/^_+|_+$/g, "")
-		.slice(0, 64);
+		.slice(0, MAX_MCP_NAME_LEN);
 	return safe || "tool";
 }
 
@@ -120,7 +122,8 @@ export function projectPiTools(tools: readonly Tool[]): ProjectedTool[] {
 	const usedMcpNames = new Set<string>();
 	const projected: ProjectedTool[] = [];
 
-	for (const tool of tools) {
+	const ordered = [...tools].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+	for (const tool of ordered) {
 		if (!tool.name || seenPiNames.has(tool.name)) continue;
 		seenPiNames.add(tool.name);
 
@@ -129,7 +132,7 @@ export function projectPiTools(tools: readonly Tool[]): ProjectedTool[] {
 		let suffix = 2;
 		while (usedMcpNames.has(mcpName)) {
 			const tag = `_${suffix++}`;
-			mcpName = `${base.slice(0, 64 - tag.length)}${tag}`;
+			mcpName = `${base.slice(0, MAX_MCP_NAME_LEN - tag.length)}${tag}`;
 		}
 		usedMcpNames.add(mcpName);
 

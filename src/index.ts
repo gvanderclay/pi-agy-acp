@@ -87,7 +87,8 @@ function branchConversationMessages(entries: readonly SessionEntry[]): Message[]
 export default function agyNativeExtension(pi: ExtensionAPI): void {
 	const cacheDir = join(getAgentDir(), "cache", "agy-native");
 	const log = process.env.PI_AGY_ACP_DEBUG === "1" ? createDebugLogger(cacheDir) : undefined;
-	const config = loadAgyNativeConfig(join(getAgentDir(), "agy-native.json"), log);
+	const configWarnings: string[] = [];
+	const config = loadAgyNativeConfig(join(getAgentDir(), "agy-native.json"), log, configWarnings);
 	log?.(`Loaded provider from ${import.meta.url} (mcpTools=${config.mcpTools.length}, permissions=${config.permissions}, sandbox=${config.sandbox})`);
 
 	let session: ExtensionContext | undefined;
@@ -152,6 +153,7 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 		canRequestPiApproval: () => !!session && (session.hasUI || readySessions.has(session.sessionManager.getSessionId())),
 		mcpPreDetachMs: config.mcpPreDetachMs,
 		mcpProgressIntervalMs: config.mcpProgressIntervalMs,
+		watchdogIdleMs: config.watchdogIdleMs,
 		agyMode: config.agyMode,
 		contextWindow: config.contextWindow,
 		onPermissionRequest: promptAgyPermission,
@@ -190,6 +192,7 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 	registerAgyCommands(pi, {
 		configPath: join(getAgentDir(), "agy-native.json"),
 		config,
+		configWarnings,
 		geminiDir: join(getAgentDir(), "agy-native"),
 		cacheDir,
 		debugLogPath: join(cacheDir, "debug.log"),

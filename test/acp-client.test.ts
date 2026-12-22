@@ -679,3 +679,129 @@ process.stdin.on("data", (chunk) => {
 	client.dispose();
 	assert.equal(disconnects, 1);
 });
+
+test("withholds racing session/request_permission replies during session/cancel", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-agy-acp-cancel-race-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const binaryPath = join(dir, "agy-cancel.mjs");
+	const repliesOut = join(dir, "replies.json");
+	writeFileSync(binaryPath, `#!/usr/bin/env node
+import { writeFileSync } from "node:fs";
+const replies = [];
+const outPath = ${JSON.stringify(repliesOut)};
+let buffer = "";
+let promptId;
+function send(msg) { process.stdout.write(JSON.stringify(msg) + "\\n"); }
+process.stdin.on("data", (chunk) => {
+	buffer += chunk;
+	let end;
+	while ((end = buffer.indexOf("\\n")) >= 0) {
+		const msg = JSON.parse(buffer.slice(0, end));
+		buffer = buffer.slice(end + 1);
+		if (msg.method === "initialize") {
+			send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: {}, agentInfo: { name: "mock", version: "1.6.1" } } });
+		} else if (msg.method === "session/new") {
+			send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s-race", configOptions: [] } });
+		} else if (msg.method === "session/prompt") {
+			promptId = msg.id;
+			send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-race", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "started" } } } });
+		} else if (msg.method === "session/cancel") {
+			// Emit a racing permission request right after cancel arrives, then settle cancelled.
+			send({
+				jsonrpc: "2.0",
+				id: 777,
+				method: "session/request_permission",
+				params: {
+					sessionId: "s-race",
+					toolCall: { toolCallId: "tc-race", title: "Run cmd", kind: "execute" },
+					options: [{ optionId: "reject_once", name: "Reject", kind: "reject_once" }],
+				},
+			});
+			setTimeout(() => {
+				writeFileSync(outPath, JSON.stringify(replies));
+				send({ jsonrpc: "2.0", id: promptId, result: { stopReason: "cancelled" } });
+			}, 40);
+		} else if (msg.id === 777 && !msg.method) {
+			replies.push(msg);
+			writeFileSync(outPath, JSON.stringify(replies));
+		}
+	}
+});
+`);
+	chmodSync(binaryPath, 0o755);
+	let permissionCalls = 0;
+	const client = new AgyAcpClient({
+		binaryPath,
+		geminiDir: join(dir, "agy-native"),
+		onPermissionRequest: () => {
+			permissionCalls += 1;
+			return false;
+		},
+	});
+	t.after(() => client.dispose());
+
+	const { sessionId } = await client.createSession({ cwd: dir });
+	const controller = new AbortController();
+	const started = new Promise<void>((resolve) => {
+		client.setUpdateListener(sessionId, (update) => {
+			if (update.type === "agent_message_chunk") resolve();
+		});
+	});
+	const pending = client.prompt({ sessionId, prompt: [{ type: "text", text: "go" }], signal: controller.signal });
+	await started;
+	controller.abort();
+	const result = await pending;
+	assert.equal(result.stopReason, "cancelled");
+	await new Promise((resolve) => setTimeout(resolve, 80));
+	assert.equal(permissionCalls, 0);
+	assert.deepEqual(JSON.parse(readFileSync(repliesOut, "utf8")), []);
+});
+
+test("merges loopback NO_PROXY, captures stderr tail on crash, and detects binary updates on disk", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-agy-acp-env-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const binaryPath = join(dir, "agy-env.mjs");
+	const envOut = join(dir, "env.json");
+	writeFileSync(binaryPath, `#!/usr/bin/env node
+import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(envOut)}, JSON.stringify({ NO_PROXY: process.env.NO_PROXY, no_proxy: process.env.no_proxy }));
+let buffer = "";
+process.stdin.on("data", (chunk) => {
+	buffer += chunk;
+	let end;
+	while ((end = buffer.indexOf("\\n")) >= 0) {
+		const msg = JSON.parse(buffer.slice(0, end));
+		buffer = buffer.slice(end + 1);
+		if (msg.method === "initialize") {
+			process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: {}, agentInfo: { name: "mock", version: "1.6.1" } } }) + "\\n");
+		} else if (msg.method === "session/new") {
+			process.stderr.write("line-1\\nfatal crash reason: bad keystore\\n");
+			setTimeout(() => process.exit(2), 10);
+		}
+	}
+});
+`);
+	chmodSync(binaryPath, 0o755);
+	const client = new AgyAcpClient({
+		binaryPath,
+		geminiDir: join(dir, "agy-native"),
+		env: { NO_PROXY: "internal.corp" },
+	});
+	t.after(() => client.dispose());
+
+	await client.ensureReady();
+	const capturedEnv = JSON.parse(readFileSync(envOut, "utf8")) as { NO_PROXY?: string; no_proxy?: string };
+	for (const host of ["internal.corp", "127.0.0.1", "localhost", "::1"]) {
+		assert.ok(capturedEnv.NO_PROXY?.split(",").includes(host), `missing ${host} in ${capturedEnv.NO_PROXY}`);
+		assert.ok(capturedEnv.no_proxy?.split(",").includes(host), `missing ${host} in ${capturedEnv.no_proxy}`);
+	}
+	assert.equal(client.isBinaryStale(), false);
+	writeFileSync(binaryPath, readFileSync(binaryPath, "utf8") + "\n// updated binary\n");
+	assert.equal(client.isBinaryStale(), true);
+
+	await assert.rejects(client.createSession({ cwd: dir }), (error: Error) => {
+		assert.match(error.message, /exited unexpectedly/);
+		assert.match(error.message, /fatal crash reason: bad keystore/);
+		return true;
+	});
+});

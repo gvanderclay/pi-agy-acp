@@ -4,7 +4,7 @@
  */
 
 import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { accessSync, constants as fsConstants } from "node:fs";
+import { accessSync, constants as fsConstants, statSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { createInterface } from "node:readline";
 import {
@@ -45,6 +45,33 @@ const CANCEL_GRACE_MS = 3_000;
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 30_000;
 const PARENT_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 const IS_WINDOWS = process.platform === "win32";
+const LOOPBACK_NO_PROXY = ["127.0.0.1", "localhost", "::1"] as const;
+const MAX_STDERR_LINES = 10;
+
+function mergeLoopbackNoProxy(env: NodeJS.ProcessEnv): Record<string, string | undefined> {
+	const existing = [env.NO_PROXY, env.no_proxy]
+		.filter((value): value is string => typeof value === "string" && value.trim().length > 0)
+		.flatMap((value) => value.split(",").map((item) => item.trim()).filter(Boolean));
+	const merged = [...existing];
+	const seen = new Set(existing.map((entry) => entry.toLowerCase()));
+	for (const host of LOOPBACK_NO_PROXY) {
+		if (!seen.has(host)) {
+			merged.push(host);
+			seen.add(host);
+		}
+	}
+	const joined = merged.join(",");
+	return { ...env, NO_PROXY: joined, no_proxy: joined };
+}
+
+function binarySignature(binaryPath: string): string | undefined {
+	try {
+		const st = statSync(binaryPath);
+		return `${st.mtimeMs}:${st.size}`;
+	} catch {
+		return undefined;
+	}
+}
 
 export interface AcpMcpServerHttp {
 	type: "http";
@@ -111,6 +138,8 @@ export interface AcpTransport {
 	setConfigOption(sessionId: string, configId: string, value: string, signal?: AbortSignal): Promise<AcpSessionConfig>;
 	setMode?(sessionId: string, modeId: string, signal?: AbortSignal): Promise<AcpSessionConfig>;
 	agentInfo?(): AcpAgentInfo | undefined;
+	/** True when the `agy` executable on disk changed since this worker spawned. */
+	isBinaryStale?(): boolean;
 	/** Routes `session/update` notifications for one session; `undefined` removes the listener. */
 	setUpdateListener(sessionId: string, listener: AcpUpdateListener | undefined): void;
 	/** Observes all `session/update`s until unsubscribed or notified of disconnect, including on disposal. */
@@ -252,8 +281,12 @@ interface PendingRequest {
 
 interface Connection {
 	proc: ChildProcessWithoutNullStreams;
+	binaryPath: string;
+	binarySig: string | undefined;
 	sessions: Map<string, AcpSessionConfig>;
 	availableCommands: Map<string, AcpAvailableCommand[]>;
+	cancellingSessions: Set<string>;
+	stderrTail: string[];
 	/** Signs in the Agy this connection runs, which keeps its own sign-in over SSH. */
 	signInCommand: string;
 }
@@ -286,6 +319,12 @@ export class AgyAcpClient implements AcpTransport {
 
 	agentInfo(): AcpAgentInfo | undefined {
 		return this.info;
+	}
+
+	isBinaryStale(): boolean {
+		if (!this.conn || !this.conn.binarySig) return false;
+		const current = binarySignature(this.conn.binaryPath);
+		return current !== undefined && current !== this.conn.binarySig;
 	}
 
 	async createSession(options: AcpSessionStartOptions): Promise<{ sessionId: string; config: AcpSessionConfig }> {
@@ -375,6 +414,7 @@ export class AgyAcpClient implements AcpTransport {
 		if (!conn) return;
 		conn.sessions.delete(sessionId);
 		conn.availableCommands.delete(sessionId);
+		conn.cancellingSessions.delete(sessionId);
 		try {
 			await this.request("session/close", { sessionId }, 5_000);
 		} catch {
@@ -453,14 +493,26 @@ export class AgyAcpClient implements AcpTransport {
 	async prompt(request: AcpPromptCall): Promise<AcpPromptResult> {
 		if (!request.steer) await this.draining;
 		if (request.signal?.aborted) return { stopReason: "cancelled", usage: undefined };
+		const conn = this.conn;
+		conn?.cancellingSessions.delete(request.sessionId);
 		const response = this.request("session/prompt", { sessionId: request.sessionId, prompt: request.prompt });
-		const finished = response.then((raw) => parsePromptResult(raw));
+		const clearCancelling = () => conn?.cancellingSessions.delete(request.sessionId);
+		const finished = response.then(
+			(raw) => {
+				clearCancelling();
+				return parsePromptResult(raw);
+			},
+			(error) => {
+				clearCancelling();
+				throw error;
+			},
+		);
 		const signal = request.signal;
 		if (!signal) return await finished;
 		return await new Promise<AcpPromptResult>((resolvePromise, rejectPromise) => {
 			const onAbort = () => {
 				this.cancel(request.sessionId);
-				this.draining = settleWithin(response, CANCEL_GRACE_MS);
+				this.draining = settleWithin(response, CANCEL_GRACE_MS).finally(clearCancelling);
 				resolvePromise({ stopReason: "cancelled", usage: undefined });
 			};
 			signal.addEventListener("abort", onAbort, { once: true });
@@ -469,6 +521,7 @@ export class AgyAcpClient implements AcpTransport {
 	}
 
 	cancel(sessionId: string): void {
+		this.conn?.cancellingSessions.add(sessionId);
 		this.notify("session/cancel", { sessionId });
 	}
 
@@ -525,18 +578,36 @@ export class AgyAcpClient implements AcpTransport {
 		if (this.options.geminiDir) args.push("--gemini-dir", this.options.geminiDir);
 		if (this.options.sandbox) args.push("--sandbox");
 		const proc = spawn(binary, args, {
-			env: { ...process.env, ...this.options.env },
+			env: mergeLoopbackNoProxy({ ...process.env, ...this.options.env }),
 			detached: !IS_WINDOWS,
 			stdio: ["pipe", "pipe", "pipe"],
 		});
 
 		const signInArgs = this.options.geminiDir ? ["acp", "--gemini-dir", this.options.geminiDir, "--login"] : ["acp", "--login"];
-		const conn: Connection = { proc, sessions: new Map(), availableCommands: new Map(), signInCommand: [binary, ...signInArgs].join(" ") };
+		const conn: Connection = {
+			proc,
+			binaryPath: binary,
+			binarySig: binarySignature(binary),
+			sessions: new Map(),
+			availableCommands: new Map(),
+			cancellingSessions: new Set(),
+			stderrTail: [],
+			signInCommand: [binary, ...signInArgs].join(" "),
+		};
 		this.conn = conn;
 		trackProcess(proc);
 
 		proc.stdin.on("error", (error) => this.log(`stdin error: ${error.message}`));
-		proc.stderr.on("data", (chunk: Buffer) => this.log(`stderr: ${chunk.toString().trimEnd()}`));
+		proc.stderr.on("data", (chunk: Buffer) => {
+			const text = chunk.toString();
+			this.log(`stderr: ${text.trimEnd()}`);
+			for (const line of text.split(/\r?\n/)) {
+				const trimmed = line.trim();
+				if (!trimmed) continue;
+				conn.stderrTail.push(trimmed);
+				if (conn.stderrTail.length > MAX_STDERR_LINES) conn.stderrTail.shift();
+			}
+		});
 		createInterface({ input: proc.stdout }).on("line", (line) => {
 			if (this.conn !== conn) return;
 			try {
@@ -551,7 +622,8 @@ export class AgyAcpClient implements AcpTransport {
 		// Use `close` (after stdout drains) rather than `exit` so a final JSON-RPC
 		// error response emitted right before process exit is still delivered.
 		proc.on("close", (code, signal) => {
-			this.close(conn, new Error(`agy acp exited unexpectedly (code ${code}, signal ${signal})`));
+			const tail = conn.stderrTail.length > 0 ? `\nLast stderr:\n${conn.stderrTail.join("\n")}` : "";
+			this.close(conn, new Error(`agy acp exited unexpectedly (code ${code}, signal ${signal})${tail}`));
 		});
 		return conn;
 	}
@@ -625,11 +697,19 @@ export class AgyAcpClient implements AcpTransport {
 			if (message.method === "session/request_permission") {
 				const request = parsePermissionRequest(message.params);
 				const conn = this.conn;
+				if (conn && request.sessionId && conn.cancellingSessions.has(request.sessionId)) {
+					this.log(`permission request ${request.toolCallId ?? "?"} withheld while cancelling ${request.sessionId}`);
+					return;
+				}
 				void Promise.resolve()
 					.then(() => this.options.onPermissionRequest?.(request) ?? false)
 					.catch(() => false)
 					.then((decision) => {
 						if (this.conn !== conn) return;
+						if (conn && request.sessionId && conn.cancellingSessions.has(request.sessionId)) {
+							this.log(`permission reply ${request.toolCallId ?? "?"} withheld while cancelling ${request.sessionId}`);
+							return;
+						}
 						const label = typeof decision === "string" ? decision : decision ? "allow" : "reject";
 						this.log(`permission request ${request.toolCallId ?? "?"} (${request.title ?? "?"}) -> ${label}`);
 						this.write({ jsonrpc: "2.0", id: message.id, result: permissionOutcome(message.params, decision) });

@@ -18,8 +18,10 @@ const AGY_MODES = ["default", "accept-edits", "auto", "plan"] as const;
 const DEFAULT_IDLE_RELEASE_MINUTES = 30;
 const DEFAULT_MCP_PRE_DETACH_MS = 0;
 const DEFAULT_MCP_PROGRESS_INTERVAL_MS = 15_000;
+const DEFAULT_WATCHDOG_IDLE_MS = 180_000;
 const MCP_PRE_DETACH_RANGE = [5_000, 175_000] as const;
 const MCP_PROGRESS_INTERVAL_RANGE = [1_000, 60_000] as const;
+const WATCHDOG_IDLE_RANGE = [10_000, 3_600_000] as const;
 const CONTEXT_WINDOW_RANGE = [65_537, 1_048_576] as const;
 
 export type AgyPermissionsMode = "pi" | "agy";
@@ -46,6 +48,8 @@ export interface AgyNativeConfig {
 	mcpPreDetachMs: number;
 	/** Milliseconds between MCP progress updates. */
 	mcpProgressIntervalMs: number;
+	/** Milliseconds of complete ACP silence before cancelling a stalled turn; 0 disables. */
+	watchdogIdleMs: number;
 	/** Optional model context window override (undefined by default). */
 	contextWindow?: number;
 	/** Forward Pi slash commands to Agy. */
@@ -62,6 +66,7 @@ export function defaultConfig(): AgyNativeConfig {
 		idleReleaseMinutes: DEFAULT_IDLE_RELEASE_MINUTES,
 		mcpPreDetachMs: DEFAULT_MCP_PRE_DETACH_MS,
 		mcpProgressIntervalMs: DEFAULT_MCP_PROGRESS_INTERVAL_MS,
+		watchdogIdleMs: DEFAULT_WATCHDOG_IDLE_MS,
 		forwardSlashCommands: false,
 	};
 }
@@ -89,24 +94,33 @@ function mcpPreDetachMsValue(value: unknown): number {
 	return Math.min(MCP_PRE_DETACH_RANGE[1], Math.max(MCP_PRE_DETACH_RANGE[0], Math.round(value)));
 }
 
-function agyModeValue(value: unknown): AgyMode | undefined {
-	return AGY_MODES.includes(value as AgyMode) ? (value as AgyMode) : undefined;
+function watchdogIdleMsValue(value: unknown): number {
+	if (typeof value !== "number" || !Number.isFinite(value)) return DEFAULT_WATCHDOG_IDLE_MS;
+	if (value <= 0) return 0;
+	return Math.min(WATCHDOG_IDLE_RANGE[1], Math.max(WATCHDOG_IDLE_RANGE[0], Math.round(value)));
 }
 
-function sideRequestModelValue(value: unknown, configPath: string, log?: (message: string) => void): string | undefined {
+function agyModeValue(value: unknown, configPath: string, warn: (message: string) => void): AgyMode | undefined {
+	if (value === undefined) return undefined;
+	if (AGY_MODES.includes(value as AgyMode)) return value as AgyMode;
+	warn(`Ignoring invalid agyMode ${JSON.stringify(value)} in ${configPath}: expected one of ${AGY_MODES.join(", ")}.`);
+	return undefined;
+}
+
+function sideRequestModelValue(value: unknown, configPath: string, warn: (message: string) => void): string | undefined {
 	if (value === undefined) return undefined;
 	if (typeof value !== "string") {
-		log?.(`Ignoring sideRequestModel in ${configPath}: expected "<provider>/<modelId>".`);
+		warn(`Ignoring sideRequestModel in ${configPath}: expected "<provider>/<modelId>".`);
 		return undefined;
 	}
 	const trimmed = value.trim();
 	if (trimmed.toLowerCase().startsWith("agy-native/")) {
-		log?.(`Ignoring sideRequestModel "${trimmed}" in ${configPath}: side requests cannot use agy-native.`);
+		warn(`Ignoring sideRequestModel "${trimmed}" in ${configPath}: side requests cannot use agy-native.`);
 		return undefined;
 	}
 	const slash = trimmed.indexOf("/");
 	if (slash <= 0 || slash === trimmed.length - 1 || /\s/.test(trimmed)) {
-		log?.(`Ignoring sideRequestModel in ${configPath}: expected "<provider>/<modelId>".`);
+		warn(`Ignoring sideRequestModel in ${configPath}: expected "<provider>/<modelId>".`);
 		return undefined;
 	}
 	return trimmed;
@@ -118,21 +132,32 @@ function stringList(value: unknown): string[] | undefined {
 }
 
 /** Loads `<agentDir>/agy-native.json` if present; returns defaults when absent. */
-export function loadAgyNativeConfig(configPath: string, log?: (message: string) => void): AgyNativeConfig {
+export function loadAgyNativeConfig(
+	configPath: string,
+	log?: (message: string) => void,
+	warnings?: string[],
+): AgyNativeConfig {
+	const warn = (message: string): void => {
+		log?.(message);
+		warnings?.push(message);
+	};
 	let raw: string;
 	try {
 		raw = readFileSync(configPath, "utf8");
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-			log?.(`Failed to read ${configPath}: ${error instanceof Error ? error.message : String(error)}`);
+			warn(`Failed to read ${configPath}: ${error instanceof Error ? error.message : String(error)}`);
 		}
 		return defaultConfig();
 	}
 	try {
 		const parsed: unknown = JSON.parse(raw);
-		if (!isRecord(parsed)) return defaultConfig();
-		const sideRequestModel = sideRequestModelValue(parsed.sideRequestModel, configPath, log);
-		const agyMode = agyModeValue(parsed.agyMode);
+		if (!isRecord(parsed)) {
+			warn(`Ignoring ${configPath}: expected a JSON object.`);
+			return defaultConfig();
+		}
+		const sideRequestModel = sideRequestModelValue(parsed.sideRequestModel, configPath, warn);
+		const agyMode = agyModeValue(parsed.agyMode, configPath, warn);
 		const contextWindow = optionalClampedInteger(parsed.contextWindow, CONTEXT_WINDOW_RANGE);
 		return {
 			mcpTools: stringList(parsed.mcpTools) ?? [],
@@ -145,11 +170,12 @@ export function loadAgyNativeConfig(configPath: string, log?: (message: string) 
 			idleReleaseMinutes: idleReleaseMinutesValue(parsed.idleReleaseMinutes),
 			mcpPreDetachMs: mcpPreDetachMsValue(parsed.mcpPreDetachMs),
 			mcpProgressIntervalMs: clampedInteger(parsed.mcpProgressIntervalMs, DEFAULT_MCP_PROGRESS_INTERVAL_MS, MCP_PROGRESS_INTERVAL_RANGE),
+			watchdogIdleMs: watchdogIdleMsValue(parsed.watchdogIdleMs),
 			...(contextWindow !== undefined ? { contextWindow } : {}),
 			forwardSlashCommands: typeof parsed.forwardSlashCommands === "boolean" ? parsed.forwardSlashCommands : false,
 		};
 	} catch (error) {
-		log?.(`Failed to parse ${configPath}: ${error instanceof Error ? error.message : String(error)}`);
+		warn(`Failed to parse ${configPath}: ${error instanceof Error ? error.message : String(error)}`);
 		return defaultConfig();
 	}
 }

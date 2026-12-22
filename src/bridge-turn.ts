@@ -22,12 +22,15 @@ import { projectPiTools } from "./tools.ts";
 const DEFAULT_PARK_BATCH_MS = 10;
 /** Below the hook's one-hour timeout, so Agy gets Pi's reason instead of a hook timeout. */
 const DEFAULT_HOOK_DEADLINE_MS = 55 * 60_000;
+const DEFAULT_WATCHDOG_IDLE_MS = 180_000;
 
 export interface TurnBridgeOptions {
 	forwardSlashCommands?: boolean;
 	canRequestPiApproval?: () => boolean;
 	parkBatchMs?: number;
 	hookDeadlineMs?: number;
+	watchdogIdleMs?: number;
+	isBusy?: () => boolean;
 	log?: (message: string) => void;
 	/** Optional glob patterns of Pi tools to project to Agy over MCP (empty by default). */
 	mcpToolPatterns?: readonly string[];
@@ -93,6 +96,9 @@ interface ActiveBridge {
 	pendingMcpParks: ParkedMcpCall[];
 	awaitingMcpResults: Map<string, ParkedMcpCall>;
 	parkBatchTimer: NodeJS.Timeout | null;
+	watchdogTimer: NodeJS.Timeout | null;
+	activePermissions: number;
+	activeElicitations: number;
 	phaseResolve: ((end: PhaseEnd) => void) | null;
 	terminalOutcome: { kind: "done"; result: AcpPromptResult } | { kind: "error"; error: Error } | null;
 	latestUsageUpdate: Extract<AcpSessionUpdate, { type: "usage_update" }> | null;
@@ -124,6 +130,7 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 	const log = options.log ?? (() => {});
 	const parkBatchMs = options.parkBatchMs ?? DEFAULT_PARK_BATCH_MS;
 	const hookDeadlineMs = options.hookDeadlineMs ?? DEFAULT_HOOK_DEADLINE_MS;
+	const watchdogIdleMs = options.watchdogIdleMs ?? DEFAULT_WATCHDOG_IDLE_MS;
 	const mcpPatterns = options.mcpToolPatterns ?? [];
 	let activeBridge: ActiveBridge | null = null;
 	let mcpServer: McpBridgeServer | null = options.mcpServer ?? null;
@@ -171,7 +178,13 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 		const current = activeBridge;
 		if (!current || (request.sessionId && request.sessionId !== current.sessionId)) return false;
 		if (!options.onPermissionRequest) return false;
-		return await options.onPermissionRequest(request, current.promptController.signal);
+		current.activePermissions += 1;
+		try {
+			return await options.onPermissionRequest(request, current.promptController.signal);
+		} finally {
+			current.activePermissions = Math.max(0, current.activePermissions - 1);
+			armWatchdog(current);
+		}
 	};
 
 	const handleElicitation = async (transport: AcpTransport, request: AcpElicitationRequest): Promise<AcpElicitationResponse> => {
@@ -180,8 +193,14 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 		if (!current || current.transport !== transport || !signal || signal.aborted ||
 			(request.sessionId !== undefined && (request.sessionId !== current.sessionId || sessions.isTemporary(request.sessionId))) ||
 			!options.onElicitationRequest) return { action: "cancel" };
-		const response = await options.onElicitationRequest(request, signal);
-		return signal.aborted || activeBridge !== current ? { action: "cancel" } : response;
+		current.activeElicitations += 1;
+		try {
+			const response = await options.onElicitationRequest(request, signal);
+			return signal.aborted || activeBridge !== current ? { action: "cancel" } : response;
+		} finally {
+			current.activeElicitations = Math.max(0, current.activeElicitations - 1);
+			armWatchdog(current);
+		}
 	};
 
 	const deny = (reason: string): HookDecision => ({ decision: "deny", reason });
@@ -288,6 +307,38 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 		bridge.toolWaiters.clear();
 	};
 
+	const clearWatchdog = (bridge: ActiveBridge): void => {
+		if (bridge.watchdogTimer) {
+			clearTimeout(bridge.watchdogTimer);
+			bridge.watchdogTimer = null;
+		}
+	};
+
+	const isWatchdogPaused = (bridge: ActiveBridge): boolean =>
+		bridge.pendingParks.length > 0 ||
+		bridge.awaitingResults.size > 0 ||
+		bridge.pendingMcpParks.length > 0 ||
+		bridge.awaitingMcpResults.size > 0 ||
+		bridge.activePermissions > 0 ||
+		bridge.activeElicitations > 0 ||
+		options.isBusy?.() === true;
+
+	const armWatchdog = (bridge: ActiveBridge): void => {
+		clearWatchdog(bridge);
+		if (watchdogIdleMs <= 0 || bridge.aborted || activeBridge !== bridge) return;
+		bridge.watchdogTimer = setTimeout(() => {
+			bridge.watchdogTimer = null;
+			if (bridge.aborted || activeBridge !== bridge) return;
+			if (isWatchdogPaused(bridge)) {
+				armWatchdog(bridge);
+				return;
+			}
+			const seconds = Math.max(1, Math.round(watchdogIdleMs / 1_000));
+			failBridgeRateLimit(bridge, `Antigravity stalled with no output for ${seconds}s.`);
+		}, watchdogIdleMs);
+		bridge.watchdogTimer.unref();
+	};
+
 	const clearBridge = (
 		bridge: ActiveBridge,
 		{ cancelReason, keepActivity }: { cancelReason?: string; keepActivity?: boolean } = {},
@@ -296,6 +347,7 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 			clearTimeout(bridge.parkBatchTimer);
 			bridge.parkBatchTimer = null;
 		}
+		clearWatchdog(bridge);
 		bridge.detachSignal?.();
 		bridge.detachSignal = null;
 		bridge.writer = null;
@@ -318,6 +370,7 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 
 		if (activeBridge === bridge) {
 			activeBridge = null;
+			approvedToolCalls.clear();
 			bridge.transport.setUpdateListener(bridge.sessionId, undefined);
 			if (!keepActivity || !bridge.activityObserved) clearActivityObserver(bridge.sessionId);
 			sessions.scheduleIdleRelease();
@@ -347,6 +400,7 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 	};
 
 	const routeUpdate = (bridge: ActiveBridge, update: AcpSessionUpdate): void => {
+		armWatchdog(bridge);
 		if (update.type === "usage_update") {
 			bridge.latestUsageUpdate = { ...update, turnUsage: update.turnUsage ?? bridge.latestUsageUpdate?.turnUsage };
 			return;
@@ -439,6 +493,7 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 
 	const sendPrompt = (bridge: ActiveBridge, prompt: AcpPromptBlock[], steer: boolean): void => {
 		const generation = ++bridge.promptGeneration;
+		armWatchdog(bridge);
 		bridge.formController?.abort();
 		const formController = new AbortController();
 		bridge.formController = formController;
@@ -573,6 +628,7 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 			sendPrompt(bridge, steering, true);
 		}
 		flushBufferedUpdates(bridge);
+		armWatchdog(bridge);
 		const phase = await awaitBridgePhase(bridge);
 		settlePhase(bridge, phase, writer, message, context);
 		return true;
@@ -598,6 +654,9 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 			pendingMcpParks: [],
 			awaitingMcpResults: new Map(),
 			parkBatchTimer: null,
+			watchdogTimer: null,
+			activePermissions: 0,
+			activeElicitations: 0,
 			phaseResolve: null,
 			terminalOutcome: null,
 			latestUsageUpdate: null,

@@ -239,3 +239,67 @@ test("approved tools retain output across partial in-progress and completion fra
 		details: { command: "echo hi", output: "hi" },
 	});
 });
+
+test("idle stall watchdog cancels silent turns, resets on updates, and pauses while busy", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	let busy = false;
+	const { sessions, emit } = setup(t, { isBusy: () => busy });
+	const bridge = createTurnBridge({ parkBatchMs: 0, watchdogIdleMs: 1_000, isBusy: () => busy }, sessions);
+	t.after(async () => {
+		bridge.abandonParkedTurn();
+		await bridge.dispose();
+	});
+	const transport = await sessions.getTransport();
+	let aborted = false;
+	transport.prompt = async ({ signal }) => {
+		await new Promise<void>((resolve) => {
+			signal?.addEventListener("abort", () => {
+				aborted = true;
+				resolve();
+			}, { once: true });
+		});
+		return { stopReason: "cancelled", usage: undefined };
+	};
+	const { sessionId } = await sessions.acquireSession(noServers, [], model);
+	const message = newAssistantMessage(model);
+	const writer = createMessageWriter(createAssistantMessageEventStream(), message);
+	const pending = bridge.startTurn(
+		{ model, message, writer, context: normalizeContext({ messages: [] }) },
+		transport,
+		sessionId,
+		[{ type: "text", text: "hang" }],
+	);
+	// Updates reset the watchdog.
+	t.mock.timers.tick(800);
+	emit({ type: "agent_thought_chunk", text: "still thinking" });
+	t.mock.timers.tick(800);
+	assert.equal(aborted, false);
+	// Busy state pauses the watchdog.
+	busy = true;
+	t.mock.timers.tick(5_000);
+	assert.equal(aborted, false);
+	// Once idle again, full silence fires the watchdog.
+	busy = false;
+	t.mock.timers.tick(2_000);
+	await pending;
+	assert.equal(aborted, true);
+	assert.equal(message.stopReason, "error");
+	assert.match(message.errorMessage ?? "", /stalled/i);
+});
+
+test("session-only mode changes reset on clearSessionMode while persisted changes update defaultMode", async (t) => {
+	const { sessions } = setup(t, { agyMode: "default" });
+	const transport = await sessions.getTransport();
+	transport.setMode = async (_sid, modeId) => parseSessionConfig({ modes: { currentModeId: modeId, availableModes: [] } });
+	await sessions.changeMode("plan");
+	assert.equal(sessions.getSessionStatus().mode, "plan");
+	assert.equal(sessions.getSessionStatus().configuredMode, "default");
+
+	sessions.clearSessionMode();
+	assert.equal(sessions.getSessionStatus().mode, "default");
+
+	await sessions.changeMode("auto", undefined, true);
+	sessions.clearSessionMode();
+	assert.equal(sessions.getSessionStatus().mode, "auto");
+	assert.equal(sessions.getSessionStatus().configuredMode, "auto");
+});
