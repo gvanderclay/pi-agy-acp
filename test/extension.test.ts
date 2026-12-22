@@ -472,6 +472,6 @@ export default function (pi) {
 	const prompts = JSON.parse(readFileSync(promptsOut, "utf8")) as string[];
 	assert.equal(report.autoName, "Agy Auto Title");
 	assert.equal(report.afterCompactName, "Agy Auto Title");
-	assert.match(report.sawCompaction ?? "", /Agy compacted: \/compact preserve token 99/);
-	assert.equal(prompts.at(-1), "/compact preserve token 99");
+	assert.match(report.sawCompaction ?? "", /Agy compacted: \/compact$/);
+	assert.equal(prompts.at(-1), "/compact");
 });

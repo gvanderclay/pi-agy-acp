@@ -34,6 +34,10 @@ let isPostToolUse = false;
 try {
 	const parsed = JSON.parse(input);
 	isPostToolUse = parsed?.hookEventName === "PostToolUse";
+	if (isPostToolUse && parsed?.conversationId && parsed?.rootConversationId && parsed.conversationId === parsed.rootConversationId) {
+		print({});
+		process.exit(0);
+	}
 } catch {}
 
 if (!url) {
@@ -233,6 +237,8 @@ export interface HookInstallOptions {
 	hooksPath: string;
 	scriptPath: string;
 	nodePath?: string;
+	/** Register `PostToolUse` to capture native subagent tool outputs (default false to avoid per-tool spawns). */
+	installPostToolUse?: boolean;
 }
 
 /** Writes the hook script and the `pi-gate` entry, keeping every other entry in hooks.json. */
@@ -256,7 +262,7 @@ export function installHook(options: HookInstallOptions): void {
 	const config: unknown = raw === undefined || raw.trim() === "" ? {} : JSON.parse(raw);
 	if (!isRecord(config)) throw new Error(`${hooksPath} does not hold a JSON object`);
 	const command = hookCommand(options.nodePath ?? process.execPath, options.scriptPath);
-	const entry = {
+	const entry: Record<string, unknown> = {
 		PreToolUse: [{
 			matcher: "*",
 			hooks: [{
@@ -265,14 +271,18 @@ export function installHook(options: HookInstallOptions): void {
 				timeout: HOOK_TIMEOUT_SECONDS,
 			}],
 		}],
-		PostToolUse: [{
-			matcher: "*",
-			hooks: [{
-				type: "command",
-				command,
-				timeout: 10,
-			}],
-		}],
+		...(options.installPostToolUse
+			? {
+					PostToolUse: [{
+						matcher: "*",
+						hooks: [{
+							type: "command",
+							command,
+							timeout: 10,
+						}],
+					}],
+				}
+			: {}),
 	};
 	if (JSON.stringify(config[HOOK_ENTRY_NAME]) === JSON.stringify(entry)) return;
 	mkdirSync(dirname(hooksPath), { recursive: true });

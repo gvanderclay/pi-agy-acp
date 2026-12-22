@@ -52,9 +52,14 @@ test("installHook adds the pi-gate entry, keeps other entries and leaves an inst
 	assert.deepEqual(config["workmux-status"], { Stop: [] });
 	assert.equal(config[HOOK_ENTRY_NAME].PreToolUse[0].matcher, "*");
 	assert.equal(config[HOOK_ENTRY_NAME].PreToolUse[0].hooks[0].timeout, 3600);
+	assert.equal(config[HOOK_ENTRY_NAME].PostToolUse, undefined, "PostToolUse is opt-in to avoid per-tool spawns");
 	const written = statSync(hooksPath).mtimeMs;
 	installHook({ hooksPath, scriptPath });
 	assert.equal(statSync(hooksPath).mtimeMs, written);
+
+	installHook({ hooksPath, scriptPath, installPostToolUse: true });
+	const withPost = JSON.parse(readFileSync(hooksPath, "utf8"));
+	assert.equal(withPost[HOOK_ENTRY_NAME].PostToolUse[0].matcher, "*");
 
 	uninstallHook(hooksPath);
 	const afterUninstall = JSON.parse(readFileSync(hooksPath, "utf8"));

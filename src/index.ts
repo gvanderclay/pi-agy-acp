@@ -265,6 +265,7 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 		processPerSession: config.processPerSession,
 		idleReleaseMinutes: config.idleReleaseMinutes,
 		retryStormLimitMs: config.retryStormLimitMs,
+		captureSubagentToolOutput: config.captureSubagentToolOutput,
 		forwardSlashCommands: config.forwardSlashCommands,
 		sideRequestModel: config.sideRequestModel,
 		resolveModel: (provider, id) => {
@@ -320,6 +321,37 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.registerProvider(handle.provider);
+	let usageRequestInFlight = false;
+	pi.events.on("agy-native:request-usage", (raw) => {
+		if (!isRecord(raw) || usageRequestInFlight || handle.isTurnActive() || !handle.getSessionStatus().sessionId) {
+			return;
+		}
+		raw.handled = true;
+		usageRequestInFlight = true;
+		const onDone = typeof raw.onDone === "function" ? (raw.onDone as (ok: boolean) => void) : undefined;
+		const signal = raw.signal instanceof AbortSignal ? raw.signal : undefined;
+		void handle
+			.queryBoundUsage(signal)
+			.then((result) => {
+				if (result?.text) {
+					pi.events.emit("agy-native:usage", {
+						source: "acp",
+						text: result.text,
+						sessionId: result.sessionId,
+						updatedAt: Date.now(),
+					});
+					onDone?.(true);
+				} else {
+					onDone?.(false);
+				}
+			})
+			.catch(() => {
+				onDone?.(false);
+			})
+			.finally(() => {
+				usageRequestInFlight = false;
+			});
+	});
 	registerAgyCommands(pi, {
 		configPath: join(agentDir, "agy-native.json"),
 		config,

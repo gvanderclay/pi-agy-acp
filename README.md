@@ -58,7 +58,7 @@ resolved `agy` binary and profile directory; Pi never runs login for you.
 | `/agy mode [default\|accept-edits\|auto\|plan] [--save]` | Displays or switches Antigravity's native ACP execution mode for the current session (only while idle). Pass `--save` to also persist `agyMode` in `~/.pi/agent/agy-native.json`. Mode is re-applied after `session/resume`, `session/fork`, and `session/load`. |
 | `/agy sessions` | Lists Antigravity sessions for the current `cwd` via ACP `session/list`. In interactive mode on an idle, fresh empty Pi branch (`/new`), lets you pick a session to attach via ACP `session/load` (replaying streamed history into the Pi session when emitted) so your next prompt continues it. |
 | `/agy commands` | Lists native Antigravity slash commands advertised via `available_commands_update`. |
-| `/agy run /<cmd> [args]` | Validates `/<cmd>` against Antigravity's advertised commands and executes it on the active ACP session. |
+| `/agy run /<cmd> [args]` | Validates `/<cmd>` against Antigravity's advertised commands (with dynamic `<TAB>` completion) and executes it on the active ACP session. |
 | `/agy btw <question>` | Asks a quick side question in a throwaway ACP `session/fork` of the current conversation and immediately closes the fork — zero impact on main history or prompt prefix cache. |
 | `/agy credits` | Inspects `useG1Credits` in Pi's isolated Antigravity settings file so paid AI credits aren't spent unexpectedly. |
 | `/agy restart` | Disposes the warm `agy acp` worker while idle so the next turn spawns a fresh process (e.g. after `agy update`) and reconnects via `session/resume`. |
@@ -108,6 +108,7 @@ with Pi permission gating and no MCP server.
 | `additionalDirs` | `string[]` | `[]` | Extra directories passed to `agy acp --add-dir` (global config only). |
 | `retryStormLimitMs` | `number` | `60000` | Tails `agy acp --log-file` while a turn is in flight and fails fast if sustained silent 429/5xx retries exceed this window (`0` disables; positive values clamp to `10000`–`300000` ms). |
 | `warnOnCredits` | `boolean` | `true` | Warns on session start if `useG1Credits` is enabled in Pi's isolated Antigravity settings. |
+| `captureSubagentToolOutput` | `boolean` | `false` | Registers `PostToolUse` in `pi-gate` to mirror native Agy subagent tool outputs (`agy >= 1.5.22`). Off by default to avoid spawning a hook process after every top-level tool call. |
 
 ### Environment variables
 

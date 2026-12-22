@@ -64,6 +64,8 @@ export interface AgyNativeConfig {
 	retryStormLimitMs: number;
 	/** Warn if Antigravity `useG1Credits` is enabled in `antigravity-cli/settings.json` (default true). */
 	warnOnCredits: boolean;
+	/** Register `PostToolUse` in `pi-gate` to mirror native Agy subagent tool output (default false). */
+	captureSubagentToolOutput: boolean;
 }
 
 export function defaultConfig(): AgyNativeConfig {
@@ -82,6 +84,7 @@ export function defaultConfig(): AgyNativeConfig {
 		additionalDirs: [],
 		retryStormLimitMs: DEFAULT_RETRY_STORM_LIMIT_MS,
 		warnOnCredits: true,
+		captureSubagentToolOutput: false,
 	};
 }
 
@@ -197,6 +200,7 @@ export function loadAgyNativeConfig(
 			additionalDirs: stringList(parsed.additionalDirs) ?? [],
 			retryStormLimitMs: retryStormLimitMsValue(parsed.retryStormLimitMs),
 			warnOnCredits: typeof parsed.warnOnCredits === "boolean" ? parsed.warnOnCredits : true,
+			captureSubagentToolOutput: parsed.captureSubagentToolOutput === true,
 		};
 	} catch (error) {
 		warn(`Failed to parse ${configPath}: ${error instanceof Error ? error.message : String(error)}`);

@@ -179,6 +179,7 @@ export class SessionManager {
 	private idleTimer: NodeJS.Timeout | undefined;
 	private defaultMode: AgyMode | undefined;
 	private sessionMode: AgyMode | undefined;
+	private cachedCommands: readonly AcpAvailableCommand[] = [];
 	cwd = process.cwd();
 
 	constructor(options: SessionManagerOptions, createTransport: () => Promise<AcpTransport>) {
@@ -272,12 +273,29 @@ export class SessionManager {
 		}
 	}
 
+	noteAvailableCommands(commands: readonly AcpAvailableCommand[]): void {
+		if (commands.length > 0) this.cachedCommands = commands;
+	}
+
+	getCachedAvailableCommands(): readonly AcpAvailableCommand[] {
+		const live = this.boundSession ? this.transport?.availableCommands?.(this.boundSession.acpSessionId) : undefined;
+		if (live && live.length > 0) {
+			this.cachedCommands = live;
+			return live;
+		}
+		return this.cachedCommands;
+	}
+
 	async getAvailableCommands(signal?: AbortSignal): Promise<readonly AcpAvailableCommand[]> {
 		if (this.boundSession && this.transport) {
-			return (await this.waitForAvailableCommands(this.transport, this.boundSession.acpSessionId, 500, signal)) ?? [];
+			const cmds = (await this.waitForAvailableCommands(this.transport, this.boundSession.acpSessionId, 500, signal)) ?? [];
+			this.noteAvailableCommands(cmds);
+			return cmds;
 		}
 		return await this.withTemporarySession(signal, async ({ transport, sessionId }) => {
-			return (await this.waitForAvailableCommands(transport, sessionId, 1_500, signal)) ?? [];
+			const cmds = (await this.waitForAvailableCommands(transport, sessionId, 1_500, signal)) ?? [];
+			this.noteAvailableCommands(cmds);
+			return cmds;
 		});
 	}
 
@@ -461,6 +479,25 @@ export class SessionManager {
 		});
 	}
 
+	/** Queries live quota/context via ACP `/usage` only when a bound session is already open (never spawns a cold session). */
+	async queryBoundUsage(signal?: AbortSignal): Promise<{ text: string; sessionId: string } | undefined> {
+		if (!this.boundSession || !this.transport) return undefined;
+		const sessionId = this.boundSession.acpSessionId;
+		const commands = await this.waitForAvailableCommands(this.transport, sessionId, 0, signal);
+		if (!commands?.some((command) => command.name === "usage")) return undefined;
+		const chunks: string[] = [];
+		this.transport.setUpdateListener(sessionId, (update) => {
+			if (update.type === "agent_message_chunk") chunks.push(update.text);
+		});
+		try {
+			await this.transport.prompt({ sessionId, prompt: [{ type: "text", text: "/usage" }], signal });
+		} finally {
+			this.transport.setUpdateListener(sessionId, undefined);
+		}
+		const text = chunks.join("").trim();
+		return text ? { text, sessionId } : undefined;
+	}
+
 	/** Queries live quota/context via ACP `/usage` only when the server advertises `usage` in `available_commands_update`. */
 	async queryUsage(signal?: AbortSignal): Promise<{ text: string; sessionId?: string } | undefined> {
 		const runOnSession = async (
@@ -469,6 +506,7 @@ export class SessionManager {
 			waitMs: number,
 		): Promise<string | undefined> => {
 			const commands = await this.waitForAvailableCommands(transport, sessionId, waitMs, signal);
+			if (commands) this.noteAvailableCommands(commands);
 			if (!commands?.some((command) => command.name === "usage")) return undefined;
 			const chunks: string[] = [];
 			transport.setUpdateListener(sessionId, (update) => {
@@ -573,8 +611,11 @@ export class SessionManager {
 			);
 			if (options.signal?.aborted || !commands?.some((command) => command.name === "compact")) return undefined;
 
-			const instructions = options.customInstructions?.trim();
-			const text = instructions ? `/compact ${instructions}` : "/compact";
+			// Official Antigravity docs (https://antigravity.google/docs/cli/commands/compact.md):
+			// bare `/compact` compacts and stops without running tools, while `/compact <text>`
+			// triggers "compact and continue" and immediately runs an agent turn answering `<text>`.
+			// Always send bare `/compact` inside Pi's `session_before_compact` hook.
+			const text = "/compact";
 			const chunks: string[] = [];
 			const warningFilter = new WarningLineFilter();
 			let filterError: string | undefined;

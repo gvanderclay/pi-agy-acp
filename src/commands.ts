@@ -41,6 +41,7 @@ export interface AgyCommandHandle {
 	probeAuth(signal?: AbortSignal): Promise<void>;
 	queryUsage?(signal?: AbortSignal): Promise<{ text: string; sessionId?: string } | undefined>;
 	availableCommands?(signal?: AbortSignal): Promise<readonly AcpAvailableCommand[]>;
+	getCachedAvailableCommands?(): readonly AcpAvailableCommand[];
 	runAgyCommand?(commandText: string, signal?: AbortSignal): Promise<{ text: string; sessionId: string }>;
 	askBtw?(question: string, signal?: AbortSignal): Promise<{ text: string; sourceSessionId: string }>;
 	logout?(signal?: AbortSignal): Promise<void>;
@@ -811,10 +812,13 @@ const COMMAND_HELP = [
 	"  logout                         Sign out of Pi's isolated Antigravity profile via ACP auth/logout",
 ].join("\n");
 
-export function getAgyArgumentCompletions(argumentPrefix: string): Array<{ value: string; label: string; description?: string }> | null {
-	const trimmedStart = argumentPrefix.trimStart();
+export function getAgyArgumentCompletions(
+	argumentPrefix: string,
+	getCommands?: () => readonly AcpAvailableCommand[],
+): Array<{ value: string; label: string; description?: string }> | null {
+	const trimmed = argumentPrefix.trim();
 	const hasTrailingSpace = /\s$/.test(argumentPrefix);
-	const tokens = trimmedStart ? trimmedStart.split(/\s+/) : [];
+	const tokens = trimmed ? trimmed.split(/\s+/) : [];
 	if (tokens.length === 0 || (tokens.length === 1 && !hasTrailingSpace)) {
 		const needle = (tokens[0] ?? "").toLowerCase();
 		const matches = AGY_SUBCOMMANDS.filter((item) => item.name.startsWith(needle)).map((item) => ({
@@ -842,6 +846,19 @@ export function getAgyArgumentCompletions(argumentPrefix: string): Array<{ value
 				return [{ value: `mode ${tokens[1]!.toLowerCase()} --save`, label: "--save", description: "Save as default in agy-native.json" }];
 			}
 		}
+	}
+	if (tokens[0]?.toLowerCase() === "run" && (tokens.length === 1 || (tokens.length === 2 && !hasTrailingSpace))) {
+		const rawNeedle = (tokens[1] ?? "").toLowerCase();
+		const needle = rawNeedle.startsWith("/") ? rawNeedle.slice(1) : rawNeedle;
+		const commands = getCommands?.() ?? [];
+		const matches = commands
+			.filter((cmd) => cmd.name.toLowerCase().startsWith(needle))
+			.map((cmd) => ({
+				value: `run /${cmd.name}`,
+				label: `/${cmd.name}`,
+				...(cmd.description ? { description: cmd.description } : {}),
+			}));
+		return matches.length > 0 ? matches : null;
 	}
 	return null;
 }
@@ -904,7 +921,8 @@ export function registerAgyCommands(
 ): void {
 	pi.registerCommand("agy", {
 		description: "Antigravity: status, doctor, usage, mode, sessions, commands, run, btw, credits, restart, login, logout",
-		getArgumentCompletions: getAgyArgumentCompletions,
+		getArgumentCompletions: (prefix) =>
+			getAgyArgumentCompletions(prefix, () => deps.handle.getCachedAvailableCommands?.() ?? []),
 		handler: async (args, ctx) => {
 			await handleAgyCommand(args, ctx, deps);
 		},

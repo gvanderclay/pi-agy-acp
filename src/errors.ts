@@ -22,13 +22,19 @@ const NOTICE_MARK = /^[^\S\n]*(?:⚠\uFE0F?[^\S\n]*)?/;
 const NOTICE_HEAD = "API error (attempt ";
 const NOTICE_ATTEMPT = /^\d*$|^\d+\)(?::.*)?$/;
 
-export function formatAgyError(detail: string): string {
+export function formatAgyError(detail: string, modelId?: string): string {
 	if (CONTEXT_OVERFLOW_TEXT.test(detail)) {
 		return `context_length_exceeded: Antigravity ${detail}`;
 	}
 	// Pi's retry classifier treats "quota exceeded" as non-retryable and "rate limit" as retryable.
 	if (QUOTA_EXHAUSTED.test(detail)) {
-		return `Antigravity quota exceeded: ${detail}`;
+		const id = modelId?.toLowerCase() ?? "";
+		const poolHint = id.startsWith("gemini-")
+			? " (Gemini pool exhausted; Claude/GPT models on agy-native use a separate pool)"
+			: id.startsWith("claude-") || id.startsWith("gpt-")
+				? " (Claude/GPT pool exhausted; Gemini models on agy-native use a separate pool)"
+				: "";
+		return `Antigravity quota exceeded: ${detail}${poolHint}`;
 	}
 	if (TRANSIENT_RATE_LIMIT.test(detail)) {
 		return `Antigravity rate limited: ${detail}`;
@@ -77,6 +83,11 @@ export class WarningLineFilter {
 	private held: { kind: StreamKind; text: string } | undefined;
 	private inCodeFence = false;
 	private atLineStart = true;
+	private readonly modelId: string | undefined;
+
+	constructor(modelId?: string) {
+		this.modelId = modelId;
+	}
 
 	private isFenceToggle(line: string): boolean {
 		const trimmed = line.replace(/^[ \t]+/, "");
@@ -118,7 +129,7 @@ export class WarningLineFilter {
 			if (retry && text.indexOf("\n", retry.index) !== -1) {
 				const visible = text.slice(0, retry.index);
 				if (visible) emitTracked(kind, visible);
-				return formatAgyError(retry.detail);
+				return formatAgyError(retry.detail, this.modelId);
 			}
 			const lineStart = text.lastIndexOf("\n") + 1;
 			const retryStart = mayBecomeRetryNotice(text.slice(lineStart)) ? lineStart : text.length;
@@ -150,7 +161,7 @@ export class WarningLineFilter {
 				const retry = limitNotice(RETRY_NOTICE, line);
 				if (retry) {
 					if (visibleOut) emit(kind, visibleOut);
-					return formatAgyError(retry.detail);
+					return formatAgyError(retry.detail, this.modelId);
 				}
 			}
 			visibleOut += lineWithNl;
@@ -191,9 +202,9 @@ export class WarningLineFilter {
 		if (!held) return undefined;
 		if (!(held.kind === "text" && this.inCodeFence)) {
 			const retry = limitNotice(RETRY_NOTICE, held.text);
-			if (retry) return formatAgyError(retry.detail);
+			if (retry) return formatAgyError(retry.detail, this.modelId);
 			const limit = limitNotice(FINAL_NOTICE, held.text);
-			if (limit) return formatAgyError(limit.detail);
+			if (limit) return formatAgyError(limit.detail, this.modelId);
 		}
 		if (held.kind === "text") this.updateFenceState(held.text);
 		emit(held.kind, held.text);

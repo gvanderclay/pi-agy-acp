@@ -212,6 +212,8 @@ test("errors & stream-writer: code-fence-aware WarningLineFilter, max_turn_reque
 	assert.equal(cleaned.join(""), "Hello world");
 
 	assert.match(formatAgyError("Individual quota reached for today"), /quota exceeded/i);
+	assert.match(formatAgyError("Individual quota reached for today", "gemini-4-neon"), /Gemini pool exhausted.*Claude\/GPT/);
+	assert.match(formatAgyError("Individual quota reached for today", "claude-opus-5-5"), /Claude\/GPT pool exhausted.*Gemini/);
 	assert.match(formatAgyError("Output retries exhausted"), /server error \(503\)/i);
 	assert.match(formatAgyError("Prompt is too long for context"), /context_length_exceeded/i);
 	assert.equal(isSessionRetiringError("404 NOT_FOUND: Requested entity was not found"), true);
@@ -660,6 +662,19 @@ test("ACP wire parses plan and user_message_chunk updates, and /agy commands exp
 	for (const cmd of ["commands", "run", "btw", "credits", "logout"]) {
 		assert.ok(names.includes(cmd), `missing completion for ${cmd}`);
 	}
+	const runCompletions =
+		getAgyArgumentCompletions("run /p", () => [
+			{ name: "plan", description: "Plan mode" },
+			{ name: "usage", description: "Show usage" },
+		]) ?? [];
+	assert.deepEqual(runCompletions, [{ value: "run /plan", label: "/plan", description: "Plan mode" }]);
+	const allRunCompletions =
+		getAgyArgumentCompletions("run ", () => [
+			{ name: "plan", description: "Plan mode" },
+			{ name: "to-spec", description: "Spec skill" },
+		]) ?? [];
+	assert.equal(allRunCompletions.length, 2);
+	assert.equal(allRunCompletions[1]?.value, "run /to-spec");
 
 	const dir = mkdtempSync(join(tmpdir(), "pi-agy-cmd-new-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));

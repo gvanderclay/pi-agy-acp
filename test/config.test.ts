@@ -36,6 +36,7 @@ test("loadAgyNativeConfig returns defaults when absent and parses valid override
 		additionalDirs: [],
 		retryStormLimitMs: 60_000,
 		warnOnCredits: true,
+		captureSubagentToolOutput: false,
 	});
 	assert.equal(defaultConfig().sideRequestModel, undefined);
 	assert.equal(defaultConfig().agyMode, undefined);
@@ -59,6 +60,7 @@ test("loadAgyNativeConfig returns defaults when absent and parses valid override
 		additionalDirs: ["/tmp/extra"],
 		retryStormLimitMs: 45_000,
 		warnOnCredits: false,
+		captureSubagentToolOutput: true,
 	});
 	assert.deepEqual(config, {
 		mcpTools: ["delegate", "delegation_*", "session_mail_*"],
@@ -78,6 +80,7 @@ test("loadAgyNativeConfig returns defaults when absent and parses valid override
 		additionalDirs: ["/tmp/extra"],
 		retryStormLimitMs: 45_000,
 		warnOnCredits: false,
+		captureSubagentToolOutput: true,
 	});
 
 	for (const agyMode of ["default", "accept-edits", "auto", "plan"]) {

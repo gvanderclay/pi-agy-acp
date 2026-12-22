@@ -126,7 +126,9 @@ export interface AgyNativeProviderHandle {
 	probeAgentInfo(signal?: AbortSignal): Promise<AcpAgentInfo>;
 	probeAuth(signal?: AbortSignal): Promise<void>;
 	queryUsage(signal?: AbortSignal): Promise<{ text: string; sessionId?: string } | undefined>;
+	queryBoundUsage(signal?: AbortSignal): Promise<{ text: string; sessionId: string } | undefined>;
 	availableCommands(signal?: AbortSignal): Promise<readonly AcpAvailableCommand[]>;
+	getCachedAvailableCommands(): readonly AcpAvailableCommand[];
 	runAgyCommand(commandText: string, signal?: AbortSignal): Promise<{ text: string; sessionId: string }>;
 	askBtw(question: string, signal?: AbortSignal): Promise<{ text: string; sourceSessionId: string }>;
 	logout(signal?: AbortSignal): Promise<void>;
@@ -179,6 +181,7 @@ export function createAgyNativeProvider(options: AgyNativeProviderOptions): AgyN
 			(options.installGate ?? (() => installHook({
 				hooksPath,
 				scriptPath,
+				installPostToolUse: options.captureSubagentToolOutput === true,
 			})))();
 			const url = await bridge.gate.start();
 			env = { [GATE_URL_ENV]: url };
@@ -445,12 +448,23 @@ export function createAgyNativeProvider(options: AgyNativeProviderOptions): AgyN
 				if (!turnActive) sessions.scheduleIdleRelease();
 			}
 		},
+		async queryBoundUsage(signal?: AbortSignal): Promise<{ text: string; sessionId: string } | undefined> {
+			if (isTurnActive()) return undefined;
+			try {
+				return await sessions.queryBoundUsage(signal);
+			} finally {
+				if (!turnActive) sessions.scheduleIdleRelease();
+			}
+		},
 		async availableCommands(signal?: AbortSignal): Promise<readonly AcpAvailableCommand[]> {
 			try {
 				return await sessions.getAvailableCommands(signal);
 			} finally {
 				if (!turnActive) sessions.scheduleIdleRelease();
 			}
+		},
+		getCachedAvailableCommands(): readonly AcpAvailableCommand[] {
+			return sessions.getCachedAvailableCommands();
 		},
 		async runAgyCommand(commandText: string, signal?: AbortSignal): Promise<{ text: string; sessionId: string }> {
 			assertIdleForMutation();

@@ -304,7 +304,7 @@ test("session-only mode changes reset on clearSessionMode while persisted change
 	assert.equal(sessions.getSessionStatus().configuredMode, "auto");
 });
 
-test("compactSession runs ACP /compact with instructions when advertised and skips otherwise", async (t) => {
+test("compactSession always sends bare ACP /compact when advertised and skips otherwise", async (t) => {
 	const prompts: Array<{ sessionId: string; text: string }> = [];
 	let advertised = false;
 	const { sessions, turn, emit, resumed } = setup(t, {
@@ -323,12 +323,13 @@ test("compactSession runs ACP /compact with instructions when advertised and ski
 	assert.equal(await sessions.compactSession({ customInstructions: "keep decisions" }), undefined);
 	assert.deepEqual(prompts, []);
 
-	// With advertisement on an idle-released session, resumes branchMark and sends /compact with instructions.
+	// With advertisement on an idle-released session, resumes branchMark and sends bare /compact
+	// so Antigravity compacts and stops instead of triggering compact-and-continue.
 	advertised = true;
 	const summary = await sessions.compactSession({ customInstructions: "keep decisions" });
 	assert.equal(summary, "Compacted summary.");
 	assert.deepEqual(resumed, ["parent"]);
-	assert.deepEqual(prompts, [{ sessionId: "parent", text: "/compact keep decisions" }]);
+	assert.deepEqual(prompts, [{ sessionId: "parent", text: "/compact" }]);
 
 	// Already bound session compacts directly without extra resume.
 	prompts.length = 0;
@@ -336,6 +337,31 @@ test("compactSession runs ACP /compact with instructions when advertised and ski
 	const bareSummary = await sessions.compactSession();
 	assert.equal(bareSummary, "Compacted summary.");
 	assert.deepEqual(prompts.at(-1), { sessionId: "parent", text: "/compact" });
+});
+
+test("queryBoundUsage runs ACP /usage only on an already-bound session without spawning temporary sessions", async (t) => {
+	const prompts: string[] = [];
+	const { sessions, turn, emit, workers } = setup(t);
+	// Before any session is bound, returns undefined and does not even create a worker/session.
+	assert.equal(await sessions.queryBoundUsage(), undefined);
+	assert.equal(workers.length, 0);
+	assert.equal(prompts.length, 0);
+
+	// Once bound, queries /usage in-place on the bound session.
+	const transport = await sessions.getTransport();
+	transport.availableCommands = () => [{ name: "usage", description: "Quota" }];
+	transport.prompt = async ({ prompt }) => {
+		const text = prompt.map((block) => (block.type === "text" ? block.text : "")).join("");
+		prompts.push(text);
+		emit({ type: "agent_message_chunk", text: "### Quota\n- Weekly Limit Remaining: 80%" });
+		return { stopReason: "end_turn", usage: undefined };
+	};
+	await turn();
+	prompts.length = 0;
+	const usage = await sessions.queryBoundUsage();
+	assert.equal(usage?.sessionId, "new");
+	assert.match(usage?.text ?? "", /Weekly Limit Remaining: 80%/);
+	assert.deepEqual(prompts, ["/usage"]);
 });
 
 test("compactSession skips empty, retired, and rewound branches without touching the parent session", async (t) => {

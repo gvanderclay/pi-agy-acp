@@ -51,7 +51,10 @@ export interface TurnBridgeOptions {
 	parkBatchMs?: number;
 	hookDeadlineMs?: number;
 	watchdogIdleMs?: number;
+	/** Milliseconds of sustained silent 429/5xx retries in Agy's log before failing fast; 0 disables. */
 	retryStormLimitMs?: number;
+	/** Wait for `PostToolUse` hook output for native Agy subagents (requires `installPostToolUse: true`). */
+	captureSubagentToolOutput?: boolean;
 	/** File paths protected by `pi-gate` self-protection (`hooks.json`, `pi-gate-hook.mjs`). */
 	protectedGatePaths?: readonly string[];
 	/** Directory for spilling >10,162-byte MCP tool outputs. */
@@ -244,6 +247,9 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 					options.onTraceUpdate?.(sessionId, raw);
 					options.onActivityUpdate?.(sessionId, raw);
 					forwardSessionTitle(sessionId, update);
+					if (update?.type === "available_commands_update") {
+						sessions.noteAvailableCommands(update.commands);
+					}
 					const bridge = activeBridge;
 					if (bridge && bridge.sessionId === sessionId) {
 						if (update === undefined) {
@@ -558,6 +564,10 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 			options.onPlanUpdate?.(bridge.sessionId, update.entries);
 			return;
 		}
+		if (update.type === "available_commands_update") {
+			sessions.noteAvailableCommands(update.commands);
+			return;
+		}
 		if (update.type === "tool_call" || update.type === "tool_call_update") {
 			bridge.logMonitor?.noteProgress();
 			const tool = mergeToolUpdate(bridge.tools.get(update.toolCallId), update);
@@ -679,7 +689,7 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 					if (bridge.aborted || activeBridge !== bridge) return;
 					const seconds = Math.max(1, Math.round(event.elapsedMs / 1_000));
 					log(`retry storm detected (${event.attempts} attempts over ${seconds}s): ${event.detail}`);
-					failBridgeRateLimit(bridge, formatAgyError(event.detail));
+					failBridgeRateLimit(bridge, formatAgyError(event.detail, bridge.model.id));
 				},
 			});
 			bridge.logMonitor.start();
@@ -923,7 +933,7 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 			tools: new Map(),
 			toolWaiters: new Map(),
 			toolProgressListeners: new Map(),
-			warningFilter: new WarningLineFilter(),
+			warningFilter: new WarningLineFilter(model.id),
 		};
 		activeBridge = bridge;
 		options.onActivitySession?.(sessionId);
@@ -959,8 +969,8 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 			return { text: "Aborted while Agy ran this tool call.", isError: true };
 		}
 		park.answer({ decision: "auto_approve" });
-		// Subagents on agy <1.5.22 don't send rootConversationId / PostToolUse; preserve immediate return there.
-		if (park.subagent && !park.call.rootConversationId) {
+		// Subagent outputs require opt-in `PostToolUse` hook registration + `rootConversationId` (`agy >= 1.5.22`).
+		if (park.subagent && (!options.captureSubagentToolOutput || !park.call.rootConversationId)) {
 			return { text: "Approved. Pi cannot see the output of Agy subagent tool calls.", isError: false };
 		}
 		const tool = bridge.tools.get(toolCallId);
