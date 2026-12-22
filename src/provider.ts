@@ -32,8 +32,8 @@ import { createMessageWriter, errorMessage, newAssistantMessage } from "./stream
 import { latestAgyTurnMark, validateTurnContinuity } from "./tos-policy.ts";
 
 export {
-	AGY_COMMAND_TOOL, AGY_EDIT_TOOL, AGY_SEARCH_TOOL, AGY_SUBAGENT_TOOL, AGY_MESSAGE_TOOL, AGY_OTHER_TOOL,
-	AGY_TOOL_NAMES, approvalToolCall, type ApprovedToolResult,
+	AGY_COMMAND_TOOL, AGY_EDIT_TOOL, AGY_WRITE_TOOL, AGY_SEARCH_TOOL, AGY_SUBAGENT_TOOL, AGY_MESSAGE_TOOL,
+	AGY_TASK_TOOL, AGY_OTHER_TOOL, AGY_TOOL_NAMES, approvalToolCall, type ApprovedToolResult,
 } from "./approval.ts";
 export {
 	AGY_API, AGY_PROVIDER_ID, BASELINE_MODELS, modelsFromSessionConfig, normalizeTurnUsage, resolveAgyModelValue,
@@ -101,6 +101,7 @@ export interface AgyNativeProviderHandle {
 	loadSession(sessionId: string, options: { cwd: string; signal?: AbortSignal }): Promise<{ sessionId: string; mode?: string }>;
 	probeAgentInfo(signal?: AbortSignal): Promise<AcpAgentInfo>;
 	probeAuth(signal?: AbortSignal): Promise<void>;
+	queryUsage(signal?: AbortSignal): Promise<{ text: string; sessionId?: string } | undefined>;
 	probeMcpServers(): Promise<{ configured: boolean; tools: string[]; ok: boolean; detail?: string }>;
 	dispose(): Promise<void>;
 }
@@ -346,6 +347,14 @@ export function createAgyNativeProvider(options: AgyNativeProviderOptions): AgyN
 			assertIdleForMutation();
 			try {
 				await sessions.probeSession(signal);
+			} finally {
+				if (!turnActive) sessions.scheduleIdleRelease();
+			}
+		},
+		async queryUsage(signal?: AbortSignal): Promise<{ text: string; sessionId?: string } | undefined> {
+			if (isTurnActive()) return undefined;
+			try {
+				return await sessions.queryUsage(signal);
 			} finally {
 				if (!turnActive) sessions.scheduleIdleRelease();
 			}

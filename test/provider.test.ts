@@ -236,7 +236,7 @@ test("modelsFromSessionConfig maps per-model thinking levels and context windows
 
 test("the offline roster contains only active baseline models", () => {
 	assert.deepEqual(BASELINE_MODELS.map((model) => model.id).sort(), [
-		"claude-opus-5-5", "claude-sonnet-5-5", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-4-neon",
+		"claude-opus-5-5", "claude-sonnet-5-5", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-4-neon", "gemini-helium",
 	]);
 	assert.equal(BASELINE_MODELS.find((model) => model.id === "gemini-4-neon")?.contextWindow, 512_000);
 });
@@ -418,8 +418,8 @@ test("Agy writes and other calls on a file carry the path Pi's path rules check"
 		const parked = await send([first]);
 		const write = parked.content.find((part) => part.type === "toolCall");
 		assert.ok(write && write.type === "toolCall");
-		assert.equal(write.name, "agy_edit");
-		assert.deepEqual(write.arguments, { path: "/work/a.txt" });
+		assert.equal(write.name, "agy_write");
+		assert.deepEqual(write.arguments, { path: "/work/a.txt", content: "hi" });
 		const parked2 = await send([first, parked, toolResult(parked, "ok", false, 3)]);
 		const list = parked2.content.find((part) => part.type === "toolCall");
 		assert.ok(list && list.type === "toolCall");
@@ -451,9 +451,27 @@ test("subagent and unknown tool calls are shown as such and return without outpu
 
 test("each known Agy tool gets its own approval tool, so Pi rules can tell them apart", () => {
 	const call = (name: string, args: Record<string, unknown>) => approvalToolCall({ toolCallId: "tc", toolName: name, args } as HookToolCall, false, "/work");
+	assert.deepEqual(call("edit_file", { Path: "/work/a.ts", Target: "old", Replacement: "new" }), {
+		name: "agy_edit",
+		arguments: { path: "/work/a.ts", oldText: "old", newText: "new" },
+	});
+	assert.deepEqual(call("write_file", { Path: "/work/b.ts", Content: "body", Overwrite: true, Append: false }), {
+		name: "agy_write",
+		arguments: { path: "/work/b.ts", content: "body", overwrite: true, append: false },
+	});
+	const huge = "x".repeat(3000);
+	const bounded = call("write_file", { Path: "/work/big.ts", Content: huge });
+	assert.equal(bounded.name, "agy_write");
+	assert.ok(typeof bounded.arguments.content === "string" && bounded.arguments.content.length < huge.length && bounded.arguments.content.endsWith("…"));
 	assert.deepEqual(call("search_web", { query: "pi" }), { name: "agy_search_web", arguments: { query: "pi" } });
 	assert.deepEqual(call("invoke_subagent", { Prompt: "go", Role: "r" }), { name: "agy_invoke_subagent", arguments: { arguments: { Prompt: "go", Role: "r" } } });
+	assert.deepEqual(call("define_subagent", { name: "helper" }), { name: "agy_invoke_subagent", arguments: { tool: "define_subagent", arguments: { name: "helper" } } });
+	assert.deepEqual(call("manage_subagents", { Action: "list" }), { name: "agy_invoke_subagent", arguments: { tool: "manage_subagents", arguments: { Action: "list" } } });
 	assert.deepEqual(call("send_message", { Message: "hi" }), { name: "agy_send_message", arguments: { arguments: { Message: "hi" } } });
+	assert.deepEqual(call("manage_task", { Action: "status", TaskId: "t-1" }), {
+		name: "agy_manage_task",
+		arguments: { action: "status", taskId: "t-1", arguments: { Action: "status", TaskId: "t-1" } },
+	});
 	assert.deepEqual(call("new_tool", { X: 1 }), { name: "agy_tool", arguments: { tool: "new_tool", arguments: { X: 1 } } });
 });
 

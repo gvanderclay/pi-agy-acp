@@ -19,6 +19,7 @@ export interface AgyCommandHandle {
 	loadSession(sessionId: string, options: { cwd: string; signal?: AbortSignal }): Promise<{ sessionId: string; mode?: string }>;
 	probeAgentInfo(signal?: AbortSignal): Promise<AcpAgentInfo>;
 	probeAuth(signal?: AbortSignal): Promise<void>;
+	queryUsage?(signal?: AbortSignal): Promise<{ text: string; sessionId?: string } | undefined>;
 	probeMcpServers(): Promise<{ configured: boolean; tools: string[]; ok: boolean; detail?: string }>;
 	isTurnActive(): boolean;
 }
@@ -383,6 +384,18 @@ async function runDoctor(ctx: ExtensionCommandContext, deps: AgyCommandDeps): Pr
 }
 
 async function runUsage(ctx: ExtensionCommandContext, deps: AgyCommandDeps): Promise<void> {
+	if (!deps.handle.isTurnActive() && deps.handle.queryUsage) {
+		try {
+			const acpUsage = await deps.handle.queryUsage(ctx.signal);
+			if (acpUsage?.text) {
+				const scope = acpUsage.sessionId ? `Pi's ACP profile, session ${acpUsage.sessionId}` : "Pi's ACP profile";
+				notify(ctx, `Antigravity quota (${scope}):\n${acpUsage.text}`);
+				return;
+			}
+		} catch {
+			// Fall back to `agy usage --json` below when ACP /usage is unavailable.
+		}
+	}
 	const report = (message: string, type: "info" | "error" = "info"): void =>
 		notify(ctx, `Antigravity quota (default CLI account, not Pi's isolated ACP profile):\n${message}`, type);
 	const binary = deps.resolveBinary();
@@ -421,8 +434,10 @@ async function runMode(ctx: ExtensionCommandContext, deps: AgyCommandDeps, rest:
 		);
 		return;
 	}
-	if (!AGY_COMMAND_MODES.includes(requested as AgyMode)) {
-		notify(ctx, `Unknown Agy mode "${rest[0]}". Usage: /agy mode [${AGY_COMMAND_MODES.join("|")}]`, "error");
+	const extras = rest.slice(1);
+	const saveDefault = extras.length === 1 && extras[0] === "--save";
+	if (!AGY_COMMAND_MODES.includes(requested as AgyMode) || (extras.length > 0 && !saveDefault)) {
+		notify(ctx, `Invalid /agy mode arguments "${rest.join(" ")}". Usage: /agy mode [${AGY_COMMAND_MODES.join("|")}] [--save]`, "error");
 		return;
 	}
 	if (!canMutate(ctx, deps)) {
@@ -435,6 +450,15 @@ async function runMode(ctx: ExtensionCommandContext, deps: AgyCommandDeps, rest:
 		changed = await deps.handle.setMode(mode, ctx.signal);
 	} catch (error) {
 		notify(ctx, `Failed to set Agy mode: ${errorText(error)}`, "error");
+		return;
+	}
+	if (!saveDefault) {
+		notify(
+			ctx,
+			changed.sessionId
+				? `Agy mode set to ${changed.mode} for session ${changed.sessionId} (this session only; add --save to make it your default).`
+				: `Agy mode set to ${changed.mode} (this session only; add --save to make it your default).`,
+		);
 		return;
 	}
 	deps.config.agyMode = mode;
@@ -531,8 +555,8 @@ const COMMAND_HELP = [
 	"Usage: /agy <command>",
 	"  status                         Show binary, permissions, mode, session, sandbox, MCP tools, sideRequestModel",
 	"  doctor                         Zero-token health check (binary, ACP initialize, auth, hook, MCP, ToS config)",
-	"  usage                          Show 5-hour and weekly quota for the default CLI account (not Pi's ACP profile)",
-	`  mode [${AGY_COMMAND_MODES.join("|")}]   Inspect or switch Agy execution mode`,
+	"  usage                          Show session usage and quota for Pi's ACP profile (falls back to default CLI account)",
+	`  mode [${AGY_COMMAND_MODES.join("|")}] [--save]  Switch Agy mode for this session (or --save as default)`,
 	"  sessions                       List Agy sessions for this cwd; load one interactively into an empty Pi branch",
 	"  login                          Show the isolated ACP profile sign-in command without running it",
 ].join("\n");

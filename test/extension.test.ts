@@ -12,7 +12,7 @@ test("a session on another model is never sent the Agy approval tools, even when
 	const dir = mkdtempSync(join(tmpdir(), "pi-agy-extension-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const out = join(dir, "tools.jsonl");
-	const approvalTools = ["agy_command", "agy_edit", "agy_search_web", "agy_invoke_subagent", "agy_send_message", "agy_tool"];
+	const approvalTools = ["agy_command", "agy_edit", "agy_write", "agy_search_web", "agy_invoke_subagent", "agy_send_message", "agy_manage_task", "agy_tool"];
 	const run = promisify(execFile)(
 		join(root, "node_modules/.bin/pi"),
 		[
@@ -299,3 +299,80 @@ async function checkHeadlessGate(t: TestContext, readiness: string) {
 	assert.equal(recorded.callJson.result.isError, undefined);
 	assert.deepEqual(recorded.callJson.result.content, [{ type: "text", text: "looked up: alpha" }]);
 }
+
+test("explicitly deactivated deferred MCP tools stay inactive across subsequent turns and --tools excludes unlisted tools", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-agy-tools-scope-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const agentDir = join(dir, "agent");
+	mkdirSync(agentDir, { recursive: true });
+	writeFileSync(join(agentDir, "agy-native.json"), JSON.stringify({ mcpTools: ["deferred_a", "deferred_b"] }));
+	const activeOut = join(dir, "active-tools.json");
+
+	const extPath = join(dir, "ext.mjs");
+	writeFileSync(
+		extPath,
+		`import { writeFileSync } from "node:fs";
+export default function (pi) {
+	for (const name of ["deferred_a", "deferred_b"]) {
+		pi.registerTool({
+			name, label: name, description: name, exposure: "deferred",
+			parameters: { type: "object", properties: {} },
+			execute: async () => ({ content: [{ type: "text", text: name }], details: {} }),
+		});
+	}
+	pi.on("session_start", () => {
+		// Deactivate deferred_a after agy-native may have activated it.
+		pi.setActiveTools(pi.getActiveTools().filter((name) => name !== "deferred_a"));
+	});
+	pi.on("before_agent_start", () => {
+		writeFileSync(${JSON.stringify(activeOut)}, JSON.stringify(pi.getActiveTools()));
+	});
+}
+`,
+	);
+
+	const fakeAgy = join(dir, "agy");
+	writeFileSync(fakeAgy, `#!/usr/bin/env node
+let buffer = "";
+const send = (m) => process.stdout.write(JSON.stringify(m) + "\\n");
+for (const line of []) {}
+process.stdin.on("data", (chunk) => {
+	buffer += chunk;
+	let i;
+	while ((i = buffer.indexOf("\\n")) >= 0) {
+		const msg = JSON.parse(buffer.slice(0, i)); buffer = buffer.slice(i + 1);
+		if (msg.method === "initialize") send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: {}, agentInfo: { name: "mock", version: "1.6.1" }, authMethods: [] } });
+		else if (msg.method === "session/new") send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s1", configOptions: [{ id: "model", type: "select", currentValue: "gemini-4-neon", options: [{ value: "gemini-4-neon", name: "Neon" }] }] } });
+		else if (msg.method === "session/prompt") { send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "done" } } } }); send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } }); }
+		else if (msg.method === "session/close") send({ jsonrpc: "2.0", id: msg.id, result: {} });
+	}
+});
+`);
+	chmodSync(fakeAgy, 0o755);
+
+	// 1) --tools read,agy_command excludes deferred_a and deferred_b entirely.
+	const runRestricted = promisify(execFile)(
+		join(root, "node_modules/.bin/pi"),
+		["-p", "--no-session", "--no-extensions", "--no-skills", "--no-context-files", "-e", join(root, "src/index.ts"), "-e", extPath, "--model", "agy-native/gemini-4-neon", "--tools", "read,agy_command", "hi"],
+		{ cwd: dir, env: { PATH: process.env.PATH, HOME: dir, PI_CODING_AGENT_DIR: agentDir, PI_AGY_ACP_BIN: fakeAgy, PI_OFFLINE: "1" } },
+	);
+	runRestricted.child.stdin?.end();
+	await runRestricted;
+	const restrictedActive = JSON.parse(readFileSync(activeOut, "utf8")) as string[];
+	assert.ok(restrictedActive.includes("agy_command"));
+	assert.ok(!restrictedActive.includes("deferred_a"));
+	assert.ok(!restrictedActive.includes("deferred_b"));
+	assert.ok(!restrictedActive.includes("agy_edit"));
+
+	// 2) Without --tools, deferred_b is activated once, while deferred_a (deactivated in session_start) is NOT re-activated by before_agent_start.
+	const runOpen = promisify(execFile)(
+		join(root, "node_modules/.bin/pi"),
+		["-p", "--no-session", "--no-extensions", "--no-skills", "--no-context-files", "-e", join(root, "src/index.ts"), "-e", extPath, "--model", "agy-native/gemini-4-neon", "hi"],
+		{ cwd: dir, env: { PATH: process.env.PATH, HOME: dir, PI_CODING_AGENT_DIR: agentDir, PI_AGY_ACP_BIN: fakeAgy, PI_OFFLINE: "1" } },
+	);
+	runOpen.child.stdin?.end();
+	await runOpen;
+	const openActive = JSON.parse(readFileSync(activeOut, "utf8")) as string[];
+	assert.ok(openActive.includes("deferred_b"), openActive.join(","));
+	assert.ok(!openActive.includes("deferred_a"), openActive.join(","));
+});

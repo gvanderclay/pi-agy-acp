@@ -54,8 +54,8 @@ resolved `agy` binary and profile directory; Pi never runs login for you.
 | --- | --- |
 | `/agy status` | Shows resolved `agy` binary & version, permissions mode (`pi` vs `agy`), active/configured ACP execution mode, current ACP session ID, sandbox setting, projected MCP tools, and `sideRequestModel`. |
 | `/agy doctor` | Zero-token health check (never sends a model prompt). Checks binary resolution, `agy --version`, ACP `initialize` capabilities (`resume`, `fork`, `list`, `systemPrompt.append`, auth methods), temporary `session/new` auth probe for `~/.pi/agent/agy-native` (skipped during an active turn), `pi-gate` hook status (skipped in `agy` permission mode), MCP `tools/list` self-test when `mcpTools` is configured, ToS config invariants (configuration check only, not binary provenance), and debug log path. |
-| `/agy usage` | Runs `agy usage --json` (zero tokens) and formats 5-hour and weekly quota bars. **Account caveat:** `agy usage --json` reports the **default CLI account**, not Pi's isolated `~/.pi/agent/agy-native` ACP profile. |
-| `/agy mode [default\|accept-edits\|auto\|plan]` | Displays or switches Antigravity's native ACP execution mode (only while idle) and persists `agyMode` in `~/.pi/agent/agy-native.json`. Mode is re-applied after `session/resume`, `session/fork`, and `session/load`. |
+| `/agy usage` | Queries live session context/tokens and refreshed 5-hour/weekly quota for Pi's isolated ACP profile via ACP `/usage` (zero model tokens when advertised in `available_commands_update`). Falls back to `agy usage --json` (which reports the **default CLI account**) while a turn is active or on older `agy` versions. |
+| `/agy mode [default\|accept-edits\|auto\|plan] [--save]` | Displays or switches Antigravity's native ACP execution mode for the current session (only while idle). Pass `--save` to also persist `agyMode` in `~/.pi/agent/agy-native.json`. Mode is re-applied after `session/resume`, `session/fork`, and `session/load`. |
 | `/agy sessions` | Lists Antigravity sessions for the current `cwd` via ACP `session/list`. In interactive mode on an idle, fresh empty Pi branch (`/new`), lets you pick a session to attach via ACP `session/load` so your next prompt continues it. |
 | `/agy login` | Prints the isolated ACP profile sign-in command (`agy acp --gemini-dir ~/.pi/agent/agy-native --login`) without executing it. |
 
@@ -126,10 +126,12 @@ permission rules, auto-mode, and approval dialogs apply:
 | --- | --- | --- |
 | `run_command` | `agy_command` | `{ command, cwd, subagent? }` |
 | `read_file`, `view_file` | `read` (Pi built-in) | `{ path }` |
-| `edit_file`, `write_file` | `agy_edit` | `{ path, subagent? }` |
+| `edit_file` | `agy_edit` | `{ path, oldText?, newText?, subagent? }` |
+| `write_file` | `agy_write` | `{ path, content?, overwrite?, append?, subagent? }` |
 | `search_web` | `agy_search_web` | `{ query, subagent? }` |
-| `invoke_subagent` | `agy_invoke_subagent` | `{ arguments, subagent? }` |
+| `invoke_subagent`, `define_subagent`, `manage_subagents` | `agy_invoke_subagent` | `{ tool?, arguments, subagent? }` |
 | `send_message` | `agy_send_message` | `{ arguments, subagent? }` |
+| `manage_task` | `agy_manage_task` | `{ action?, taskId?, arguments, subagent? }` |
 | Any other Agy tool | `agy_tool` | `{ tool, arguments, path?, subagent? }` |
 
 To apply shell permission rules to `agy_command`, configure it as a shell tool:
@@ -242,8 +244,8 @@ Antigravity:
 
 ## UI, Elicitation & Activity Widget
 
-- **Tool renderers:** `agy_command`, `agy_edit`, `agy_search_web`,
-  `agy_invoke_subagent`, `agy_send_message`, and `agy_tool` render structured
+- **Tool renderers:** `agy_command`, `agy_edit`, `agy_write`, `agy_search_web`,
+  `agy_invoke_subagent`, `agy_send_message`, `agy_manage_task`, and `agy_tool` render structured
   call previews, exit codes, and syntax-highlighted diffs from ACP tool updates.
 - **Interactive forms (ACP elicitation):** supports ACP form elicitation
   (`mode: "form"` or omitted) for flat object schemas with `string` (including

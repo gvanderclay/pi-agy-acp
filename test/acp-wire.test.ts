@@ -403,6 +403,24 @@ test("parseSessionUpdate parses tool_call kind/rawInput and session_info_update"
 		title: "Only title",
 		updatedAt: undefined,
 	});
+	assert.deepEqual(parseSessionUpdate({
+		sessionId: "s1",
+		update: {
+			sessionUpdate: "available_commands_update",
+			availableCommands: [
+				{ name: "usage", description: "Show session token usage and account quota" },
+				{ name: "plan" },
+				{ name: "" },
+				null,
+			],
+		},
+	}), {
+		type: "available_commands_update",
+		commands: [
+			{ name: "usage", description: "Show session token usage and account quota" },
+			{ name: "plan", description: undefined },
+		],
+	});
 });
 
 test("parseSessionUpdate and parsePromptResult extract messageId and _meta.antigravity.turnUsage", () => {

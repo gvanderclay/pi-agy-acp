@@ -168,6 +168,11 @@ export type AcpPromptBlock =
 
 // --- session/update ---------------------------------------------------------
 
+export interface AcpAvailableCommand {
+	name: string;
+	description: string | undefined;
+}
+
 export type AcpSessionUpdate =
 	| { type: "agent_message_chunk"; text: string; messageId?: string }
 	| { type: "agent_thought_chunk"; text: string; messageId?: string }
@@ -182,7 +187,8 @@ export type AcpSessionUpdate =
 			rawOutput: unknown;
 			content: unknown;
 	  }
-	| { type: "session_info_update"; title: string | undefined; updatedAt: string | undefined };
+	| { type: "session_info_update"; title: string | undefined; updatedAt: string | undefined }
+	| { type: "available_commands_update"; commands: AcpAvailableCommand[] };
 
 const updateOf = (params: unknown): Record<string, unknown> | undefined =>
 	isRecord(params) && isRecord(params.update) ? params.update : undefined;
@@ -254,6 +260,15 @@ export function parseSessionUpdate(params: unknown): AcpSessionUpdate | null {
 				title: optionalString(update.title),
 				updatedAt: optionalString(update.updatedAt),
 			};
+		case "available_commands_update": {
+			const raw = Array.isArray(update.availableCommands) ? update.availableCommands : [];
+			const commands = raw.flatMap((entry): AcpAvailableCommand[] => {
+				if (!isRecord(entry)) return [];
+				const name = optionalString(entry.name);
+				return name ? [{ name, description: optionalString(entry.description) }] : [];
+			});
+			return { type: "available_commands_update", commands };
+		}
 		default:
 			return null;
 	}

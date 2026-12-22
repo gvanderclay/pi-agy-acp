@@ -6,15 +6,17 @@ import {
 import { isRecord } from "./acp-wire.ts";
 import {
 	AGY_COMMAND_TOOL, AGY_EDIT_TOOL, AGY_MESSAGE_TOOL, AGY_OTHER_TOOL, AGY_SEARCH_TOOL, AGY_SUBAGENT_TOOL,
-	type AGY_TOOL_NAMES, type ApprovedToolDetails,
+	AGY_TASK_TOOL, AGY_WRITE_TOOL, type AGY_TOOL_NAMES, type ApprovedToolDetails,
 } from "./approval.ts";
 
 const labels = {
 	[AGY_COMMAND_TOOL]: "Agy $",
 	[AGY_EDIT_TOOL]: "Agy edit",
+	[AGY_WRITE_TOOL]: "Agy write",
 	[AGY_SEARCH_TOOL]: "Agy web search",
 	[AGY_SUBAGENT_TOOL]: "Agy subagent",
 	[AGY_MESSAGE_TOOL]: "Agy message",
+	[AGY_TASK_TOOL]: "Agy task",
 	[AGY_OTHER_TOOL]: "Agy tool",
 };
 
@@ -47,7 +49,10 @@ export function approvalRenderers(name: (typeof AGY_TOOL_NAMES)[number]): ToolRe
 		renderCall(input: unknown, theme, ctx) {
 			const args = isRecord(input) ? input : {};
 			const nested = isRecord(args.arguments) ? args.arguments : {};
-			const subject = args.command ?? args.query ?? args.tool ?? args.path;
+			const taskSubject = typeof args.action === "string"
+				? `${args.action}${typeof args.taskId === "string" ? ` ${args.taskId}` : ""}`
+				: undefined;
+			const subject = args.command ?? args.query ?? taskSubject ?? args.tool ?? args.path;
 			let text = theme.fg("toolTitle", theme.bold(labels[name]));
 			if (args.subagent === true) text += theme.fg("warning", " [subagent]");
 			if (typeof subject === "string") text += ` ${theme.fg("accent", clean(subject))}`;
@@ -55,9 +60,15 @@ export function approvalRenderers(name: (typeof AGY_TOOL_NAMES)[number]): ToolRe
 				text += theme.fg("muted", ` in ${clean(args.cwd)}`);
 			}
 			if (args.tool && typeof args.path === "string") text += ` ${theme.fg("accent", clean(args.path))}`;
+			if (ctx.expanded && typeof args.oldText === "string" && typeof args.newText === "string") {
+				text += `\n${renderDiff(clean(generateDiffString(args.oldText, args.newText).diff))}`;
+			} else if (ctx.expanded && typeof args.content === "string" && args.content.length > 0) {
+				text += `\n${theme.fg("muted", clean(args.content))}`;
+			}
 			const summary = nested.Prompt ?? nested.Message;
 			if (!ctx.expanded && typeof summary === "string") text += ` ${theme.fg("accent", clean(summary))}`;
-			else if (Object.keys(nested).length) text += `\n${theme.fg("muted", clean(formatArgs(nested)))}`;
+			else if (ctx.expanded && Object.keys(nested).length) text += `\n${theme.fg("muted", clean(formatArgs(nested)))}`;
+			else if (!ctx.expanded && !taskSubject && !args.tool && Object.keys(nested).length) text += `\n${theme.fg("muted", clean(formatArgs(nested)))}`;
 			return preview(text, ctx.expanded ? Infinity : 2, ctx.keyHint("app.tools.expand", "to expand"));
 		},
 		renderResult(result: AgentToolResult<ApprovedToolDetails | undefined>, options, theme, ctx) {

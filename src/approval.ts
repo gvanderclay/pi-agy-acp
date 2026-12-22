@@ -5,18 +5,24 @@ import { AGY_PROVIDER_ID } from "./models.ts";
 
 export const AGY_COMMAND_TOOL = "agy_command";
 export const AGY_EDIT_TOOL = "agy_edit";
+export const AGY_WRITE_TOOL = "agy_write";
 export const AGY_SEARCH_TOOL = "agy_search_web";
 export const AGY_SUBAGENT_TOOL = "agy_invoke_subagent";
 export const AGY_MESSAGE_TOOL = "agy_send_message";
+export const AGY_TASK_TOOL = "agy_manage_task";
 export const AGY_OTHER_TOOL = "agy_tool";
 export const AGY_TOOL_NAMES = [
 	AGY_COMMAND_TOOL,
 	AGY_EDIT_TOOL,
+	AGY_WRITE_TOOL,
 	AGY_SEARCH_TOOL,
 	AGY_SUBAGENT_TOOL,
 	AGY_MESSAGE_TOOL,
+	AGY_TASK_TOOL,
 	AGY_OTHER_TOOL,
 ] as const;
+
+const MAX_PREVIEW_CHARS = 2000;
 
 export interface ApprovedToolResult {
 	text: string;
@@ -44,6 +50,23 @@ const stringArg = (args: Record<string, unknown>, ...names: string[]): string | 
 	return undefined;
 };
 
+const previewArg = (args: Record<string, unknown>, ...names: string[]): string | undefined => {
+	for (const name of names) {
+		const value = args[name];
+		if (typeof value !== "string") continue;
+		return value.length > MAX_PREVIEW_CHARS ? `${value.slice(0, MAX_PREVIEW_CHARS - 1)}…` : value;
+	}
+	return undefined;
+};
+
+const booleanArg = (args: Record<string, unknown>, ...names: string[]): boolean | undefined => {
+	for (const name of names) {
+		const value = args[name];
+		if (typeof value === "boolean") return value;
+	}
+	return undefined;
+};
+
 /** The Pi approval tool call that stands in for one Agy tool call. */
 export function approvalToolCall(
 	call: HookToolCall,
@@ -63,10 +86,40 @@ export function approvalToolCall(
 			// Pi's own read gets the read-only path rules. If Pi cannot run it, the call fails and Agy is denied.
 			if (path) return { name: "read", arguments: { path } };
 			break;
-		case "edit_file":
-		case "write_file":
-			if (path) return { name: AGY_EDIT_TOOL, arguments: { path, ...marker } };
+		case "edit_file": {
+			if (path) {
+				const oldText = previewArg(call.args, "Target");
+				const newText = previewArg(call.args, "Replacement");
+				return {
+					name: AGY_EDIT_TOOL,
+					arguments: {
+						path,
+						...(oldText !== undefined ? { oldText } : {}),
+						...(newText !== undefined ? { newText } : {}),
+						...marker,
+					},
+				};
+			}
 			break;
+		}
+		case "write_file": {
+			if (path) {
+				const content = previewArg(call.args, "Content");
+				const overwrite = booleanArg(call.args, "Overwrite");
+				const append = booleanArg(call.args, "Append");
+				return {
+					name: AGY_WRITE_TOOL,
+					arguments: {
+						path,
+						...(content !== undefined ? { content } : {}),
+						...(overwrite !== undefined ? { overwrite } : {}),
+						...(append !== undefined ? { append } : {}),
+						...marker,
+					},
+				};
+			}
+			break;
+		}
 		case "search_web": {
 			const query = stringArg(call.args, "query", "Query");
 			if (query) return { name: AGY_SEARCH_TOOL, arguments: { query, ...marker } };
@@ -74,8 +127,24 @@ export function approvalToolCall(
 		}
 		case "invoke_subagent":
 			return { name: AGY_SUBAGENT_TOOL, arguments: { arguments: call.args, ...marker } };
+		case "define_subagent":
+		case "manage_subagents":
+			return { name: AGY_SUBAGENT_TOOL, arguments: { tool: call.toolName, arguments: call.args, ...marker } };
 		case "send_message":
 			return { name: AGY_MESSAGE_TOOL, arguments: { arguments: call.args, ...marker } };
+		case "manage_task": {
+			const action = stringArg(call.args, "Action");
+			const taskId = stringArg(call.args, "TaskId");
+			return {
+				name: AGY_TASK_TOOL,
+				arguments: {
+					...(action ? { action } : {}),
+					...(taskId ? { taskId } : {}),
+					arguments: call.args,
+					...marker,
+				},
+			};
+		}
 	}
 	// A top-level path lets Pi's path rules see the file the call touches.
 	return { name: AGY_OTHER_TOOL, arguments: { tool: call.toolName, arguments: call.args, ...(path ? { path } : {}), ...marker } };

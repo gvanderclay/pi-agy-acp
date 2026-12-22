@@ -104,6 +104,7 @@ class FakeTransport implements AcpTransport {
 	readonly closedSessions: string[] = [];
 	readonly disposed: AcpTransport[] = [];
 	readonly configs = new Map<string, AcpSessionConfig>();
+	readonly availableCommandsMap = new Map<string, Array<{ name: string; description: string | undefined }>>();
 	readonly listeners = new Map<string, AcpUpdateListener>();
 	gateUrl = "";
 	allowPermission: (toolCallId: string | undefined) => boolean = () => false;
@@ -166,6 +167,10 @@ class FakeTransport implements AcpTransport {
 
 	sessionConfig(sessionId: string): AcpSessionConfig | undefined {
 		return this.configs.get(sessionId);
+	}
+
+	availableCommands(sessionId: string) {
+		return this.availableCommandsMap.get(sessionId);
 	}
 
 	async setConfigOption(sessionId: string, configId: string, value: string): Promise<AcpSessionConfig> {
@@ -524,7 +529,7 @@ test("/agy doctor reports actual checks and honest failures", async (t) => {
 	assert.match(failOutput, /fail\s+MCP self-test: HTTP 500/);
 });
 
-test("/agy mode switches the live transport and persists the default without losing config keys", async (t) => {
+test("/agy mode is session-only by default and persists only with --save without losing config keys", async (t) => {
 	const dir = mkdtempSync(join(tmpdir(), "pi-agy-mode-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const configPath = join(dir, "agy-native.json");
@@ -547,14 +552,22 @@ test("/agy mode switches the live transport and persists the default without los
 
 	await handleAgyCommand("mode plan", harness.ctx, deps);
 	assert.deepEqual(setModeCalls.map((call) => call.mode), ["plan"]);
-	assert.match(harness.notifications.at(-1)?.message ?? "", /Agy mode set to plan for session acp-live/);
-	assert.equal(config.agyMode, "plan");
+	assert.match(harness.notifications.at(-1)?.message ?? "", /Agy mode set to plan for session acp-live \(this session only/);
+	assert.equal(config.agyMode, undefined);
+	assert.deepEqual(JSON.parse(readFileSync(configPath, "utf8")), { mcpTools: ["delegate"], permissions: "agy" });
+
+	await handleAgyCommand("mode auto --save", harness.ctx, deps);
+	assert.deepEqual(setModeCalls.map((call) => call.mode), ["plan", "auto"]);
+	assert.match(harness.notifications.at(-1)?.message ?? "", /Agy mode set to auto for session acp-live \(saved as default\)/);
+	assert.equal(config.agyMode, "auto");
 	const saved = JSON.parse(readFileSync(configPath, "utf8")) as Record<string, unknown>;
-	assert.deepEqual(saved, { mcpTools: ["delegate"], permissions: "agy", agyMode: "plan" });
+	assert.deepEqual(saved, { mcpTools: ["delegate"], permissions: "agy", agyMode: "auto" });
 
 	await handleAgyCommand("mode yolo", harness.ctx, deps);
 	assert.equal(harness.notifications.at(-1)?.type, "error");
-	assert.equal(setModeCalls.length, 1);
+	await handleAgyCommand("mode plan --bogus", harness.ctx, deps);
+	assert.equal(harness.notifications.at(-1)?.type, "error");
+	assert.equal(setModeCalls.length, 2);
 });
 
 test("/agy mode leaves defaults untouched on transport failure and refuses mid-turn mutations", async (t) => {
@@ -932,4 +945,49 @@ test("loading a session applies the mode and keeps idle release scheduled withou
 	await setImmediate();
 	assert.deepEqual(transport.closedSessions, ["s-idle"]);
 	assert.deepEqual(transport.disposed, [transport]);
+});
+
+test("/agy usage prefers Pi ACP profile /usage when advertised and falls back to CLI when unavailable", async (t) => {
+	const execCalls: string[][] = [];
+	const { deps } = stubDeps(t, {
+		handle: stubHandle({
+			queryUsage: async () => ({ text: "### Quota\n- Gemini: 99%", sessionId: "acp-1" }),
+		}),
+		exec: async (_command, args) => {
+			execCalls.push(args);
+			return { stdout: "", stderr: "", code: 1, killed: false, truncated: false };
+		},
+	});
+	const harness = makeCtx();
+	await handleAgyCommand("usage", harness.ctx, deps);
+	const output = harness.notifications.at(-1)?.message ?? "";
+	assert.match(output, /Pi's ACP profile, session acp-1/);
+	assert.match(output, /Gemini: 99%/);
+	assert.equal(execCalls.length, 0);
+
+	// Provider-level ACP /usage: sends /usage only when advertised in available_commands_update.
+	const { transport, handle } = setupProvider(t);
+	let advertised = false;
+	const origCreate = transport.createSession.bind(transport);
+	transport.createSession = async (options) => {
+		const created = await origCreate(options);
+		if (advertised) {
+			transport.availableCommandsMap.set(created.sessionId, [{ name: "usage", description: "Show usage" }]);
+		}
+		return created;
+	};
+	transport.promptImpl = async (call) => {
+		transport.emit(call.sessionId, { type: "agent_message_chunk", text: "### Quota\n- Live ACP 100%" });
+		return { stopReason: "end_turn", usage: undefined };
+	};
+
+	// Without advertisement, never sends /usage prompt.
+	assert.equal(await handle.queryUsage?.(), undefined);
+	assert.equal(transport.prompts.length, 0);
+
+	// With advertisement, sends /usage and returns the streamed ACP text.
+	advertised = true;
+	const liveUsage = await handle.queryUsage?.();
+	assert.deepEqual(liveUsage, { text: "### Quota\n- Live ACP 100%" });
+	assert.deepEqual(transport.prompts.map((p) => p.prompt), [[{ type: "text", text: "/usage" }]]);
 });

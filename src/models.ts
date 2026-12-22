@@ -98,6 +98,7 @@ const EXTENDED_THINKING = buildThinkingLevelMap(new Set(["low", "medium", "high"
 export const BASELINE_MODELS: readonly Model<typeof AGY_API>[] = [
 	toPiModel("gemini-4-neon", "Gemini 4 Neon", EXTENDED_THINKING),
 	toPiModel("gemini-4-carbon", "Gemini 4 Carbon", STANDARD_THINKING),
+	toPiModel("gemini-helium", "Gemini Helium", EXTENDED_THINKING),
 	toPiModel("gemini-4-hydrogen", "Gemini 4 Hydrogen", EXTENDED_THINKING),
 	toPiModel("claude-opus-5-5", "Claude Opus 5.5", STANDARD_THINKING),
 	toPiModel("claude-sonnet-5-5", "Claude Sonnet 5.5", STANDARD_THINKING),

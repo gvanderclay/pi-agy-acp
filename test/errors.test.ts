@@ -119,6 +119,8 @@ test("Pi retries short throttles but not rolling limits, even with the same 429 
 		["RESOURCE_EXHAUSTED (code 429): Weekly usage limit reached", false],
 		["RESOURCE_EXHAUSTED (code 429): plan limit reached", false],
 		["RESOURCE_EXHAUSTED (code 429): Resets in 4h", false],
+		["RESOURCE_EXHAUSTED (code 429): Resets in 5h 18m.", false],
+		["RESOURCE_EXHAUSTED (code 429): resets in 1d 4h 30m", false],
 	] as const) {
 		const split = Math.ceil(detail.length / 2);
 		const head = detail.slice(0, split);

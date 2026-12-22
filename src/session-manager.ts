@@ -1,7 +1,7 @@
 import type { Api, Message, Model, SimpleStreamOptions } from "@earendil-works/pi-ai";
 import { resolve } from "node:path";
 import type { AcpMcpServerHttp, AcpSessionStartOptions, AcpTransport } from "./acp-client.ts";
-import { isRecord, type AcpSessionConfig, type AcpSessionSummary } from "./acp-wire.ts";
+import { isRecord, type AcpAvailableCommand, type AcpSessionConfig, type AcpSessionSummary } from "./acp-wire.ts";
 import type { AgyMode } from "./config.ts";
 import { AGY_PROVIDER_ID, applySessionModelAndThinking } from "./models.ts";
 import { errorMessage } from "./stream-writer.ts";
@@ -221,6 +221,62 @@ export class SessionManager {
 		return sessions.filter(
 			(session) => session.cwd !== undefined && (session.cwd === cwd || resolve(session.cwd) === resolve(cwd)),
 		);
+	}
+
+	/** Queries live quota/context via ACP `/usage` only when the server advertises `usage` in `available_commands_update`. */
+	async queryUsage(signal?: AbortSignal): Promise<{ text: string; sessionId?: string } | undefined> {
+		const runOnSession = async (
+			transport: AcpTransport,
+			sessionId: string,
+			waitMs: number,
+		): Promise<string | undefined> => {
+			const hasUsage = (commands: readonly AcpAvailableCommand[] | undefined): boolean =>
+				commands?.some((command) => command.name === "usage") ?? false;
+			let commands = transport.availableCommands?.(sessionId);
+			if (commands === undefined && waitMs > 0) {
+				commands = await new Promise<readonly AcpAvailableCommand[] | undefined>((resolvePromise) => {
+					let settled = false;
+					const finish = (value: readonly AcpAvailableCommand[] | undefined) => {
+						if (settled) return;
+						settled = true;
+						clearTimeout(timer);
+						signal?.removeEventListener("abort", onAbort);
+						transport.setUpdateListener(sessionId, undefined);
+						resolvePromise(value);
+					};
+					const onAbort = () => finish(undefined);
+					const timer = setTimeout(() => finish(transport.availableCommands?.(sessionId)), waitMs);
+					timer.unref();
+					signal?.addEventListener("abort", onAbort, { once: true });
+					transport.setUpdateListener(sessionId, (update) => {
+						if (update.type === "available_commands_update") finish(update.commands);
+					});
+					const immediate = transport.availableCommands?.(sessionId);
+					if (immediate !== undefined) finish(immediate);
+				});
+			}
+			if (!hasUsage(commands)) return undefined;
+			const chunks: string[] = [];
+			transport.setUpdateListener(sessionId, (update) => {
+				if (update.type === "agent_message_chunk") chunks.push(update.text);
+			});
+			try {
+				await transport.prompt({ sessionId, prompt: [{ type: "text", text: "/usage" }], signal });
+			} finally {
+				transport.setUpdateListener(sessionId, undefined);
+			}
+			const text = chunks.join("").trim();
+			return text || undefined;
+		};
+
+		if (this.boundSession && this.transport) {
+			const text = await runOnSession(this.transport, this.boundSession.acpSessionId, 0);
+			return text ? { text, sessionId: this.boundSession.acpSessionId } : undefined;
+		}
+		const text = await this.withTemporarySession(signal, ({ transport, sessionId }) =>
+			runOnSession(transport, sessionId, 1_500),
+		);
+		return text ? { text } : undefined;
 	}
 
 	/** Creates and closes a temporary session to verify Pi's Agy sign-in without sending a prompt. */

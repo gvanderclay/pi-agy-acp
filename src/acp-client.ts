@@ -26,6 +26,7 @@ import {
 	permissionOutcome,
 	elicitationOutcome,
 	type AcpAgentInfo,
+	type AcpAvailableCommand,
 	type AcpElicitationRequest,
 	type AcpElicitationResponse,
 	type AcpPermissionRequest,
@@ -106,6 +107,7 @@ export interface AcpTransport {
 	loadSession?(options: AcpSessionResumeOptions): Promise<{ sessionId: string; config: AcpSessionConfig }>;
 	closeSession(sessionId: string): Promise<void>;
 	sessionConfig(sessionId: string): AcpSessionConfig | undefined;
+	availableCommands?(sessionId: string): readonly AcpAvailableCommand[] | undefined;
 	setConfigOption(sessionId: string, configId: string, value: string, signal?: AbortSignal): Promise<AcpSessionConfig>;
 	setMode?(sessionId: string, modeId: string, signal?: AbortSignal): Promise<AcpSessionConfig>;
 	agentInfo?(): AcpAgentInfo | undefined;
@@ -251,6 +253,7 @@ interface PendingRequest {
 interface Connection {
 	proc: ChildProcessWithoutNullStreams;
 	sessions: Map<string, AcpSessionConfig>;
+	availableCommands: Map<string, AcpAvailableCommand[]>;
 	/** Signs in the Agy this connection runs, which keeps its own sign-in over SSH. */
 	signInCommand: string;
 }
@@ -371,6 +374,7 @@ export class AgyAcpClient implements AcpTransport {
 		const conn = this.conn;
 		if (!conn) return;
 		conn.sessions.delete(sessionId);
+		conn.availableCommands.delete(sessionId);
 		try {
 			await this.request("session/close", { sessionId }, 5_000);
 		} catch {
@@ -380,6 +384,10 @@ export class AgyAcpClient implements AcpTransport {
 
 	sessionConfig(sessionId: string): AcpSessionConfig | undefined {
 		return this.conn?.sessions.get(sessionId);
+	}
+
+	availableCommands(sessionId: string): readonly AcpAvailableCommand[] | undefined {
+		return this.conn?.availableCommands.get(sessionId);
 	}
 
 	async setConfigOption(
@@ -523,7 +531,7 @@ export class AgyAcpClient implements AcpTransport {
 		});
 
 		const signInArgs = this.options.geminiDir ? ["acp", "--gemini-dir", this.options.geminiDir, "--login"] : ["acp", "--login"];
-		const conn: Connection = { proc, sessions: new Map(), signInCommand: [binary, ...signInArgs].join(" ") };
+		const conn: Connection = { proc, sessions: new Map(), availableCommands: new Map(), signInCommand: [binary, ...signInArgs].join(" ") };
 		this.conn = conn;
 		trackProcess(proc);
 
@@ -680,6 +688,9 @@ export class AgyAcpClient implements AcpTransport {
 			if (existing && nextConfig) conn.sessions.set(sessionId, nextConfig);
 		}
 		const update = parseSessionUpdate(params) ?? undefined;
+		if (conn && update?.type === "available_commands_update") {
+			conn.availableCommands.set(sessionId, update.commands);
+		}
 		const listener = this.listeners.get(sessionId);
 		if (listener && update) listener(update, params);
 		for (const { observer } of [...this.observers]) {

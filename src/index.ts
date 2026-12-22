@@ -26,7 +26,9 @@ import {
 	AGY_PROVIDER_ID,
 	AGY_SEARCH_TOOL,
 	AGY_SUBAGENT_TOOL,
+	AGY_TASK_TOOL,
 	AGY_TOOL_NAMES,
+	AGY_WRITE_TOOL,
 	agyRoleInstructions,
 	createAgyNativeProvider,
 	type SessionView,
@@ -226,10 +228,31 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 			name: AGY_EDIT_TOOL,
 			label: "Agy edit",
 			description: "A file Antigravity wants to edit. Only the agy-native provider calls this tool.",
-			parameters: Type.Object({ path: Type.String({ description: "File path" }), subagent }),
+			parameters: Type.Object({
+				path: Type.String({ description: "File path" }),
+				oldText: Type.Optional(Type.String({ description: "Bounded preview of text being replaced" })),
+				newText: Type.Optional(Type.String({ description: "Bounded preview of replacement text" })),
+				subagent,
+			}),
 			defaultActive: false,
 			exposure,
 			...approvalRenderers(AGY_EDIT_TOOL),
+			execute: (toolCallId, _params, signal) => run(toolCallId, signal),
+		});
+		pi.registerTool({
+			name: AGY_WRITE_TOOL,
+			label: "Agy write",
+			description: "A file Antigravity wants to write. Only the agy-native provider calls this tool.",
+			parameters: Type.Object({
+				path: Type.String({ description: "File path" }),
+				content: Type.Optional(Type.String({ description: "Bounded preview of content to write" })),
+				overwrite: Type.Optional(Type.Boolean({ description: "Whether an existing file may be overwritten" })),
+				append: Type.Optional(Type.Boolean({ description: "Whether content is appended to an existing file" })),
+				subagent,
+			}),
+			defaultActive: false,
+			exposure,
+			...approvalRenderers(AGY_WRITE_TOOL),
 			execute: (toolCallId, _params, signal) => run(toolCallId, signal),
 		});
 		pi.registerTool({
@@ -246,8 +269,12 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 		pi.registerTool({
 			name: AGY_SUBAGENT_TOOL,
 			label: "Agy subagent",
-			description: "An Antigravity subagent Antigravity wants to start. Only the agy-native provider calls this tool.",
-			parameters: Type.Object({ arguments: agyArguments, subagent }),
+			description: "An Antigravity subagent action (invoke, define, or manage). Only the agy-native provider calls this tool.",
+			parameters: Type.Object({
+				tool: Type.Optional(Type.String({ description: "Subagent tool name when not invoke_subagent" })),
+				arguments: agyArguments,
+				subagent,
+			}),
 			defaultActive: false,
 			exposure,
 			...approvalRenderers(AGY_SUBAGENT_TOOL),
@@ -261,6 +288,21 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 			defaultActive: false,
 			exposure,
 			...approvalRenderers(AGY_MESSAGE_TOOL),
+			execute: (toolCallId, _params, signal) => run(toolCallId, signal),
+		});
+		pi.registerTool({
+			name: AGY_TASK_TOOL,
+			label: "Agy task",
+			description: "A background task management action Antigravity wants to run. Only the agy-native provider calls this tool.",
+			parameters: Type.Object({
+				action: Type.Optional(Type.String({ description: "Task action (list, status, kill, send_input)" })),
+				taskId: Type.Optional(Type.String({ description: "Target task ID" })),
+				arguments: agyArguments,
+				subagent,
+			}),
+			defaultActive: false,
+			exposure,
+			...approvalRenderers(AGY_TASK_TOOL),
 			execute: (toolCallId, _params, signal) => run(toolCallId, signal),
 		});
 		pi.registerTool({
@@ -282,6 +324,7 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 	registerApprovalTools("hidden");
 	let exposed = false;
 	const activatedMcpTools = new Set<string>();
+	const consideredDeferredTools = new Set<string>();
 
 	/** The approval tools (in Pi permission mode) and projected deferred MCP tools run only for Agy. */
 	const syncTools = (onAgy: boolean): void => {
@@ -296,10 +339,16 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 			if (exposeApproval) {
 				for (const name of AGY_TOOL_NAMES) active.add(name);
 			}
+			const deferredNames = new Set<string>();
 			const candidates = pi
 				.getAllTools()
-				.filter((tool) => tool.exposure !== "hidden" && (active.has(tool.name) || tool.exposure === "deferred"));
+				.filter((tool) => {
+					if (tool.exposure === "hidden") return false;
+					if (tool.exposure === "deferred") deferredNames.add(tool.name);
+					return active.has(tool.name) || (tool.exposure === "deferred" && !consideredDeferredTools.has(tool.name));
+				});
 			for (const tool of selectMcpTools(candidates, config.mcpTools)) {
+				if (deferredNames.has(tool.name)) consideredDeferredTools.add(tool.name);
 				if (!active.has(tool.name)) {
 					active.add(tool.name);
 					activatedMcpTools.add(tool.name);
@@ -309,6 +358,7 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 			for (const name of AGY_TOOL_NAMES) active.delete(name);
 			for (const name of activatedMcpTools) active.delete(name);
 			activatedMcpTools.clear();
+			consideredDeferredTools.clear();
 		}
 		if (active.size !== before) {
 			pi.setActiveTools([...active]);
@@ -329,6 +379,7 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 			const ids = [...new Set(agyEntryMarks(ctx.sessionManager.getEntries()).map((mark) => mark.acpSessionId))];
 			if (ids.length > 0) pi.appendEntry(RETIRED_SESSION_ENTRY_TYPE, { acpSessionIds: ids });
 		}
+		consideredDeferredTools.clear();
 		handle.syncSession({ piSessionId: ctx.sessionManager.getSessionId(), cwd: ctx.cwd });
 		syncTools(onAgy(ctx));
 	});

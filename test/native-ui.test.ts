@@ -269,11 +269,16 @@ test("Pi warns on selection only for an incompatible current branch, including t
 	assert.equal(warnings.length, 1);
 });
 
-test("all six registered approval cards render partial, failed and expandable output within the available width", async (t) => {
+test("all registered approval cards render partial, failed and expandable output within the available width", async (t) => {
 	const { session, theme } = await setup(t);
 	const calls = {
-		agy_command: { command: "echo hi", cwd: home }, agy_edit: { path: "a.ts" }, agy_search_web: { query: "天気" },
-		agy_invoke_subagent: { arguments: { Prompt: "research" } }, agy_send_message: { arguments: { Message: "hello" } },
+		agy_command: { command: "echo hi", cwd: home },
+		agy_edit: { path: "a.ts", oldText: "before", newText: "after" },
+		agy_write: { path: "b.ts", content: "written text" },
+		agy_search_web: { query: "天気" },
+		agy_invoke_subagent: { arguments: { Prompt: "research" } },
+		agy_send_message: { arguments: { Message: "hello" } },
+		agy_manage_task: { action: "status", taskId: "task-9", arguments: { Action: "status", TaskId: "task-9" } },
 		agy_tool: { tool: "list_dir", arguments: { Path: "src" } },
 	};
 	for (const name of AGY_TOOL_NAMES) {
@@ -281,7 +286,7 @@ test("all six registered approval cards render partial, failed and expandable ou
 		assert.ok(def?.renderCall && def.renderResult, name);
 		const args = calls[name];
 		const call = def.renderCall(args, theme, row(args));
-		assert.match(plain(call.render(80)), /echo hi|a\.ts|天気|research|hello|list_dir/);
+		assert.match(plain(call.render(80)), /echo hi|a\.ts|b\.ts|天気|research|hello|status|list_dir/);
 		const expanded = def.renderCall({ ...args, subagent: true }, theme, row(args, true));
 		assert.match(plain(expanded.render(80)), /\[subagent\]/);
 		const result = { content: [], details: undefined };
