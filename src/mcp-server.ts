@@ -168,9 +168,10 @@ function decodedBase64Bytes(data: string): number {
 	return Math.max(0, Math.floor((cleaned.length * 3) / 4) - padding);
 }
 
-function guardMcpText(text: string, spillDir: string): string {
+function guardMcpText(text: string, spillDir: string, maxBytes = MAX_MCP_TEXT_RESULT_BYTES): string {
+	const cap = Math.max(256, maxBytes);
 	const totalBytes = Buffer.byteLength(text, "utf8");
-	if (totalBytes <= MAX_MCP_TEXT_RESULT_BYTES) return text;
+	if (totalBytes <= cap) return text;
 	let spillNote = "";
 	try {
 		mkdirSync(spillDir, { recursive: true, mode: 0o700 });
@@ -180,7 +181,7 @@ function guardMcpText(text: string, spillDir: string): string {
 	} catch {
 		spillNote = `\n[... truncated (${totalBytes} bytes exceeded Antigravity's 10,240-byte MCP output limit) ...]\n`;
 	}
-	const budget = Math.max(256, MAX_MCP_TEXT_RESULT_BYTES - Buffer.byteLength(spillNote, "utf8"));
+	const budget = Math.max(0, cap - Buffer.byteLength(spillNote, "utf8"));
 	const headBudget = Math.floor(budget * 0.6);
 	const tailBudget = Math.max(0, budget - headBudget);
 	return `${sliceUtf8Head(text, headBudget)}${spillNote}${sliceUtf8Tail(text, tailBudget)}`;
@@ -188,19 +189,49 @@ function guardMcpText(text: string, spillDir: string): string {
 
 function toMcpContent(parts: readonly (TextContent | ImageContent)[], spillDir: string): Array<Record<string, unknown>> {
 	const out: Array<Record<string, unknown>> = [];
+	const normalized: Array<{ kind: "text"; text: string } | { kind: "image"; item: Record<string, unknown>; bytes: number }> = [];
+	let nonTextBytes = 0;
+	let totalTextBytes = 0;
+
 	for (const part of parts) {
 		if (part.type === "text") {
-			out.push({ type: "text", text: guardMcpText(part.text, spillDir) });
+			totalTextBytes += Buffer.byteLength(part.text, "utf8");
+			normalized.push({ kind: "text", text: part.text });
 		} else if (part.type === "image") {
 			const decoded = decodedBase64Bytes(part.data);
-			if (decoded > MAX_MCP_IMAGE_DECODED_BYTES) {
-				out.push({
-					type: "text",
-					text: `[Image (${part.mimeType}, ${decoded} bytes) omitted: exceeds Antigravity's ${MAX_MCP_IMAGE_DECODED_BYTES}-byte MCP tool result limit and would be silently dropped.]`,
-				});
+			if (decoded > MAX_MCP_IMAGE_DECODED_BYTES || nonTextBytes + decoded > MAX_MCP_TEXT_RESULT_BYTES) {
+				const note = `[Image (${part.mimeType}, ${decoded} bytes) omitted: exceeds Antigravity's ${MAX_MCP_IMAGE_DECODED_BYTES}-byte MCP tool result limit and would be silently dropped.]`;
+				const noteBytes = Buffer.byteLength(note, "utf8");
+				nonTextBytes += noteBytes;
+				normalized.push({ kind: "image", item: { type: "text", text: note }, bytes: noteBytes });
 			} else {
-				out.push({ type: "image", data: part.data, mimeType: part.mimeType });
+				nonTextBytes += decoded;
+				normalized.push({ kind: "image", item: { type: "image", data: part.data, mimeType: part.mimeType }, bytes: decoded });
 			}
+		}
+	}
+
+	const textBudget = Math.max(256, MAX_MCP_TEXT_RESULT_BYTES - nonTextBytes);
+	if (totalTextBytes > textBudget) {
+		const combinedText = normalized
+			.filter((entry): entry is { kind: "text"; text: string } => entry.kind === "text")
+			.map((entry) => entry.text)
+			.join("\n");
+		const guarded = guardMcpText(combinedText, spillDir, textBudget);
+		let emittedText = false;
+		for (const entry of normalized) {
+			if (entry.kind === "text") {
+				if (!emittedText) {
+					out.push({ type: "text", text: guarded });
+					emittedText = true;
+				}
+			} else {
+				out.push(entry.item);
+			}
+		}
+	} else {
+		for (const entry of normalized) {
+			out.push(entry.kind === "text" ? { type: "text", text: entry.text } : entry.item);
 		}
 	}
 	if (out.length === 0) out.push({ type: "text", text: "" });
@@ -250,6 +281,13 @@ export class McpBridgeServer {
 		return this.openParks.size;
 	}
 
+	/** True only when `toolName` matches a tool currently projected by this MCP server. */
+	hasProjectedTool(toolName: string): boolean {
+		const prefix = `mcp_${MCP_SERVER_NAME}_`;
+		if (!toolName.startsWith(prefix)) return false;
+		return this.byMcpName.has(toolName.slice(prefix.length));
+	}
+
 	async start(): Promise<string> {
 		if (this.port !== null) return this.url;
 		await new Promise<void>((resolve, reject) => {
@@ -272,6 +310,7 @@ export class McpBridgeServer {
 			this.server.once("listening", onListening);
 			this.server.listen(0, "127.0.0.1");
 		});
+		this.pruneStaleSpillFiles();
 		return this.url;
 	}
 

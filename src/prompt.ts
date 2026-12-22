@@ -52,6 +52,9 @@ export function guardPromptBlockSize(
 	if (totalBytes <= maxBytes) return [...blocks];
 
 	const cloned = blocks.map((block) => (block.type === "text" ? { ...block } : block));
+	const lastTextIdx = cloned.findLastIndex((block) => block.type === "text");
+	const omitMarker = "[... earlier prompt block omitted to fit Antigravity's 185 KB step limit ...]";
+	const omitMarkerBytes = Buffer.byteLength(omitMarker, "utf8");
 	let excess = totalBytes - maxBytes;
 	for (let i = 0; i < cloned.length && excess > 0; i++) {
 		const block = cloned[i]!;
@@ -61,9 +64,11 @@ export function guardPromptBlockSize(
 		const markerBytes = Buffer.byteLength(marker, "utf8");
 		const targetBytes = Math.max(0, bytes - excess);
 		if (targetBytes <= markerBytes + 64) {
-			if (i < cloned.length - 1) {
-				block.text = "[... earlier prompt block omitted to fit Antigravity's 185 KB step limit ...]";
-				excess -= Math.max(0, bytes - Buffer.byteLength(block.text, "utf8"));
+			if (i < lastTextIdx) {
+				if (omitMarkerBytes < bytes) {
+					block.text = omitMarker;
+					excess -= bytes - omitMarkerBytes;
+				}
 				continue;
 			}
 		}
@@ -71,8 +76,11 @@ export function guardPromptBlockSize(
 		const headBytes = Math.floor(keepBytes * 0.4);
 		const tailBytes = Math.max(0, keepBytes - headBytes);
 		const nextText = `${sliceUtf8Head(block.text, headBytes)}${marker}${sliceUtf8Tail(block.text, tailBytes)}`;
-		excess -= Math.max(0, bytes - Buffer.byteLength(nextText, "utf8"));
-		block.text = nextText;
+		const nextBytes = Buffer.byteLength(nextText, "utf8");
+		if (nextBytes < bytes) {
+			excess -= bytes - nextBytes;
+			block.text = nextText;
+		}
 	}
 	return cloned;
 }

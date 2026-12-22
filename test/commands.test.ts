@@ -1053,3 +1053,62 @@ test("/agy restart, tab completion, config warnings, and binary-update notices w
 	const saveCompletions = (await registered.getArgumentCompletions!("mode plan --"))?.map((item) => item.value) ?? [];
 	assert.deepEqual(saveCompletions, ["mode plan --save"]);
 });
+
+test("/agy sessions with replayed history notifies via withSession and places loaded mark after messages", async (t) => {
+	const { transport, handle } = setupProvider(t);
+	transport.listImpl = async () => [{ sessionId: "s-replayed", cwd: "/work", title: "Replayed Chat" }];
+	transport.loadImpl = async ({ sessionId }) => {
+		transport.emit(sessionId, { type: "user_message_chunk", text: "Old question" });
+		transport.emit(sessionId, { type: "agent_message_chunk", text: "Old answer", messageId: "m-9" });
+		transport.emit(sessionId, { type: "user_message_chunk", text: "Trailing user turn" });
+		return { sessionId, config: { model: undefined, thoughtLevel: undefined, availableModelVariants: [] } };
+	};
+	const setupEntries: Array<{ type: string; data?: unknown; message?: unknown; name?: string }> = [];
+	const oldCtxNotices: string[] = [];
+	const nextCtxNotices: string[] = [];
+	let sessionReplaced = false;
+
+	const harness = makeCtx({ selectResult: "Replayed Chat [s-replayed]" });
+	(harness.ctx.ui as { notify: (msg: string) => void }).notify = (msg: string) => {
+		if (sessionReplaced) throw new Error("stale ctx.ui.notify called after newSession");
+		oldCtxNotices.push(msg);
+	};
+	(harness.ctx as unknown as Record<string, unknown>).newSession = async (opts: {
+		setup?: (sm: {
+			appendSessionInfo: (name: string) => void;
+			appendMessage: (msg: unknown) => void;
+			appendCustomEntry: (customType: string, data: unknown) => void;
+		}) => Promise<void>;
+		withSession?: (nextCtx: unknown) => Promise<void>;
+	}) => {
+		await opts.setup?.({
+			appendSessionInfo: (name) => setupEntries.push({ type: "session_info", name }),
+			appendMessage: (message) => setupEntries.push({ type: "message", message }),
+			appendCustomEntry: (customType, data) => setupEntries.push({ type: "custom", data: { customType, ...(data as object) } }),
+		});
+		sessionReplaced = true;
+		await opts.withSession?.({
+			hasUI: true,
+			ui: { notify: (msg: string) => nextCtxNotices.push(msg) },
+		});
+		return { cancelled: false };
+	};
+
+	const { deps } = stubDeps(t, { handle });
+	await handleAgyCommand("sessions", harness.ctx, deps);
+	assert.deepEqual(oldCtxNotices, []);
+	assert.equal(nextCtxNotices.length, 1);
+	assert.match(nextCtxNotices[0]!, /Loaded Antigravity session s-replayed \(3 replayed messages\)/);
+
+	// LOADED_SESSION_ENTRY_TYPE is placed AFTER all replayed messages with timestamp >= trailing user message.
+	const lastEntry = setupEntries.at(-1);
+	assert.equal(lastEntry?.type, "custom");
+	const markData = lastEntry?.data as { customType: string; acpSessionId: string; timestamp: number; messageId?: string };
+	assert.equal(markData.customType, LOADED_SESSION_ENTRY_TYPE);
+	assert.equal(markData.acpSessionId, "s-replayed");
+	const messageEntries = setupEntries.filter((e) => e.type === "message");
+	assert.equal(messageEntries.length, 3);
+	const trailingUserTs = (messageEntries.at(-1)?.message as { timestamp: number }).timestamp;
+	assert.ok(markData.timestamp >= trailingUserTs, "mark timestamp must be >= trailing replayed user timestamp");
+	assert.equal(markData.messageId, undefined, "trailing user turn has no assistant messageId");
+});

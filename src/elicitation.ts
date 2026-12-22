@@ -82,7 +82,8 @@ async function promptMultiSelect(
 	while (!signal.aborted) {
 		const doneLabel = `Done (${selected.size}${otherText ? "+other" : ""} selected)`;
 		const items = choices.map((c, idx) => `${selected.has(c.value) ? "[x]" : "[ ]"} ${labels[idx]!}`);
-		if (hasOther) items.push(`${otherText ? "[x]" : "[ ]"} Other…${otherText ? ` (${otherText})` : ""}`);
+		const otherItemLabel = hasOther ? `${otherText ? "[x]" : "[ ]"} Other…${otherText ? ` (${otherText})` : ""}` : undefined;
+		if (otherItemLabel) items.push(otherItemLabel);
 		items.push(doneLabel);
 
 		const pick = await ui.select(title, items, { signal });
@@ -93,7 +94,7 @@ async function promptMultiSelect(
 			if (maxItems !== undefined && count > maxItems) continue;
 			return { selected: [...selected], ...(otherText ? { otherText } : {}) };
 		}
-		if (hasOther && pick.includes("Other…")) {
+		if (otherItemLabel && pick === otherItemLabel) {
 			const entered = await ui.input(`${title}\nEnter custom value:`, otherText ?? "", { signal });
 			if (signal.aborted) return undefined;
 			otherText = entered?.trim() || undefined;
@@ -145,7 +146,10 @@ export async function elicit(
 			if (!hasChoices) continue;
 			const otherKey = `${key}_other`;
 			const otherField = fieldMap.get(otherKey);
-			if (otherField && otherField.type === "string" && !required.includes(otherKey) && !parseOptionChoices(otherField)) {
+			// Only fold `<key>_other` for optional parent fields (or array fields that can still emit `[]`)
+			// so selecting "Other…" never violates `schema.required` on a required single-select enum.
+			const canFoldParent = field.type === "array" || !required.includes(key);
+			if (canFoldParent && otherField && otherField.type === "string" && !required.includes(otherKey) && !parseOptionChoices(otherField)) {
 				foldedOtherKeys.add(otherKey);
 			}
 		}

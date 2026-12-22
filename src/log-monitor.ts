@@ -8,8 +8,19 @@
  * - Semver helper for official `agy` capability gating
  */
 
-import { appendFileSync, existsSync, mkdirSync, openSync, closeSync, readFileSync, readSync, statSync } from "node:fs";
-import { join } from "node:path";
+import {
+	appendFileSync,
+	closeSync,
+	existsSync,
+	mkdirSync,
+	openSync,
+	readdirSync,
+	readFileSync,
+	readSync,
+	rmSync,
+	statSync,
+} from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { isRecord } from "./acp-wire.ts";
 
@@ -164,8 +175,71 @@ export function detectWorkspaceAgyConfig(cwd: string): string[] {
 /** Matches glog lines from `agy >= 1.5.18` retrying silently on 429/5xx. */
 const FAILED_ATTEMPT_LINE = /^[IWEF]\d{4} [\d:.]+\s+\d+ [^\]]*\] Run: attempt (\d+) failed \((.*)\), retrying in /;
 const ERROR_REPORT_LINE = /^E\d{4} [\d:.]+\s+\d+ errorreport\.go:\d+\] (.*)$/;
+const IGNORED_BOOT_ERROR_REPORT = /error getting token source: You are not logged into Antigravity/i;
 const RETRYABLE_HTTP_OR_GRPC =
 	/\b(?:429|500|502|503|504|RESOURCE_EXHAUSTED|UNAVAILABLE|INTERNAL|DEADLINE_EXCEEDED)\b|rate.?limit|too many requests/i;
+
+function isPidAlive(pid: number): boolean {
+	if (!Number.isInteger(pid) || pid <= 0) return false;
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "EPERM";
+	}
+}
+
+/** Removes `baseLogFile` and any `<baseLogFile>.<workerPid>` sibling worker logs created by `--process-per-session`. */
+export function cleanupAgyLogFiles(baseLogFile: string): void {
+	const dir = dirname(baseLogFile);
+	const base = basename(baseLogFile);
+	try {
+		rmSync(baseLogFile, { force: true });
+	} catch {
+		// Best effort.
+	}
+	try {
+		for (const name of readdirSync(dir)) {
+			if (name.startsWith(`${base}.`) && /^\d+$/.test(name.slice(base.length + 1))) {
+				try {
+					rmSync(join(dir, name), { force: true });
+				} catch {
+					// Best effort.
+				}
+			}
+		}
+	} catch {
+		// Directory may not exist.
+	}
+}
+
+/** Prunes orphaned `agy-acp-<deadPid>.log*` files left behind by crashed Pi processes. */
+export function pruneDeadAgyLogFiles(cacheDir: string): void {
+	try {
+		for (const name of readdirSync(cacheDir)) {
+			const match = /^agy-acp-(\d+)\.log(?:\.(\d+))?$/.exec(name);
+			if (!match) continue;
+			const piPid = Number(match[1]);
+			const workerPid = match[2] ? Number(match[2]) : undefined;
+			if (piPid === process.pid) continue;
+			if (!isPidAlive(piPid) && (!workerPid || !isPidAlive(workerPid))) {
+				try {
+					rmSync(join(cacheDir, name), { force: true });
+				} catch {
+					// Best effort.
+				}
+			}
+		}
+	} catch {
+		// Cache dir may not exist yet.
+	}
+}
+
+interface TailState {
+	offset: number;
+	rest: string;
+	decoder: StringDecoder;
+}
 
 export interface LogStormEvent {
 	kind: "retry_storm" | "error_report";
@@ -182,7 +256,8 @@ export interface AgyLogMonitorOptions {
 }
 
 /**
- * Tails `agy acp --log-file <path>` ONLY while a prompt is in flight.
+ * Tails `agy acp --log-file <path>` and any sibling `--process-per-session`
+ * worker logs (`<path>.<workerPid>`) ONLY while a prompt is in flight.
  * Detects sustained silent 429/5xx retry loops so Pi fails fast instead of
  * waiting 3–5 minutes for `agy`'s internal backoff to exhaust.
  */
@@ -191,9 +266,7 @@ export class AgyLogMonitor {
 	private readonly retryStormLimitMs: number;
 	private readonly pollIntervalMs: number;
 	private readonly onStorm: (event: LogStormEvent) => void;
-	private offset = 0;
-	private rest = "";
-	private readonly decoder = new StringDecoder("utf8");
+	private readonly tails = new Map<string, TailState>();
 	private timer: NodeJS.Timeout | undefined;
 	private firstRetryAt: number | undefined;
 	private attempts = 0;
@@ -208,7 +281,23 @@ export class AgyLogMonitor {
 		this.onStorm = options.onStorm;
 	}
 
-	/** Starts tailing from the current end of the log file for a single in-flight turn. */
+	private discoverLogFiles(): string[] {
+		const files = new Set<string>([this.logFile]);
+		const dir = dirname(this.logFile);
+		const base = basename(this.logFile);
+		try {
+			for (const name of readdirSync(dir)) {
+				if (name.startsWith(`${base}.`) && /^\d+$/.test(name.slice(base.length + 1))) {
+					files.add(join(dir, name));
+				}
+			}
+		} catch {
+			// Directory may not exist yet.
+		}
+		return [...files];
+	}
+
+	/** Starts tailing from the current end of the log file (and any existing worker logs) for one in-flight turn. */
 	start(): void {
 		this.stop();
 		if (this.retryStormLimitMs <= 0) return;
@@ -217,11 +306,15 @@ export class AgyLogMonitor {
 		this.lastDetail = "";
 		this.lastErrorReport = undefined;
 		this.fired = false;
-		this.rest = "";
-		try {
-			this.offset = statSync(this.logFile).size;
-		} catch {
-			this.offset = 0;
+		this.tails.clear();
+		for (const filePath of this.discoverLogFiles()) {
+			let offset = 0;
+			try {
+				offset = statSync(filePath).size;
+			} catch {
+				offset = 0;
+			}
+			this.tails.set(filePath, { offset, rest: "", decoder: new StringDecoder("utf8") });
 		}
 		this.timer = setInterval(() => this.poll(), this.pollIntervalMs);
 		this.timer.unref();
@@ -247,32 +340,33 @@ export class AgyLogMonitor {
 		}
 	}
 
-	poll(): void {
-		if (this.fired) return;
+	private pollFile(filePath: string): void {
+		let state = this.tails.get(filePath);
+		if (!state) {
+			state = { offset: 0, rest: "", decoder: new StringDecoder("utf8") };
+			this.tails.set(filePath, state);
+		}
 		let size: number;
 		try {
-			size = statSync(this.logFile).size;
+			size = statSync(filePath).size;
 		} catch {
 			return;
 		}
-		if (size < this.offset) {
-			this.offset = 0;
-			this.rest = "";
+		if (size < state.offset) {
+			state.offset = 0;
+			state.rest = "";
 		}
-		if (size === this.offset) {
-			this.checkElapsed();
-			return;
-		}
-		const toRead = Math.min(size - this.offset, 256 * 1024);
+		if (size === state.offset) return;
+		const toRead = Math.min(size - state.offset, 256 * 1024);
 		let fd: number | undefined;
 		try {
-			fd = openSync(this.logFile, "r");
+			fd = openSync(filePath, "r");
 			const buf = Buffer.allocUnsafe(toRead);
-			const bytesRead = readSync(fd, buf, 0, toRead, this.offset);
-			this.offset += bytesRead;
-			const text = this.rest + this.decoder.write(buf.subarray(0, bytesRead));
+			const bytesRead = readSync(fd, buf, 0, toRead, state.offset);
+			state.offset += bytesRead;
+			const text = state.rest + state.decoder.write(buf.subarray(0, bytesRead));
 			const lines = text.split(/\r?\n/);
-			this.rest = lines.pop() ?? "";
+			state.rest = lines.pop() ?? "";
 			for (const line of lines) this.consumeLine(line);
 		} catch {
 			// Best effort; file may be rotating or removed.
@@ -284,6 +378,13 @@ export class AgyLogMonitor {
 					// Ignore close error.
 				}
 			}
+		}
+	}
+
+	poll(): void {
+		if (this.fired) return;
+		for (const filePath of this.discoverLogFiles()) {
+			this.pollFile(filePath);
 		}
 		this.checkElapsed();
 	}
@@ -303,7 +404,7 @@ export class AgyLogMonitor {
 		const reportMatch = ERROR_REPORT_LINE.exec(line);
 		if (reportMatch) {
 			const detail = (reportMatch[1] ?? "").trim();
-			if (detail) this.lastErrorReport = detail;
+			if (detail && !IGNORED_BOOT_ERROR_REPORT.test(detail)) this.lastErrorReport = detail;
 		}
 	}
 

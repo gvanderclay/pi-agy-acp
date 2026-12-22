@@ -22,6 +22,25 @@ export const AGY_TOOL_NAMES = [
 	AGY_OTHER_TOOL,
 ] as const;
 
+const NON_TEXT_READ_EXTENSIONS = new Set([
+	".pdf", ".docx", ".doc", ".pptx", ".ppt", ".odt", ".odp",
+	".xlsx", ".xls", ".ods",
+	".mp3", ".wav", ".m4a", ".aac", ".ogg", ".opus", ".flac",
+	".mp4", ".webm",
+]);
+
+function isNonTextMediaRead(path: string, args: Record<string, unknown>): boolean {
+	if (
+		args.DocumentOptions !== undefined ||
+		args.SpreadsheetOptions !== undefined ||
+		args.VideoOptions !== undefined ||
+		args.AudioOptions !== undefined
+	) {
+		return true;
+	}
+	const dot = path.lastIndexOf(".");
+	return dot >= 0 && NON_TEXT_READ_EXTENSIONS.has(path.slice(dot).toLowerCase());
+}
 const MAX_PREVIEW_CHARS = 2000;
 const MAX_MIRROR_OUTPUT_BYTES = 20_480;
 
@@ -183,7 +202,12 @@ export function approvalToolCall(
 		case "read_file":
 		case "view_file":
 			// Pi's own read gets the read-only path rules. If Pi cannot run it, the call fails and Agy is denied.
+			// For native Agy media/document reads (PDF, Office, audio, video), stream only 1 line so Pi still
+			// enforces read-only path rules without loading multi-megabyte binary files into RAM/JSONL.
 			if (path) {
+				if (isNonTextMediaRead(path, call.args)) {
+					return { name: "read", arguments: { path, limit: 1 } };
+				}
 				const startLine = positiveIntArg(call.args, "StartLine", "startLine", "offset");
 				const endLine = positiveIntArg(call.args, "EndLine", "endLine");
 				const explicitLimit = positiveIntArg(call.args, "limit", "Limit");
@@ -240,6 +264,8 @@ export function approvalToolCall(
 			return { name: AGY_SUBAGENT_TOOL, arguments: { arguments: call.args, ...marker } };
 		case "define_subagent":
 		case "manage_subagents":
+		case "run_workflow":
+		case "swarm":
 			return { name: AGY_SUBAGENT_TOOL, arguments: { tool: call.toolName, arguments: call.args, ...marker } };
 		case "send_message":
 			return { name: AGY_MESSAGE_TOOL, arguments: { arguments: call.args, ...marker } };
@@ -309,14 +335,14 @@ export function renderToolUpdate(update: ToolUpdate | undefined): ApprovedToolRe
 			const diff = stringArg(item, "diff", "unifiedDiff", "patch");
 			(details.diffs ??= []).push({
 				path: item.path,
-				...(typeof item.oldText === "string" ? { oldText: item.oldText } : {}),
-				...(typeof item.newText === "string" ? { newText: item.newText } : {}),
-				...(diff ? { diff } : {}),
+				...(typeof item.oldText === "string" ? { oldText: capMirrorOutput(item.oldText) } : {}),
+				...(typeof item.newText === "string" ? { newText: capMirrorOutput(item.newText) } : {}),
+				...(diff ? { diff: capMirrorOutput(diff) } : {}),
 			});
 		}
 	}
 	const patch = stringArg(output, "diff", "patch");
-	if (patch && !details.diffs) details.diffs = [{ path: path ?? "", diff: patch }];
+	if (patch && !details.diffs) details.diffs = [{ path: path ?? "", diff: capMirrorOutput(patch) }];
 	if (typeof output.output === "string") details.output = capMirrorOutput(output.output);
 	else if (texts.length) details.output = capMirrorOutput(texts.join("\n"));
 	else if (typeof raw === "string") details.output = capMirrorOutput(raw);

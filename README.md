@@ -248,11 +248,13 @@ the provider starts an ephemeral loopback Streamable HTTP MCP server named
   ACP `session/fork` (with the recorded message ID when rewinding before the
   tip). If `session/resume` or `session/fork` fails, the turn fails fast instead
   of replaying history.
-- **Compaction & session titles:** explicit manual `/compact` forwards to ACP
-  `/compact` (including any custom instructions) when `agy acp` advertises
-  `compact`, writing Agy's compaction summary into Pi's transcript; automatic
-  threshold/overflow compaction stays Pi-only (writing a fixed placeholder
-  summary without touching Agy's history or prompt prefix cache).
+- **Compaction & session titles:** explicit manual `/compact` forwards bare ACP
+  `/compact` (compact-and-stop, without appending instructions that would
+  trigger Antigravity's compact-and-continue turn) when `agy acp` advertises
+  `compact`, writing Agy's compaction summary and modified file operations into
+  Pi's transcript; automatic threshold/overflow compaction stays Pi-only
+  (writing a fixed placeholder summary without touching Agy's history or prompt
+  prefix cache).
   `compactionSummary` and `branchSummary` entries are filtered out before Agy
   sees them. When Agy emits `session_info_update.title` for the bound session,
   unnamed Pi sessions are auto-named via `pi.setSessionName()`.

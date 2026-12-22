@@ -165,50 +165,57 @@ export async function promptAgyPermissionDialog(
 	request: AcpPermissionRequest,
 	ctx: Pick<ExtensionContext, "hasUI" | "ui"> | undefined,
 	signal: AbortSignal | undefined,
+	onDialogState?: (open: boolean) => void,
 ): Promise<boolean | string> {
 	if (!ctx?.hasUI || signal?.aborted) return false;
 	return await enqueueDialog(async () => {
 		if (signal?.aborted) return false;
-		const title = enrichPermissionTitle(request);
-		const preview = buildPermissionPreview(request);
-		const previewLines = preview ? preview.split("\n") : [];
+		const selectOpts = { signal, blockedKind: "permission" as const } as { signal?: AbortSignal };
+		onDialogState?.(true);
+		try {
+			const title = enrichPermissionTitle(request);
+			const preview = buildPermissionPreview(request);
+			const previewLines = preview ? preview.split("\n") : [];
 
-		if (request.options.length > 0) {
-			const labels = formatPermissionOptionLabels(request.options);
-			if (previewLines.length <= PREVIEW_PAGE_LINES) {
-				const header = preview && !title.includes(preview) ? `${title}\n${preview}` : title;
-				const chosen = await ctx.ui.select(header, labels, { signal });
-				if (chosen === undefined) return false;
-				const idx = labels.indexOf(chosen);
-				return idx >= 0 ? request.options[idx]!.optionId : false;
-			}
-			// Paginate long command/diff previews so the tail cannot be hidden behind a truncated prompt.
-			let page = 0;
-			const totalPages = Math.ceil(previewLines.length / PREVIEW_PAGE_LINES);
-			while (!signal?.aborted) {
-				const slice = previewLines.slice(page * PREVIEW_PAGE_LINES, (page + 1) * PREVIEW_PAGE_LINES).join("\n");
-				const header = `${title} (preview ${page + 1}/${totalPages})\n${slice}`;
-				const navChoices: string[] = [];
-				if (page + 1 < totalPages) navChoices.push(`Next preview page (${page + 2}/${totalPages})`);
-				if (page > 0) navChoices.push(`Previous preview page (${page}/${totalPages})`);
-				const choices = [...labels, ...navChoices];
-				const chosen = await ctx.ui.select(header, choices, { signal });
-				if (chosen === undefined) return false;
-				if (chosen.startsWith("Next preview page")) {
-					page += 1;
-					continue;
+			if (request.options.length > 0) {
+				const labels = formatPermissionOptionLabels(request.options);
+				if (previewLines.length <= PREVIEW_PAGE_LINES) {
+					const header = preview && !title.includes(preview) ? `${title}\n${preview}` : title;
+					const chosen = await ctx.ui.select(header, labels, selectOpts);
+					if (chosen === undefined) return false;
+					const idx = labels.indexOf(chosen);
+					return idx >= 0 ? request.options[idx]!.optionId : false;
 				}
-				if (chosen.startsWith("Previous preview page")) {
-					page -= 1;
-					continue;
+				// Paginate long command/diff previews so the tail cannot be hidden behind a truncated prompt.
+				let page = 0;
+				const totalPages = Math.ceil(previewLines.length / PREVIEW_PAGE_LINES);
+				while (!signal?.aborted) {
+					const slice = previewLines.slice(page * PREVIEW_PAGE_LINES, (page + 1) * PREVIEW_PAGE_LINES).join("\n");
+					const header = `${title} (preview ${page + 1}/${totalPages})\n${slice}`;
+					const navChoices: string[] = [];
+					if (page + 1 < totalPages) navChoices.push(`Next preview page (${page + 2}/${totalPages})`);
+					if (page > 0) navChoices.push(`Previous preview page (${page}/${totalPages})`);
+					const choices = [...labels, ...navChoices];
+					const chosen = await ctx.ui.select(header, choices, selectOpts);
+					if (chosen === undefined) return false;
+					if (chosen.startsWith("Next preview page")) {
+						page += 1;
+						continue;
+					}
+					if (chosen.startsWith("Previous preview page")) {
+						page -= 1;
+						continue;
+					}
+					const idx = labels.indexOf(chosen);
+					return idx >= 0 ? request.options[idx]!.optionId : false;
 				}
-				const idx = labels.indexOf(chosen);
-				return idx >= 0 ? request.options[idx]!.optionId : false;
+				return false;
 			}
-			return false;
+			const detail = preview ?? title;
+			return await ctx.ui.confirm(title, detail, selectOpts);
+		} finally {
+			onDialogState?.(false);
 		}
-		const detail = preview ?? title;
-		return await ctx.ui.confirm(title, detail, { signal });
 	});
 }
 
@@ -442,11 +449,40 @@ export class AutonomousCardBuffer {
 
 // --- Custom Entry Renderers -------------------------------------------------
 
+const ANSI_CSI_RE = /^\x1b\[[0-9;?]*[ -/]*[@-~]/;
+
+/** Truncates a string to `width` visible characters without slicing ANSI escape sequences or dropping resets. */
+export function truncateAnsiLine(line: string, width: number): string {
+	if (width <= 0) return "";
+	if (stripVTControlCharacters(line).length <= width) return line;
+	const budget = Math.max(1, width - 1);
+	let visible = 0;
+	let out = "";
+	let sawAnsi = false;
+	for (let i = 0; i < line.length && visible < budget; ) {
+		if (line[i] === "\x1b") {
+			const match = ANSI_CSI_RE.exec(line.slice(i));
+			if (match) {
+				out += match[0];
+				sawAnsi = true;
+				i += match[0].length;
+				continue;
+			}
+		}
+		const cp = line.codePointAt(i)!;
+		const char = String.fromCodePoint(cp);
+		out += char;
+		visible += 1;
+		i += char.length;
+	}
+	return sawAnsi ? `${out}\x1b[0m…` : `${out}…`;
+}
+
 function textComponent(lines: string[]) {
 	return {
 		render(width: number): string[] {
 			if (width <= 0) return [];
-			return lines.map((line) => (line.length > width ? `${line.slice(0, Math.max(1, width - 1))}…` : line));
+			return lines.map((line) => truncateAnsiLine(line, width));
 		},
 		invalidate() {},
 	};

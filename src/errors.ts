@@ -91,32 +91,81 @@ export class WarningLineFilter {
 
 	private isFenceToggle(line: string): boolean {
 		const trimmed = line.replace(/^[ \t]+/, "");
-		return trimmed.startsWith("```") || trimmed.startsWith("~~~");
+		if (trimmed.startsWith("```")) {
+			// Single-line inline fenced snippet like ```code``` opens and closes on the same line.
+			return !trimmed.slice(3).includes("```");
+		}
+		if (trimmed.startsWith("~~~")) {
+			return !trimmed.slice(3).includes("~~~");
+		}
+		return false;
 	}
 
 	private updateFenceState(emitted: string): void {
 		if (!emitted) return;
 		let lineStart = this.atLineStart;
-		for (let i = 0; i < emitted.length; i++) {
-			if (lineStart) {
-				let j = i;
-				while (j < emitted.length && (emitted[j] === " " || emitted[j] === "\t")) j++;
-				if (emitted.startsWith("```", j) || emitted.startsWith("~~~", j)) {
-					this.inCodeFence = !this.inCodeFence;
-				}
+		let cursor = 0;
+		while (cursor < emitted.length) {
+			const nl = emitted.indexOf("\n", cursor);
+			const end = nl === -1 ? emitted.length : nl;
+			if (lineStart && this.isFenceToggle(emitted.slice(cursor, end))) {
+				this.inCodeFence = !this.inCodeFence;
 			}
-			lineStart = emitted[i] === "\n";
+			lineStart = nl !== -1;
+			cursor = nl === -1 ? emitted.length : nl + 1;
 		}
 		this.atLineStart = lineStart;
+	}
+
+	private splitPendingSystemMessage(text: string): { ready: string; held: string } {
+		const openTag = "<SYSTEM_MESSAGE>";
+		const closeTag = "</SYSTEM_MESSAGE>";
+		let out = "";
+		let cursor = 0;
+		while (cursor < text.length) {
+			const openIdx = text.indexOf(openTag, cursor);
+			if (openIdx === -1) {
+				const tail = text.slice(cursor);
+				// Hold a trailing partial opening tag (`<`, `<S`, ..., `<SYSTEM_MESSAGE`) across chunks.
+				const maxPrefix = Math.min(tail.length, openTag.length - 1);
+				for (let len = maxPrefix; len >= 1; len--) {
+					if (openTag.startsWith(tail.slice(tail.length - len))) {
+						out += tail.slice(0, tail.length - len);
+						return { ready: out, held: tail.slice(tail.length - len) };
+					}
+				}
+				out += tail;
+				return { ready: out, held: "" };
+			}
+			out += text.slice(cursor, openIdx);
+			const closeIdx = text.indexOf(closeTag, openIdx + openTag.length);
+			if (closeIdx === -1) {
+				// Unclosed `<SYSTEM_MESSAGE>...` — hold until the closing tag arrives in a later chunk.
+				return { ready: out, held: text.slice(openIdx) };
+			}
+			let after = closeIdx + closeTag.length;
+			while (after < text.length && /\s/.test(text[after]!)) after++;
+			cursor = after;
+		}
+		return { ready: out, held: "" };
 	}
 
 	push(kind: StreamKind, chunk: string, emit: (kind: StreamKind, text: string) => void): string | undefined {
 		if (!chunk) return undefined;
 		if (this.held && this.held.kind !== kind) this.flush(emit);
-		const cleaned = kind === "text" ? stripLeakedSystemMessages(chunk) : chunk;
-		if (!cleaned) return undefined;
-		const text = (this.held?.text ?? "") + cleaned;
+		let rawText = (this.held?.text ?? "") + chunk;
 		this.held = undefined;
+		let pendingSystemTag = "";
+		if (kind === "text") {
+			const split = this.splitPendingSystemMessage(rawText);
+			rawText = split.ready;
+			pendingSystemTag = split.held;
+		}
+		const text = rawText;
+		if (!text) {
+			if (pendingSystemTag) this.held = { kind, text: pendingSystemTag };
+			return undefined;
+		}
 
 		const emitTracked = (streamKind: StreamKind, value: string): void => {
 			if (!value) return;
@@ -172,15 +221,25 @@ export class WarningLineFilter {
 		const tail = text.slice(cursor);
 		if (tail.length > 0) {
 			const tailAtLineStart = cursor === 0 ? this.atLineStart : true;
-			if (!this.inCodeFence && tailAtLineStart && (mayBecomeRetryNotice(tail) || TRAILING_WARNING.test(tail))) {
-				this.held = { kind, text: tail };
+			const trimmedTail = tail.replace(/^[ \t]+/, "");
+			const partialFence =
+				tailAtLineStart &&
+				(trimmedTail === "`" || trimmedTail === "``" || trimmedTail === "~" || trimmedTail === "~~");
+			if (
+				partialFence ||
+				(!this.inCodeFence && tailAtLineStart && (mayBecomeRetryNotice(tail) || TRAILING_WARNING.test(tail)))
+			) {
+				this.held = { kind, text: tail + pendingSystemTag };
 			} else {
 				if (tailAtLineStart && this.isFenceToggle(tail)) {
 					this.inCodeFence = !this.inCodeFence;
 				}
 				visibleOut += tail;
 				this.atLineStart = false;
+				if (pendingSystemTag) this.held = { kind, text: pendingSystemTag };
 			}
+		} else if (pendingSystemTag) {
+			this.held = { kind, text: pendingSystemTag };
 		}
 
 		if (visibleOut) emit(kind, visibleOut);
@@ -219,9 +278,14 @@ export class WarningLineFilter {
 }
 
 /** agy can resolve an error-only turn as end_turn with a warning and zero usage. */
-export function terminalAcpError(message: AssistantMessage, result: AcpPromptResult): string | undefined {
-	if (result.stopReason !== "end_turn" || !result.usage ||
-		result.usage.outputTokens !== 0 || result.usage.thoughtTokens !== 0 ||
+export function terminalAcpError(
+	message: AssistantMessage,
+	result: AcpPromptResult,
+	usageOverride?: AcpPromptResult["usage"],
+): string | undefined {
+	const usage = usageOverride ?? result.turnUsage ?? result.usage;
+	if (result.stopReason !== "end_turn" || !usage ||
+		usage.outputTokens !== 0 || usage.thoughtTokens !== 0 ||
 		message.content.some((part) => part.type !== "text")) return undefined;
 	const text = message.content.map((part) => part.type === "text" ? part.text : "").join("").trim();
 	const lines = text.split(/\r?\n/).filter((line) => line.trim());

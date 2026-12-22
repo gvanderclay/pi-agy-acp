@@ -33,6 +33,7 @@ import { createTurnBridge, type TurnBridgeOptions } from "./bridge-turn.ts";
 import { DEFAULT_SYSTEM_PROMPT_SECTIONS, type AgyMode, type AgyPermissionsMode } from "./config.ts";
 import { buildCrossProviderHandoff } from "./handoff.ts";
 import { GATE_URL_ENV, installHook, type GateServer } from "./hook-gate.ts";
+import { pruneDeadAgyLogFiles } from "./log-monitor.ts";
 import { AGY_API, AGY_PROVIDER_ID, createModelCatalog } from "./models.ts";
 import { userMessagesToPromptBlocks } from "./prompt.ts";
 import { SessionManager, type LoadedSessionReplay, type SessionManagerOptions } from "./session-manager.ts";
@@ -147,7 +148,16 @@ export function createAgyNativeProvider(options: AgyNativeProviderOptions): AgyN
 	const hooksPath = join(options.geminiDir, "config", "hooks.json");
 	const scriptPath = join(options.cacheDir, "pi-gate-hook.mjs");
 	const protectedGatePaths = options.protectedGatePaths ?? [hooksPath, scriptPath];
-	const sessions = new SessionManager(options, createTransport);
+	let activePiSessionId: string | undefined;
+	let pendingLiveSignal: AbortSignal | undefined;
+	let turnActive = false;
+	let activeTurnMessage: AssistantMessage | undefined;
+	const isTurnActive = (): boolean =>
+		turnActive && (activeTurnMessage?.stopReason === "pending" || activeTurnMessage?.stopReason === "toolUse");
+	const sessions = new SessionManager(
+		{ ...options, isBusy: () => isTurnActive() || (options.isBusy?.() ?? false) },
+		createTransport,
+	);
 	const bridge = createTurnBridge(
 		{
 			...options,
@@ -156,12 +166,6 @@ export function createAgyNativeProvider(options: AgyNativeProviderOptions): AgyN
 		},
 		sessions,
 	);
-	let activePiSessionId: string | undefined;
-	let pendingLiveSignal: AbortSignal | undefined;
-	let turnActive = false;
-	let activeTurnMessage: AssistantMessage | undefined;
-	const isTurnActive = (): boolean =>
-		turnActive && (activeTurnMessage?.stopReason === "pending" || activeTurnMessage?.stopReason === "toolUse");
 	const assertIdleForMutation = (): void => {
 		if (isTurnActive()) throw new Error("Cannot change Antigravity session state while a turn is active.");
 	};
@@ -191,6 +195,7 @@ export function createAgyNativeProvider(options: AgyNativeProviderOptions): AgyN
 		if ((options.retryStormLimitMs ?? 60_000) > 0) {
 			try {
 				mkdirSync(options.cacheDir, { recursive: true, mode: 0o700 });
+				pruneDeadAgyLogFiles(options.cacheDir);
 				logFile = join(options.cacheDir, `agy-acp-${process.pid}.log`);
 			} catch {
 				logFile = undefined;
@@ -262,7 +267,8 @@ export function createAgyNativeProvider(options: AgyNativeProviderOptions): AgyN
 				}
 				const conversation = forwardable(context.messages, context.messages);
 				const branchConversation = view?.branchMessages ? forwardable(view.branchMessages, view.branchMessages) : undefined;
-				const mark = view ? view.branchMark : latestAgyTurnMark(conversation);
+				const rawMark = view ? view.branchMark : latestAgyTurnMark(conversation);
+				const mark = rawMark && view?.unrecoverable?.has(rawMark.acpSessionId) ? undefined : rawMark;
 				const continuity = validateTurnContinuity({ warm: mark !== undefined, conversation, mark, branchConversation });
 				if (!continuity.ok) {
 					writer.fail("error", continuity.reason);
@@ -386,6 +392,7 @@ export function createAgyNativeProvider(options: AgyNativeProviderOptions): AgyN
 			}
 			activePiSessionId = ctx.piSessionId;
 			sessions.cwd = ctx.cwd;
+			sessions.reconcileBoundSession();
 		},
 		expectLiveRequest(signal: AbortSignal | undefined): void {
 			pendingLiveSignal = signal;

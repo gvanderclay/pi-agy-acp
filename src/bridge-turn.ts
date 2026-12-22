@@ -24,7 +24,6 @@ import {
 } from "./hook-gate.ts";
 import { AgyLogMonitor } from "./log-monitor.ts";
 import {
-	isOwnMcpToolName,
 	MCP_SERVER_NAME,
 	MCP_TOKEN_HEADER,
 	McpBridgeServer,
@@ -258,7 +257,7 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 							bridge.onRawUpdate?.(raw);
 							armWatchdog(bridge);
 						}
-					} else if (sessions.isBound(sessionId)) {
+					} else if (sessions.isBound(sessionId) && !sessions.isInternalPromptActive(sessionId)) {
 						options.onAutonomousUpdate?.(sessionId, update, raw);
 					}
 				},
@@ -328,7 +327,7 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 			log(`hook ${call.toolName} denied: self-protection (${protectedHit})`);
 			return Promise.resolve(deny("Antigravity cannot inspect or modify Pi's pi-gate hook files."));
 		}
-		if (mcpServer && isOwnMcpToolName(call.toolName)) {
+		if (mcpServer && mcpServer.hasProjectedTool(call.toolName)) {
 			log(`hook ${call.toolName} -> auto_approve (own MCP tool)`);
 			return Promise.resolve({ decision: "auto_approve" });
 		}
@@ -753,7 +752,13 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 			return;
 		}
 		if (phase.kind === "error") {
-			const reason = errorMessage(phase.error);
+			const rawReason = errorMessage(phase.error);
+			const reason =
+				/rate.?limit|quota|429|RESOURCE_EXHAUSTED|too many requests|context[_ ]length|prompt (?:is )?too long|503|UNAVAILABLE|INTERNAL/i.test(rawReason) &&
+				!rawReason.startsWith("Antigravity ") &&
+				!rawReason.startsWith("context_length_exceeded:")
+					? formatAgyError(rawReason, bridge.model.id)
+					: rawReason;
 			if (bridge.stepCount <= 1) delete message.responseId;
 			if (/rate limit|quota exceeded|429|RESOURCE_EXHAUSTED/i.test(reason)) {
 				emitSyntheticResponse(bridge.streamOptions, bridge.model, 429, reason);
@@ -775,7 +780,7 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 		const logErrorReport = bridge.logMonitor?.latestErrorReport();
 		const terminalError =
 			heldQuotaError ??
-			terminalAcpError(message, result) ??
+			terminalAcpError(message, result, usage) ??
 			blankAcpTurnError(message, result, bridge.stepCount);
 		const finalError =
 			terminalError && logErrorReport && /without visible output/i.test(terminalError)
@@ -870,7 +875,7 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 		}
 		const steering = userMessagesToPromptBlocks(tail.steeringUsers, options);
 		const outgoingPrompt = [...followUpBlocks, ...steering];
-		if (outgoingPrompt.length > 0) {
+		if (outgoingPrompt.length > 0 && bridge.terminalOutcome?.kind !== "error") {
 			const rewritten = (await streamOptions?.onPayload?.({ sessionId: bridge.sessionId, prompt: outgoingPrompt }, model)) as
 				| { prompt?: AcpPromptBlock[] }
 				| undefined;

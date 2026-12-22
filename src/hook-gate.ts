@@ -11,6 +11,7 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { homedir } from "node:os";
 import { basename, dirname, resolve } from "node:path";
 import { isRecord } from "./acp-wire.ts";
 
@@ -26,6 +27,7 @@ export const HOOK_SCRIPT = `// Installed by pi-agy-acp. Posts Agy's PreToolUse/P
 import { request } from "node:http";
 
 const url = process.env.${GATE_URL_ENV};
+process.stdin.setEncoding("utf8");
 let input = "";
 for await (const chunk of process.stdin) input += chunk;
 const print = (answer) => process.stdout.write(JSON.stringify(answer));
@@ -114,8 +116,19 @@ export function parsePostToolUseInput(value: unknown): PostToolUseEvent | null {
 	};
 }
 
+function expandHomePrefix(value: string): string {
+	const home = homedir();
+	if (value === "~") return home;
+	if (value.startsWith("~/")) return resolve(home, value.slice(2));
+	if (value === "$HOME" || value === "${HOME}") return home;
+	if (value.startsWith("$HOME/")) return resolve(home, value.slice(6));
+	if (value.startsWith("${HOME}/")) return resolve(home, value.slice(8));
+	return value;
+}
+
 function canonicalizePath(targetPath: string, baseDir?: string): string {
-	const resolved = baseDir ? resolve(baseDir, targetPath) : resolve(targetPath);
+	const expanded = expandHomePrefix(targetPath);
+	const resolved = baseDir ? resolve(expandHomePrefix(baseDir), expanded) : resolve(expanded);
 	try {
 		return realpathSync(resolved);
 	} catch {
@@ -143,8 +156,8 @@ const PATH_ARG_KEYS = [
 ] as const;
 
 /**
- * Self-protection check: returns true if an Agy tool call attempts to inspect or
- * modify Pi's `pi-gate` hook script or `hooks.json`.
+ * Self-protection check: returns the matched protected path if an Agy tool call
+ * attempts to inspect or modify Pi's `pi-gate` hook script or `hooks.json`.
  */
 export function touchesProtectedGatePath(
 	call: HookToolCall,
@@ -156,11 +169,7 @@ export function touchesProtectedGatePath(
 	const matchesPath = (candidate: string): string | undefined => {
 		const canonical = canonicalizePath(candidate, cwd);
 		for (const protectedPath of canonicalTargets) {
-			if (
-				canonical === protectedPath ||
-				canonical.startsWith(`${protectedPath}/`) ||
-				protectedPath.startsWith(`${canonical}/`)
-			) {
+			if (canonical === protectedPath || canonical.startsWith(`${protectedPath}/`)) {
 				return protectedPath;
 			}
 		}
@@ -179,10 +188,30 @@ export function touchesProtectedGatePath(
 			: typeof call.args.command === "string"
 				? call.args.command
 				: "";
+		const cmdCwd = typeof call.args.Cwd === "string"
+			? call.args.Cwd
+			: typeof call.args.cwd === "string"
+				? call.args.cwd
+				: cwd;
 		if (command) {
-			for (const protectedPath of protectedPaths) {
-				const canonical = canonicalizePath(protectedPath);
-				if (command.includes(protectedPath) || command.includes(canonical) || command.includes("pi-gate-hook.mjs")) {
+			const home = homedir();
+			const expandedCommand = command
+				.replaceAll("$HOME/", `${home}/`)
+				.replaceAll("${HOME}/", `${home}/`)
+				.replace(/(^|[\s"'=:(])~\//g, `$1${home}/`);
+			for (let i = 0; i < protectedPaths.length; i++) {
+				const protectedPath = protectedPaths[i]!;
+				const canonical = canonicalTargets[i]!;
+				const base = basename(canonical);
+				if (
+					expandedCommand.includes(protectedPath) ||
+					expandedCommand.includes(canonical) ||
+					expandedCommand.includes("pi-gate-hook.mjs")
+				) {
+					return canonical;
+				}
+				// Catch relative command references (e.g. `cat hooks.json`) when Cwd is the protected file's directory.
+				if (cmdCwd && expandedCommand.includes(base) && canonicalizePath(cmdCwd) === dirname(canonical)) {
 					return canonical;
 				}
 			}

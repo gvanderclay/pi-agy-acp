@@ -411,3 +411,140 @@ test("session_info_update forwards title only for the non-temporary bound sessio
 	observer?.("other-session", { type: "session_info_update", title: "Foreign Title", updatedAt: undefined }, {});
 	assert.deepEqual(titles, ["Fix Cache Bug"]);
 });
+
+test("unexpected transport disconnect clears stale boundSession so the next turn resumes cleanly", async (t) => {
+	let connected = true;
+	const { sessions, resumed } = setup(t);
+	const transport = await sessions.getTransport();
+	transport.isConnected = () => connected;
+
+	const first = await sessions.acquireSession(noServers, [], model);
+	assert.equal(first.sessionId, "new");
+	const reply = { ...newAssistantMessage(model), timestamp: 10, responseId: "agy:new" };
+
+	// Simulate subprocess crash: transport reports disconnected and stale boundSession is cleared immediately.
+	connected = false;
+	assert.equal(sessions.getSessionStatus().sessionId, undefined);
+	const second = await sessions.acquireSession(noServers, [reply], model);
+	assert.equal(second.sessionId, "new");
+	assert.deepEqual(resumed, ["new"]);
+});
+
+test("internal /usage suppresses autonomous updates and serializes with acquireSession", async (t) => {
+	const autonomous: string[] = [];
+	const { sessions, turn, emit } = setup(t);
+	const bridge = createTurnBridge(
+		{
+			parkBatchMs: 0,
+			onAutonomousUpdate: (_sid, update) => {
+				if (update?.type === "agent_message_chunk") autonomous.push(update.text);
+			},
+		},
+		sessions,
+	);
+	t.after(async () => {
+		bridge.abandonParkedTurn();
+		await bridge.dispose();
+	});
+	const transport = await sessions.getTransport();
+	let observer: ((sid: string, update: AcpSessionUpdate | undefined, raw: unknown) => void) | undefined;
+	transport.observeSessionUpdates = (fn) => {
+		observer = fn;
+		return () => {
+			observer = undefined;
+		};
+	};
+	transport.availableCommands = () => [{ name: "usage", description: "Quota" }];
+
+	await turn();
+	let releaseUsage!: () => void;
+	const usageStarted = new Promise<void>((resolve) => {
+		transport.prompt = async () => {
+			resolve();
+			await new Promise<void>((r) => {
+				releaseUsage = r;
+			});
+			const chunk = { type: "agent_message_chunk" as const, text: "Quota 99%" };
+			emit(chunk);
+			observer?.("new", chunk, {});
+			return { stopReason: "end_turn", usage: undefined };
+		};
+	});
+
+	const usagePromise = sessions.queryBoundUsage();
+	await usageStarted;
+	assert.equal(sessions.isInternalPromptActive("new"), true);
+
+	let acquireResolved = false;
+	const acquirePromise = sessions.acquireSession(noServers, [], model).then((res) => {
+		acquireResolved = true;
+		return res;
+	});
+	await setImmediate();
+	assert.equal(acquireResolved, false, "acquireSession must wait for in-flight internal command");
+
+	releaseUsage();
+	const usage = await usagePromise;
+	assert.equal(usage?.text, "Quota 99%");
+	assert.equal(sessions.isInternalPromptActive("new"), false);
+	assert.deepEqual(autonomous, [], "internal /usage must not trigger autonomous cards");
+	await acquirePromise;
+	assert.equal(acquireResolved, true);
+});
+
+test("unrecoverable retired session starts a fresh session instead of fork-looping", async (t) => {
+	const { sessions, forks, resumed } = setup(t, {
+		getSessionView: () => ({
+			branchMark: anchored,
+			retired: new Set(["parent"]),
+			unrecoverable: new Set(["parent"]),
+			latestTimestamp: () => 10,
+		}),
+	});
+	const acquired = await sessions.acquireSession(noServers, [], model);
+	assert.equal(acquired.sessionId, "new");
+	assert.equal(acquired.continuedFrom, undefined);
+	assert.deepEqual(forks, []);
+	assert.deepEqual(resumed, []);
+});
+
+test("reconcileBoundSession drops stale bound session after branch switch and re-resumes once systemPromptAppend arrives", async (t) => {
+	let systemPrompt: string | undefined;
+	let currentMark: { acpSessionId: string; timestamp: number } | undefined = mark;
+	const { sessions, resumed } = setup(t, {
+		getSystemPromptAppend: () => systemPrompt,
+		getSessionView: () => ({
+			branchMark: currentMark,
+			retired: new Set(),
+			latestTimestamp: () => 10,
+		}),
+	});
+	const first = await sessions.acquireSession(noServers, [], model);
+	assert.equal(first.sessionId, "parent");
+	assert.deepEqual(resumed, ["parent"]);
+
+	// Once systemPromptAppend becomes available, acquireSession re-resumes to apply it.
+	systemPrompt = "custom-instructions";
+	await sessions.acquireSession(noServers, [], model);
+	assert.deepEqual(resumed, ["parent", "parent"]);
+
+	// Switching to a branch with a different mark clears boundSession via reconcileBoundSession.
+	currentMark = { acpSessionId: "other-session", timestamp: 20 };
+	sessions.reconcileBoundSession();
+	assert.equal(sessions.getSessionStatus().sessionId, undefined);
+});
+
+test("askBtw prefers view.branchMark and forwards messageId on mid-branch rewinds", async (t) => {
+	const { sessions, forks } = setup(t, {
+		getSessionView: () => ({
+			branchMark: anchored,
+			retired: new Set(),
+			latestTimestamp: () => 20,
+		}),
+	});
+	const answer = await sessions.askBtw("what changed?");
+	assert.equal(answer.sourceSessionId, "parent");
+	assert.equal(forks.length, 1);
+	assert.equal(forks[0]?.sessionId, "parent");
+	assert.equal(forks[0]?.messageId, "step-3");
+});

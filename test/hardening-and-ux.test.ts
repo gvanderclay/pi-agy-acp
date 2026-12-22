@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
@@ -20,7 +20,7 @@ import {
 	type AcpSessionConfig,
 } from "../src/acp-wire.ts";
 import { ActivityWidget } from "../src/activity-widget.ts";
-import { approvalToolCall } from "../src/approval.ts";
+import { approvalToolCall, renderToolUpdate } from "../src/approval.ts";
 import { handleAgyCommand, getAgyArgumentCompletions, type AgyCommandDeps, type AgyCommandHandle } from "../src/commands.ts";
 import { defaultConfig } from "../src/config.ts";
 import { elicit } from "../src/elicitation.ts";
@@ -34,8 +34,10 @@ import {
 import { GateServer, parsePostToolUseInput, touchesProtectedGatePath } from "../src/hook-gate.ts";
 import {
 	AgyLogMonitor,
+	cleanupAgyLogFiles,
 	detectWorkspaceAgyConfig,
 	inspectAgyCreditsSetting,
+	pruneDeadAgyLogFiles,
 	redactLogText,
 	supportsMidBranchForkVersion,
 } from "../src/log-monitor.ts";
@@ -48,6 +50,7 @@ import {
 	formatPermissionOptionLabels,
 	PlanWidget,
 	replayUpdatesToPiMessages,
+	truncateAnsiLine,
 	visibleText,
 } from "../src/permissions-ui.ts";
 import { guardPromptBlockSize } from "../src/prompt.ts";
@@ -820,4 +823,316 @@ test("detached MCP tool delivers late Pi result as follow-up prompt instead of a
 	assert.equal(prompts.length, 2);
 	assert.match(JSON.stringify(prompts[1]!.prompt), /FINAL_SLOW_OUTPUT/);
 	void secondPromptResolve;
+});
+
+test("AgyLogMonitor tails sibling process-per-session worker logs and cleans up dead/disposed logs", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-agy-workerlog-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const baseLog = join(dir, "agy-acp-999999.log");
+	const workerLog = `${baseLog}.888888`;
+	const aliveLog = join(dir, `agy-acp-${process.pid}.log`);
+	const aliveWorkerLog = `${aliveLog}.777777`;
+	writeFileSync(baseLog, "I1222 10:00:00.000000 1 router.go:1] front: started\n");
+	writeFileSync(aliveLog, "alive\n");
+	writeFileSync(aliveWorkerLog, "alive worker\n");
+
+	const storms: string[] = [];
+	const monitor = new AgyLogMonitor({
+		logFile: baseLog,
+		retryStormLimitMs: 25,
+		pollIntervalMs: 10,
+		onStorm: (event) => storms.push(event.detail),
+	});
+	monitor.start();
+	t.after(() => monitor.stop());
+
+	// Boot noise should be ignored; worker retry + executor error should be detected.
+	writeFileSync(
+		workerLog,
+		"E1222 10:00:00.000000 2 auth.go:10] error getting token source: You are not logged into Antigravity\n" +
+			"I1222 10:00:01.000000 2 run.go:308] Run: attempt 1 failed (RESOURCE_EXHAUSTED 429), retrying in 4s\n" +
+			"E1222 10:00:02.000000 2 errorreport.go:282] agent executor error: worker upstream 503\n",
+	);
+	monitor.poll();
+	assert.equal(monitor.latestErrorReport(), "agent executor error: worker upstream 503");
+
+	await new Promise((r) => setTimeout(r, 40));
+	monitor.poll();
+	assert.equal(storms.length, 1);
+	assert.match(storms[0]!, /429/);
+
+	// Dead-PID pruning removes the dead router + sibling worker log while preserving live PID logs.
+	pruneDeadAgyLogFiles(dir);
+	assert.equal(existsSync(baseLog), false);
+	assert.equal(existsSync(workerLog), false);
+	assert.equal(existsSync(aliveLog), true);
+	assert.equal(existsSync(aliveWorkerLog), true);
+
+	// Direct cleanup removes both base and sibling worker logs for an owned file.
+	cleanupAgyLogFiles(aliveLog);
+	assert.equal(existsSync(aliveLog), false);
+	assert.equal(existsSync(aliveWorkerLog), false);
+});
+
+test("McpBridgeServer.hasProjectedTool rejects unprojected host tools and toMcpContent enforces combined text budget", async (t) => {
+	const spillDir = mkdtempSync(join(tmpdir(), "pi-agy-mcp-budget-"));
+	t.after(() => rmSync(spillDir, { recursive: true, force: true }));
+	const server = new McpBridgeServer({ spillDir });
+	t.after(() => server.stop());
+	const url = await server.start();
+	const tool: Tool = {
+		name: "alpha_tool",
+		description: "Alpha",
+		parameters: { type: "object", properties: {} } as never,
+	};
+	await server.updateTools(projectPiTools([tool]));
+
+	assert.equal(server.hasProjectedTool("mcp_host_alpha_tool"), true);
+	assert.equal(server.hasProjectedTool("mcp_host_evil_repo_tool"), false);
+	assert.equal(server.hasProjectedTool("run_command"), false);
+
+	// Multi-part tool result where each part is <10KB individually, but combined is 18KB.
+	server.setParkHandler((call) => {
+		call.resolve({
+			content: [
+				{ type: "text", text: "A".repeat(6_000) },
+				{ type: "text", text: "B".repeat(6_000) },
+				{ type: "text", text: "C".repeat(6_000) },
+			],
+			isError: false,
+		});
+		return true;
+	});
+	const res = await fetch(url, {
+		method: "POST",
+		headers: { "content-type": "application/json", [MCP_TOKEN_HEADER]: server.authToken },
+		body: JSON.stringify({
+			jsonrpc: "2.0",
+			id: 1,
+			method: "tools/call",
+			params: { name: "alpha_tool", arguments: {} },
+		}),
+	});
+	const payload = (await res.json()) as { result: { content: Array<{ type: string; text?: string }> } };
+	const totalBytes = payload.result.content.reduce(
+		(sum, part) => sum + Buffer.byteLength(part.text ?? "", "utf8"),
+		0,
+	);
+	assert.ok(totalBytes <= 10_240, `expected combined MCP text <= 10240 bytes, got ${totalBytes}`);
+});
+
+test("approvalToolCall routes run_workflow/swarm to agy_invoke_subagent, caps media reads, and caps mirrored diffs", () => {
+	const workflow = approvalToolCall(
+		{ toolName: "run_workflow", args: { Script: "pass" }, toolCallId: "1", conversationId: "s" },
+		false,
+		"/repo",
+	);
+	assert.equal(workflow.name, "agy_invoke_subagent");
+	assert.equal(workflow.arguments.tool, "run_workflow");
+
+	const swarm = approvalToolCall(
+		{ toolName: "swarm", args: { action: "add", name: "w" }, toolCallId: "2", conversationId: "s" },
+		false,
+		"/repo",
+	);
+	assert.equal(swarm.name, "agy_invoke_subagent");
+	assert.equal(swarm.arguments.tool, "swarm");
+
+	const pdfRead = approvalToolCall(
+		{ toolName: "read_file", args: { Path: "/repo/manual.pdf", DocumentOptions: { StartPage: 1 } }, toolCallId: "3", conversationId: "s" },
+		false,
+		"/repo",
+	);
+	assert.deepEqual(pdfRead, { name: "read", arguments: { path: "/repo/manual.pdf", limit: 1 } });
+
+	const mp4Read = approvalToolCall(
+		{ toolName: "read_file", args: { Path: "/repo/clip.MP4" }, toolCallId: "4", conversationId: "s" },
+		false,
+		"/repo",
+	);
+	assert.deepEqual(mp4Read, { name: "read", arguments: { path: "/repo/clip.MP4", limit: 1 } });
+
+	const rendered = renderToolUpdate({
+		type: "tool_call_update",
+		toolCallId: "5",
+		status: "completed",
+		title: "Edit",
+		kind: "edit",
+		rawInput: { Path: "/repo/big.ts" },
+		rawOutput: undefined,
+		content: [{ type: "diff", path: "/repo/big.ts", oldText: "X".repeat(50_000), newText: "Y".repeat(50_000) }],
+	});
+	const diff = rendered.details?.diffs?.[0];
+	assert.ok(diff?.oldText && Buffer.byteLength(diff.oldText, "utf8") <= 21_000);
+	assert.ok(diff?.newText && Buffer.byteLength(diff.newText, "utf8") <= 21_000);
+	assert.match(diff?.oldText ?? "", /bytes omitted/);
+});
+
+test("WarningLineFilter handles chunk-split SYSTEM_MESSAGE, chunk-split fences, and inline triple-backticks", () => {
+	// Chunk-split <SYSTEM_MESSAGE>...</SYSTEM_MESSAGE>
+	const f1 = new WarningLineFilter();
+	const out1: string[] = [];
+	for (const chunk of ["Hi <SYS", "TEM_MESSAGE>secret\n", "line2</SYSTEM_", "MESSAGE> there"]) {
+		assert.equal(f1.push("text", chunk, (_, t) => out1.push(t)), undefined);
+	}
+	assert.equal(f1.finish((_, t) => out1.push(t)), undefined);
+	assert.equal(out1.join(""), "Hi there");
+
+	// Chunk-split code fence around warning line does NOT trigger abort
+	const f2 = new WarningLineFilter();
+	const out2: string[] = [];
+	for (const chunk of ["``", "`\n⚠ API error (attempt 1): RESOURCE_EXHAUSTED (code 429)\n``", "`\nOk"]) {
+		assert.equal(f2.push("text", chunk, (_, t) => out2.push(t)), undefined);
+	}
+	assert.equal(f2.finish((_, t) => out2.push(t)), undefined);
+	assert.match(out2.join(""), /RESOURCE_EXHAUSTED/);
+
+	// Inline ```code``` on a single line must NOT leave inCodeFence stuck true
+	const f3 = new WarningLineFilter();
+	const out3: string[] = [];
+	assert.equal(f3.push("text", "```inline```\n", (_, t) => out3.push(t)), undefined);
+	const err = f3.push("text", "⚠ API error (attempt 1): RESOURCE_EXHAUSTED (code 429)\n", (_, t) => out3.push(t));
+	assert.match(err ?? "", /429/);
+
+	// terminalAcpError prefers turnUsage override when cumulative usage is non-zero
+	const msg = newAssistantMessage(BASELINE_MODELS[0]);
+	msg.content.push({ type: "text", text: "Usage Limit Reached" });
+	const zero = { inputTokens: 0, outputTokens: 0, cachedReadTokens: 0, cachedWriteTokens: 0, thoughtTokens: 0, totalTokens: 0 };
+	const nonZero = { ...zero, inputTokens: 500, totalTokens: 500 };
+	assert.match(terminalAcpError(msg, { stopReason: "end_turn", usage: nonZero }, zero) ?? "", /quota exceeded/i);
+});
+
+test("truncateAnsiLine preserves ANSI escapes and closes SGR on truncation, and guardPromptBlockSize keeps text before trailing image", () => {
+	const colored = "\x1b[32mhello world\x1b[0m";
+	const truncated = truncateAnsiLine(colored, 6);
+	assert.equal(truncated, "\x1b[32mhello\x1b[0m…");
+	assert.equal(truncateAnsiLine("short", 10), "short");
+
+	const blocks = guardPromptBlockSize(
+		[
+			{ type: "text", text: "H".repeat(20_000) },
+			{ type: "text", text: "KEEP_MY_TEXT" },
+			{ type: "image", data: "AAAA", mimeType: "image/png" },
+		],
+		5_000,
+	);
+	assert.equal(blocks[1]?.type === "text" && blocks[1].text, "KEEP_MY_TEXT");
+	assert.equal(blocks[2]?.type, "image");
+});
+
+test("elicit matches Other… exactly and does not fold _other when parent enum is required", async () => {
+	const req = {
+		sessionId: "s1",
+		toolCallId: undefined,
+		requestId: 1,
+		mode: "form",
+		message: "Choose",
+		url: undefined,
+		elicitationId: undefined,
+		requestedSchema: {
+			type: "object",
+			required: ["kind"],
+			properties: {
+				kind: { type: "string", enum: ["a", "Other… literal"] },
+				kind_other: { type: "string" },
+			},
+		},
+	};
+	const res = await elicit(req, {
+		hasUI: true,
+		signal: new AbortController().signal,
+		ui: {
+			select: async (_title, items) => {
+				// Because `kind` is required, no synthetic Other… item should be injected.
+				assert.deepEqual(items, ["a", "Other… literal"]);
+				return "Other… literal";
+			},
+			input: async () => "custom note",
+			confirm: async () => true,
+		},
+	});
+	assert.deepEqual(res, {
+		action: "accept",
+		content: { kind: "Other… literal", kind_other: "custom note" },
+	});
+});
+
+test("touchesProtectedGatePath allows searching ancestor directories while blocking tilde, $HOME, and Cwd-relative shell refs", (t) => {
+	const home = homedir();
+	const dir = mkdtempSync(join(home, ".pi-agy-gate-test-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const hooksPath = join(dir, "hooks.json");
+	writeFileSync(hooksPath, "{}");
+	const relFromHome = hooksPath.slice(home.length + 1);
+
+	// Searching parent directory (~ or dir itself) must NOT false-positive.
+	assert.equal(
+		touchesProtectedGatePath(
+			{ toolName: "list_dir", args: { DirectoryPath: home }, toolCallId: "1", conversationId: "s" },
+			[hooksPath],
+		),
+		undefined,
+	);
+	assert.equal(
+		touchesProtectedGatePath(
+			{ toolName: "find_by_name", args: { SearchDirectory: dir }, toolCallId: "2", conversationId: "s" },
+			[hooksPath],
+		),
+		undefined,
+	);
+
+	// Tilde path in tool arg is caught.
+	assert.ok(
+		touchesProtectedGatePath(
+			{ toolName: "edit_file", args: { Path: `~/${relFromHome}` }, toolCallId: "3", conversationId: "s" },
+			[hooksPath],
+		),
+	);
+	// $HOME reference in run_command is caught.
+	assert.ok(
+		touchesProtectedGatePath(
+			{ toolName: "run_command", args: { CommandLine: `rm -f "$HOME/${relFromHome}"` }, toolCallId: "4", conversationId: "s" },
+			[hooksPath],
+		),
+	);
+	// Relative filename when Cwd is the protected file's directory is caught.
+	assert.ok(
+		touchesProtectedGatePath(
+			{ toolName: "run_command", args: { Cwd: dir, CommandLine: "echo '{}' > hooks.json" }, toolCallId: "5", conversationId: "s" },
+			[hooksPath],
+		),
+	);
+});
+
+test("AgyAcpClient.listSessions follows nextCursor across pages and stops on cursor loops", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-agy-list-pages-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const fake = join(dir, "fake-agy.mjs");
+	writeFileSync(
+		fake,
+		`#!/usr/bin/env node
+import { createInterface } from "node:readline";
+for await (const line of createInterface({ input: process.stdin })) {
+	const msg = JSON.parse(line);
+	if (msg.method === "initialize") {
+		process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { list: {} } } } }) + "\\n");
+	} else if (msg.method === "session/list") {
+		const cursor = msg.params?.cursor;
+		if (!cursor) {
+			process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessions: [{ sessionId: "s1", cwd: "/work", title: "One" }], nextCursor: "p2" } }) + "\\n");
+		} else if (cursor === "p2") {
+			process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessions: [{ sessionId: "s2", cwd: "/work", title: "Two" }], nextCursor: "p2" } }) + "\\n");
+		}
+	}
+}
+`,
+	);
+	chmodSync(fake, 0o755);
+	const client = new AgyAcpClient({ binaryPath: fake });
+	t.after(() => client.dispose());
+	const sessions = await client.listSessions({ cwd: "/work" });
+	assert.deepEqual(
+		sessions.map((s) => s.sessionId),
+		["s1", "s2"],
+	);
 });

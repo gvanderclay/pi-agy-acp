@@ -4,7 +4,7 @@
  */
 
 import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { accessSync, constants as fsConstants, rmSync, statSync } from "node:fs";
+import { accessSync, constants as fsConstants, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
 import {
@@ -16,7 +16,7 @@ import {
 	parseElicitationRequest,
 	parseForkSessionResult,
 	parseInitializeResult,
-	parseListSessionsResult,
+	parseListSessionsPage,
 	parseNewSessionResult,
 	parsePermissionRequest,
 	parsePromptResult,
@@ -37,6 +37,7 @@ import {
 	type AcpSessionUpdate,
 	type RpcId,
 } from "./acp-wire.ts";
+import { cleanupAgyLogFiles } from "./log-monitor.ts";
 import { assertValidAgySpawnArgs } from "./tos-policy.ts";
 
 export const CLIENT_NAME = "pi-agy-acp";
@@ -186,6 +187,8 @@ export interface AcpTransport {
 	setMode?(sessionId: string, modeId: string, signal?: AbortSignal): Promise<AcpSessionConfig>;
 	logout?(signal?: AbortSignal): Promise<void>;
 	agentInfo?(): AcpAgentInfo | undefined;
+	/** True when an active JSON-RPC subprocess connection is currently open. */
+	isConnected?(): boolean;
 	/** Path to the active `--log-file` passed to `agy acp`, if configured. */
 	logFile?(): string | undefined;
 	/** True when the `agy` executable on disk changed since this worker spawned. */
@@ -444,11 +447,27 @@ export class AgyAcpClient implements AcpTransport {
 
 	async listSessions(options: { cwd?: string; signal?: AbortSignal } = {}): Promise<AcpSessionSummary[]> {
 		await this.ensureReady(options.signal);
-		const raw = await abortable(
-			this.request("session/list", options.cwd ? { cwd: options.cwd } : {}, this.handshakeTimeoutMs),
-			options.signal,
-		);
-		return parseListSessionsResult(raw);
+		const all: AcpSessionSummary[] = [];
+		const seenIds = new Set<string>();
+		const seenCursors = new Set<string>();
+		let cursor: string | undefined;
+		for (let page = 0; page < 20; page++) {
+			const params: Record<string, unknown> = {
+				...(options.cwd ? { cwd: options.cwd } : {}),
+				...(cursor ? { cursor } : {}),
+			};
+			const raw = await abortable(this.request("session/list", params, this.handshakeTimeoutMs), options.signal);
+			const parsed = parseListSessionsPage(raw);
+			for (const session of parsed.sessions) {
+				if (seenIds.has(session.sessionId)) continue;
+				seenIds.add(session.sessionId);
+				all.push(session);
+			}
+			if (!parsed.nextCursor || seenCursors.has(parsed.nextCursor)) break;
+			seenCursors.add(parsed.nextCursor);
+			cursor = parsed.nextCursor;
+		}
+		return all;
 	}
 
 	async loadSession(options: AcpSessionResumeOptions): Promise<{ sessionId: string; config: AcpSessionConfig }> {
@@ -492,18 +511,23 @@ export class AgyAcpClient implements AcpTransport {
 		return this.conn?.availableCommands.get(sessionId);
 	}
 
+	isConnected(): boolean {
+		return this.conn !== null;
+	}
+
 	async setConfigOption(
 		sessionId: string,
 		configId: string,
 		value: string,
 		signal?: AbortSignal,
 	): Promise<AcpSessionConfig> {
+		await this.ensureReady(signal);
 		const conn = this.conn;
-		const existing = conn?.sessions.get(sessionId);
 		const raw = await abortable(
 			this.request("session/set_config_option", { sessionId, configId, value }, this.handshakeTimeoutMs),
 			signal,
 		);
+		const existing = conn?.sessions.get(sessionId);
 		const nextConfig = parseSessionConfig(raw, existing);
 		conn?.sessions.set(sessionId, nextConfig);
 		return nextConfig;
@@ -512,11 +536,11 @@ export class AgyAcpClient implements AcpTransport {
 	async setModel(sessionId: string, modelId: string, signal?: AbortSignal): Promise<AcpSessionConfig> {
 		await this.ensureReady(signal);
 		const conn = this.conn;
-		const existing = conn?.sessions.get(sessionId);
 		const raw = await abortable(
 			this.request("session/set_model", { sessionId, modelId }, this.handshakeTimeoutMs),
 			signal,
 		);
+		const existing = conn?.sessions.get(sessionId);
 		const parsed = parseSessionConfig(raw, existing);
 		const model = parsed.model ?? existing?.model ?? { configId: null, currentValue: undefined, choices: [] };
 		const nextConfig: AcpSessionConfig = { ...parsed, model: { ...model, currentValue: modelId } };
@@ -527,13 +551,13 @@ export class AgyAcpClient implements AcpTransport {
 	async setMode(sessionId: string, modeId: string, signal?: AbortSignal): Promise<AcpSessionConfig> {
 		await this.ensureReady(signal);
 		const conn = this.conn;
-		const existing = conn?.sessions.get(sessionId);
-		const modeConfigId = existing?.mode?.configId;
+		const modeConfigId = conn?.sessions.get(sessionId)?.mode?.configId;
 		if (modeConfigId) return await this.setConfigOption(sessionId, modeConfigId, modeId, signal);
 		const raw = await abortable(
 			this.request("session/set_mode", { sessionId, modeId }, this.handshakeTimeoutMs),
 			signal,
 		);
+		const existing = conn?.sessions.get(sessionId);
 		const parsed = parseSessionConfig(raw, existing);
 		const mode = parsed.mode ?? existing?.mode ?? { configId: null, currentValue: undefined, choices: [] };
 		const nextConfig: AcpSessionConfig = { ...parsed, mode: { ...mode, currentValue: modeId } };
@@ -618,11 +642,7 @@ export class AgyAcpClient implements AcpTransport {
 		if (this.conn) this.close(this.conn, new Error("AgyAcpClient was disposed"));
 		else this.disconnectObservers();
 		if (this.options.logFile && process.env.PI_AGY_ACP_DEBUG !== "1") {
-			try {
-				rmSync(this.options.logFile, { force: true });
-			} catch {
-				// Best effort cleanup.
-			}
+			cleanupAgyLogFiles(this.options.logFile);
 		}
 	}
 

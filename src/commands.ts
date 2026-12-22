@@ -627,35 +627,45 @@ async function runSessions(ctx: ExtensionCommandContext, deps: AgyCommandDeps): 
 		const replayMessages = loaded.replayUpdates?.length
 			? replayUpdatesToPiMessages(loaded.sessionId, loaded.replayUpdates, ctx.model?.id)
 			: [];
+		const replayNote = replayMessages.length > 0 ? ` (${replayMessages.length} replayed messages)` : "";
+		const successMessage = `Loaded Antigravity session ${loaded.sessionId}${loaded.mode ? ` (mode ${loaded.mode})` : ""}${replayNote}. Your next prompt will continue it.`;
 		if (replayMessages.length > 0 && typeof ctx.newSession === "function") {
+			const maxReplayTs = replayMessages.reduce((max, msg) => Math.max(max, msg.timestamp), LOADED_SESSION_MARK_TIMESTAMP);
+			const lastMessage = replayMessages.at(-1);
+			const lastMessageId =
+				lastMessage && lastMessage.role === "assistant" && typeof lastMessage.responseId === "string"
+					? lastMessage.responseId.split("@")[1]
+					: undefined;
 			const created = await ctx.newSession({
 				setup: async (sessionManager) => {
 					const title = loaded.title ?? selected.title?.trim();
 					if (title) sessionManager.appendSessionInfo(title);
-					sessionManager.appendCustomEntry(LOADED_SESSION_ENTRY_TYPE, {
-						acpSessionId: loaded.sessionId,
-						timestamp: LOADED_SESSION_MARK_TIMESTAMP,
-					});
 					for (const message of replayMessages) {
 						sessionManager.appendMessage(message);
 					}
+					// Place the loaded-session mark AFTER replayed history with timestamp >= all replayed
+					// messages so trailing replayed user turns are never mistaken for new unseen prompts,
+					// while preserving the last assistant messageId for mid-branch /tree forks.
+					sessionManager.appendCustomEntry(LOADED_SESSION_ENTRY_TYPE, {
+						acpSessionId: loaded.sessionId,
+						timestamp: maxReplayTs,
+						...(lastMessageId ? { messageId: lastMessageId } : {}),
+					});
+				},
+				withSession: async (nextCtx) => {
+					notify(nextCtx, successMessage);
 				},
 			});
 			if (created.cancelled) {
 				notify(ctx, "Session load was cancelled.", "warning");
-				return;
 			}
-		} else {
-			deps.appendEntry(LOADED_SESSION_ENTRY_TYPE, {
-				acpSessionId: loaded.sessionId,
-				timestamp: LOADED_SESSION_MARK_TIMESTAMP,
-			});
+			return;
 		}
-		const replayNote = replayMessages.length > 0 ? ` (${replayMessages.length} replayed messages)` : "";
-		notify(
-			ctx,
-			`Loaded Antigravity session ${loaded.sessionId}${loaded.mode ? ` (mode ${loaded.mode})` : ""}${replayNote}. Your next prompt will continue it.`,
-		);
+		deps.appendEntry(LOADED_SESSION_ENTRY_TYPE, {
+			acpSessionId: loaded.sessionId,
+			timestamp: LOADED_SESSION_MARK_TIMESTAMP,
+		});
+		notify(ctx, successMessage);
 	} catch (error) {
 		notify(ctx, `Could not load Antigravity session ${selected.sessionId}: ${errorText(error)}`, "error");
 	}

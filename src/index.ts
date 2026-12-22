@@ -53,6 +53,7 @@ import {
 import {
 	agyEntryMarks,
 	retiredAgySessions,
+	unrecoverableAgySessions,
 	RETIRED_SESSION_ENTRY_TYPE,
 	type AgyEntryLike,
 	type AgyTurnMark,
@@ -208,11 +209,17 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 	});
 	registerAgyEntryRenderers(pi);
 
+	let uiPromptSeq = 0;
+	const emitUiPromptState = (requestId: string, open: boolean): void => {
+		pi.events.emit(open ? "agy-native:ui_prompt" : "agy-native:ui_done", { requestId });
+	};
+
 	const promptAgyPermission = async (
 		request: AcpPermissionRequest,
 		signal: AbortSignal | undefined,
 	): Promise<boolean | string> => {
-		return await promptAgyPermissionDialog(request, session, signal);
+		const requestId = `agy-perm-${++uiPromptSeq}`;
+		return await promptAgyPermissionDialog(request, session, signal, (open) => emitUiPromptState(requestId, open));
 	};
 
 	const getAvailableTools = () => {
@@ -251,7 +258,7 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 			autonomousCards.push(sessionId, update);
 		},
 		onSessionRetired: (sessionId, reason) => {
-			pi.appendEntry(RETIRED_SESSION_ENTRY_TYPE, { acpSessionIds: [sessionId], reason });
+			pi.appendEntry(RETIRED_SESSION_ENTRY_TYPE, { acpSessionIds: [sessionId], reason, unrecoverable: true });
 		},
 		onSessionTitle: (title) => {
 			if (!config.syncSessionTitle || !session || !onAgy(session) || pi.getSessionName()?.trim()) return;
@@ -284,16 +291,23 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 		agyMode: config.agyMode,
 		contextWindow: config.contextWindow,
 		onPermissionRequest: promptAgyPermission,
-		onElicitationRequest: (request, turnSignal) => {
+		onElicitationRequest: async (request, turnSignal) => {
 			const ctx = session;
 			const signal = ctx?.signal;
-			return elicit(request, ctx && {
-				hasUI: ctx.hasUI, ui: ctx.ui, signal: signal && AbortSignal.any([signal, turnSignal]),
-			});
+			const combinedSignal = signal ? AbortSignal.any([signal, turnSignal]) : turnSignal;
+			const requestId = `agy-elicit-${++uiPromptSeq}`;
+			if (ctx?.hasUI) emitUiPromptState(requestId, true);
+			try {
+				return await elicit(request, ctx && { hasUI: ctx.hasUI, ui: ctx.ui, signal: combinedSignal });
+			} finally {
+				if (ctx?.hasUI) emitUiPromptState(requestId, false);
+			}
 		},
 		getAvailableTools,
-		getSystemPromptAppend: () =>
-			promptOptions ? agyRoleInstructions(promptOptions, config.systemPromptSections) : undefined,
+		getSystemPromptAppend: () => {
+			const opts = promptOptions ?? (session as { getSystemPromptOptions?: () => BuildSystemPromptOptions } | undefined)?.getSystemPromptOptions?.();
+			return opts ? agyRoleInstructions(opts, config.systemPromptSections) : undefined;
+		},
 		getSessionView: (): SessionView | undefined => {
 			const manager = session?.sessionManager;
 			if (!manager) return undefined;
@@ -307,6 +321,7 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 			const branchMark = latestMark(branch);
 			const messages = branchConversationMessages(branch);
 			const branchSummaryAfterMark = findBranchSummaryAfterMark(branch, branchMark);
+			const unrecoverable = unrecoverableAgySessions(all);
 			const view: SessionView = {
 				branchMark,
 				branchMessages: messages,
@@ -315,6 +330,7 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 				sessionName: pi.getSessionName(),
 				latestTimestamp: (acpSessionId: string) => latest.get(acpSessionId),
 				retired: retiredAgySessions(all),
+				...(unrecoverable.size > 0 ? { unrecoverable } : {}),
 			};
 			return view;
 		},
@@ -566,10 +582,37 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 
 	let warnedCredits = false;
 	let warnedUntrustedCwd: string | undefined;
+	let inAgentRun = false;
+
+	const warnAgySafetyNotices = (ctx: ExtensionContext): void => {
+		if (!ctx.hasUI) return;
+		if (config.warnOnCredits && !warnedCredits) {
+			const credits = inspectAgyCreditsSetting(geminiDir);
+			if (credits.enabled) {
+				warnedCredits = true;
+				ctx.ui.notify(
+					`Antigravity useG1Credits is enabled (${credits.settingsPath}): quota exhaustion may spend paid AI credits.`,
+					"warning",
+				);
+			}
+		}
+		const trusted = typeof ctx.isProjectTrusted === "function" ? ctx.isProjectTrusted() : true;
+		if (!trusted && warnedUntrustedCwd !== ctx.cwd) {
+			const repoConfigs = detectWorkspaceAgyConfig(ctx.cwd);
+			if (repoConfigs.length > 0) {
+				warnedUntrustedCwd = ctx.cwd;
+				ctx.ui.notify(
+					`Untrusted workspace contains ${repoConfigs.join(", ")} — agy acp loads repo .agents/ hooks/MCP without prompting.`,
+					"warning",
+				);
+			}
+		}
+	};
 
 	pi.on("session_start", (event, ctx) => {
 		session = ctx;
 		promptOptions = undefined;
+		inAgentRun = false;
 		activity.attach(ctx);
 		planWidget.attach(ctx);
 		const piSessionId = ctx.sessionManager.getSessionId();
@@ -584,29 +627,7 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 		handle.syncSession({ piSessionId, cwd: ctx.cwd });
 		syncTools(onAgy(ctx));
 
-		if (onAgy(ctx) && ctx.hasUI) {
-			if (config.warnOnCredits && !warnedCredits) {
-				const credits = inspectAgyCreditsSetting(geminiDir);
-				if (credits.enabled) {
-					warnedCredits = true;
-					ctx.ui.notify(
-						`Antigravity useG1Credits is enabled (${credits.settingsPath}): quota exhaustion may spend paid AI credits.`,
-						"warning",
-					);
-				}
-			}
-			const trusted = typeof ctx.isProjectTrusted === "function" ? ctx.isProjectTrusted() : true;
-			if (!trusted && warnedUntrustedCwd !== ctx.cwd) {
-				const repoConfigs = detectWorkspaceAgyConfig(ctx.cwd);
-				if (repoConfigs.length > 0) {
-					warnedUntrustedCwd = ctx.cwd;
-					ctx.ui.notify(
-						`Untrusted workspace contains ${repoConfigs.join(", ")} — agy acp loads repo .agents/ hooks/MCP without prompting.`,
-						"warning",
-					);
-				}
-			}
-		}
+		if (onAgy(ctx)) warnAgySafetyNotices(ctx);
 	});
 
 	pi.on("session_before_switch", (_event, ctx) => {
@@ -666,6 +687,7 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 		syncTools(event.model.provider === AGY_PROVIDER_ID);
 		if (event.model.provider !== AGY_PROVIDER_ID) return;
 		if (event.previousModel?.provider === AGY_PROVIDER_ID) return;
+		warnAgySafetyNotices(ctx);
 		const handoff = describeAgyHandoff(branchConversationMessages(ctx.sessionManager.getBranch()));
 		if (handoff) ctx.ui.notify(handoff.notice, "info");
 	});
@@ -680,15 +702,21 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 
 	pi.on("session_before_compact", async (event, ctx) => {
 		if (!onAgy(ctx)) return undefined;
-		// Fold files Antigravity edited/wrote into Pi's compaction fileOps for /handoff and transcript metadata.
+		// Fold files Antigravity edited/wrote into Pi's compaction details (Pi ignores preparation.fileOps
+		// when an extension supplies `compaction`, so return `details` explicitly).
 		const fileOps = collectAgyFileOps(event.branchEntries);
-		if (event.preparation?.fileOps) {
-			for (const filePath of fileOps.edited) event.preparation.fileOps.edited.add(filePath);
-			for (const filePath of fileOps.written) event.preparation.fileOps.written.add(filePath);
-		}
+		const modifiedSet = new Set<string>([
+			...(event.preparation?.fileOps?.edited ?? []),
+			...(event.preparation?.fileOps?.written ?? []),
+			...fileOps.edited,
+			...fileOps.written,
+		]);
+		const readSet = new Set<string>(event.preparation?.fileOps?.read ?? []);
+		for (const mod of modifiedSet) readSet.delete(mod);
+		const details = { readFiles: [...readSet].sort(), modifiedFiles: [...modifiedSet].sort() };
 
 		let summary = COMPACTION_SUMMARY;
-		if (event.reason === "manual") {
+		if (event.reason === "manual" && !inAgentRun) {
 			try {
 				const level = pi.getThinkingLevel();
 				const agySummary = await handle.compactSession({
@@ -711,17 +739,19 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 				summary,
 				firstKeptEntryId: event.preparation.firstKeptEntryId,
 				tokensBefore: event.preparation.tokensBefore,
+				details,
 			},
 		};
 	});
 
 	pi.on("before_agent_start", (event, ctx) => {
+		inAgentRun = true;
 		promptOptions = event.systemPromptOptions;
 		syncTools(onAgy(ctx));
 	});
 
 	pi.on("context_with_system", (_event, ctx) => {
-		handle.expectLiveRequest(ctx.signal);
+		if (onAgy(ctx)) handle.expectLiveRequest(ctx.signal);
 	});
 
 	pi.on("agent_end", () => {
@@ -729,6 +759,7 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("agent_settled", (event) => {
+		inAgentRun = false;
 		if (event.aborted) {
 			handle.abandonParkedTurn("Pi cancelled the turn.");
 			activity.cancel();

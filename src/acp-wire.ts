@@ -555,13 +555,13 @@ export interface AcpSessionSummary {
 	updatedAt?: string;
 }
 
-export function parseListSessionsResult(result: unknown): AcpSessionSummary[] {
+export function parseListSessionsPage(result: unknown): { sessions: AcpSessionSummary[]; nextCursor?: string } {
 	const rawSessions = Array.isArray(result)
 		? result
 		: isRecord(result) && Array.isArray(result.sessions)
 			? result.sessions
 			: [];
-	return rawSessions.flatMap((item): AcpSessionSummary[] => {
+	const sessions = rawSessions.flatMap((item): AcpSessionSummary[] => {
 		if (!isRecord(item) || typeof item.sessionId !== "string" || item.sessionId.length === 0) return [];
 		const summary: AcpSessionSummary = { sessionId: item.sessionId };
 		const cwd = optionalString(item.cwd);
@@ -572,6 +572,12 @@ export function parseListSessionsResult(result: unknown): AcpSessionSummary[] {
 		if (updatedAt !== undefined) summary.updatedAt = updatedAt;
 		return [summary];
 	});
+	const nextCursor = isRecord(result) ? optionalString(result.nextCursor) : undefined;
+	return { sessions, ...(nextCursor ? { nextCursor } : {}) };
+}
+
+export function parseListSessionsResult(result: unknown): AcpSessionSummary[] {
+	return parseListSessionsPage(result).sessions;
 }
 
 // --- session/prompt result & usage ------------------------------------------

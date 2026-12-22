@@ -158,3 +158,49 @@ test("the hook returns Pi's decision, and denies when Pi cannot be reached", asy
 	const unreachable = await runHook(hooksPath, { toolCall: { name: "read_file", args: {} } }, { [GATE_URL_ENV]: url }) as { decision: string };
 	assert.equal(unreachable.decision, "deny");
 });
+
+test("the hook preserves multi-byte UTF-8 payloads split across stdin chunks", async (t) => {
+	const dir = tempDir(t);
+	const hooksPath = join(dir, "hooks.json");
+	installHook({ hooksPath, scriptPath: join(dir, "gate.mjs") });
+	const seen: unknown[] = [];
+	const gate = new GateServer(async ({ call }) => {
+		seen.push(call);
+		return { decision: "auto_approve" };
+	});
+	const url = await gate.start();
+	try {
+		const config = JSON.parse(readFileSync(hooksPath, "utf8"));
+		const command: string = config[HOOK_ENTRY_NAME].PreToolUse[0].hooks[0].command;
+		const payload = Buffer.from(
+			JSON.stringify({
+				toolCall: { id: "tc-utf8", name: "write_file", args: { Path: "/tmp/emoji.txt", Content: "Hello 🚀 日本語 café" } },
+				conversationId: "c-utf8",
+			}),
+			"utf8",
+		);
+		// Split right in the middle of the 4-byte 🚀 UTF-8 sequence.
+		const rocketByteIndex = payload.indexOf(Buffer.from("🚀", "utf8"));
+		assert.ok(rocketByteIndex > 0);
+		const decision = await new Promise<unknown>((resolvePromise, rejectPromise) => {
+			const { [GATE_URL_ENV]: _drop, ...base } = process.env;
+			const child = execFile("/bin/sh", ["-c", command], { env: { ...base, [GATE_URL_ENV]: url } }, (error, stdout) => {
+				if (error) rejectPromise(error);
+				else resolvePromise(JSON.parse(stdout));
+			});
+			child.stdin!.write(payload.subarray(0, rocketByteIndex + 2));
+			setTimeout(() => child.stdin!.end(payload.subarray(rocketByteIndex + 2)), 10);
+		});
+		assert.deepEqual(decision, { decision: "auto_approve" });
+		assert.deepEqual(seen, [
+			{
+				toolName: "write_file",
+				args: { Path: "/tmp/emoji.txt", Content: "Hello 🚀 日本語 café" },
+				toolCallId: "tc-utf8",
+				conversationId: "c-utf8",
+			},
+		]);
+	} finally {
+		await gate.stop();
+	}
+});
