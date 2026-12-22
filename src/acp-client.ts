@@ -133,12 +133,23 @@ export interface AcpSessionStartOptions {
 	systemPromptAppend?: string;
 	/** Optional HTTP MCP servers attached to this ACP session. */
 	mcpServers?: AcpMcpServerHttp[];
+	/** Additional workspace directories to grant this session when supported by ACP. */
+	additionalDirectories?: readonly string[];
 	signal?: AbortSignal;
 }
 
-function systemPromptMeta(options: AcpSessionStartOptions): { _meta?: unknown } {
+function sessionAntigravityMeta(options: AcpSessionStartOptions): Record<string, unknown> | undefined {
+	const antigravity: Record<string, unknown> = {};
 	const append = options.systemPromptAppend?.trim();
-	return append ? { _meta: { antigravity: { systemPrompt: { append } } } } : {};
+	if (append) antigravity.systemPrompt = { append };
+	const eagerServers = (options.mcpServers ?? []).map((server) => server.name).filter(Boolean);
+	if (eagerServers.length > 0) antigravity.eagerMcpServers = eagerServers;
+	return Object.keys(antigravity).length > 0 ? antigravity : undefined;
+}
+
+function systemPromptMeta(options: AcpSessionStartOptions): { _meta?: unknown } {
+	const antigravity = sessionAntigravityMeta(options);
+	return antigravity ? { _meta: { antigravity } } : {};
 }
 
 export interface AcpSessionResumeOptions extends AcpSessionStartOptions {
@@ -151,9 +162,9 @@ export interface AcpSessionForkOptions extends AcpSessionResumeOptions {
 }
 
 function forkSessionMeta(options: AcpSessionForkOptions): { _meta?: Record<string, unknown> } {
-	const append = options.systemPromptAppend?.trim();
+	const antigravity = sessionAntigravityMeta(options);
 	const meta: Record<string, unknown> = {};
-	if (append) meta.antigravity = { systemPrompt: { append } };
+	if (antigravity) meta.antigravity = antigravity;
 	if (options.messageId) meta.jetbrains = { air: { fork: { messageId: options.messageId } } };
 	return Object.keys(meta).length > 0 ? { _meta: meta } : {};
 }
@@ -274,7 +285,11 @@ const abortError = (): Error => new Error("Request was aborted");
 
 function abortable<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
 	if (!signal) return promise;
-	if (signal.aborted) return Promise.reject(abortError());
+	if (signal.aborted) {
+		// Prevent an unhandled rejection if the underlying promise rejects after early abort.
+		promise.catch(() => {});
+		return Promise.reject(abortError());
+	}
 	return new Promise<T>((resolvePromise, rejectPromise) => {
 		const onAbort = () => rejectPromise(abortError());
 		signal.addEventListener("abort", onAbort, { once: true });
@@ -374,6 +389,7 @@ export class AgyAcpClient implements AcpTransport {
 
 	ensureReady(signal?: AbortSignal): Promise<AcpAgentInfo> {
 		if (this.disposed) return Promise.reject(new Error("AgyAcpClient was disposed"));
+		if (signal?.aborted) return Promise.reject(abortError());
 		this.ready ??= this.handshake();
 		return abortable(this.ready, signal);
 	}
@@ -392,13 +408,27 @@ export class AgyAcpClient implements AcpTransport {
 		return current !== undefined && current !== this.conn.binarySig;
 	}
 
+	private additionalDirsParam(options: AcpSessionStartOptions): { additionalDirectories?: string[] } {
+		if (!this.info?.supportsAdditionalDirectories) return {};
+		const dirs = (options.additionalDirectories ?? this.options.additionalDirs ?? [])
+			.map((dir) => dir.trim())
+			.filter(Boolean);
+		return dirs.length > 0 ? { additionalDirectories: dirs } : {};
+	}
+
 	async createSession(options: AcpSessionStartOptions): Promise<{ sessionId: string; config: AcpSessionConfig }> {
 		await this.ensureReady(options.signal);
+		if (options.signal?.aborted) throw abortError();
 		const conn = this.requireConnection();
 		const raw = await abortable(
 			this.request(
 				"session/new",
-				{ cwd: options.cwd, mcpServers: options.mcpServers ?? [], ...systemPromptMeta(options) },
+				{
+					cwd: options.cwd,
+					mcpServers: options.mcpServers ?? [],
+					...this.additionalDirsParam(options),
+					...systemPromptMeta(options),
+				},
 				this.handshakeTimeoutMs,
 			),
 			options.signal,
@@ -410,11 +440,18 @@ export class AgyAcpClient implements AcpTransport {
 
 	async resumeSession(options: AcpSessionResumeOptions): Promise<{ sessionId: string; config: AcpSessionConfig }> {
 		await this.ensureReady(options.signal);
+		if (options.signal?.aborted) throw abortError();
 		const conn = this.requireConnection();
 		const raw = await abortable(
 			this.request(
 				"session/resume",
-				{ sessionId: options.sessionId, cwd: options.cwd, mcpServers: options.mcpServers ?? [], ...systemPromptMeta(options) },
+				{
+					sessionId: options.sessionId,
+					cwd: options.cwd,
+					mcpServers: options.mcpServers ?? [],
+					...this.additionalDirsParam(options),
+					...systemPromptMeta(options),
+				},
 				this.handshakeTimeoutMs,
 			),
 			options.signal,
@@ -426,6 +463,7 @@ export class AgyAcpClient implements AcpTransport {
 
 	async forkSession(options: AcpSessionForkOptions): Promise<{ sessionId: string; config: AcpSessionConfig }> {
 		await this.ensureReady(options.signal);
+		if (options.signal?.aborted) throw abortError();
 		const conn = this.requireConnection();
 		const raw = await abortable(
 			this.request(
@@ -434,6 +472,7 @@ export class AgyAcpClient implements AcpTransport {
 					sessionId: options.sessionId,
 					cwd: options.cwd,
 					mcpServers: options.mcpServers ?? [],
+					...this.additionalDirsParam(options),
 					...forkSessionMeta(options),
 				},
 				this.handshakeTimeoutMs,
@@ -447,11 +486,13 @@ export class AgyAcpClient implements AcpTransport {
 
 	async listSessions(options: { cwd?: string; signal?: AbortSignal } = {}): Promise<AcpSessionSummary[]> {
 		await this.ensureReady(options.signal);
+		if (options.signal?.aborted) throw abortError();
 		const all: AcpSessionSummary[] = [];
 		const seenIds = new Set<string>();
 		const seenCursors = new Set<string>();
 		let cursor: string | undefined;
 		for (let page = 0; page < 20; page++) {
+			if (options.signal?.aborted) throw abortError();
 			const params: Record<string, unknown> = {
 				...(options.cwd ? { cwd: options.cwd } : {}),
 				...(cursor ? { cursor } : {}),
@@ -472,11 +513,18 @@ export class AgyAcpClient implements AcpTransport {
 
 	async loadSession(options: AcpSessionResumeOptions): Promise<{ sessionId: string; config: AcpSessionConfig }> {
 		await this.ensureReady(options.signal);
+		if (options.signal?.aborted) throw abortError();
 		const conn = this.requireConnection();
 		const raw = await abortable(
 			this.request(
 				"session/load",
-				{ sessionId: options.sessionId, cwd: options.cwd, mcpServers: options.mcpServers ?? [], ...systemPromptMeta(options) },
+				{
+					sessionId: options.sessionId,
+					cwd: options.cwd,
+					mcpServers: options.mcpServers ?? [],
+					...this.additionalDirsParam(options),
+					...systemPromptMeta(options),
+				},
 				this.handshakeTimeoutMs,
 			),
 			options.signal,
@@ -522,6 +570,7 @@ export class AgyAcpClient implements AcpTransport {
 		signal?: AbortSignal,
 	): Promise<AcpSessionConfig> {
 		await this.ensureReady(signal);
+		if (signal?.aborted) throw abortError();
 		const conn = this.conn;
 		const raw = await abortable(
 			this.request("session/set_config_option", { sessionId, configId, value }, this.handshakeTimeoutMs),
@@ -535,6 +584,7 @@ export class AgyAcpClient implements AcpTransport {
 
 	async setModel(sessionId: string, modelId: string, signal?: AbortSignal): Promise<AcpSessionConfig> {
 		await this.ensureReady(signal);
+		if (signal?.aborted) throw abortError();
 		const conn = this.conn;
 		const raw = await abortable(
 			this.request("session/set_model", { sessionId, modelId }, this.handshakeTimeoutMs),
@@ -550,6 +600,7 @@ export class AgyAcpClient implements AcpTransport {
 
 	async setMode(sessionId: string, modeId: string, signal?: AbortSignal): Promise<AcpSessionConfig> {
 		await this.ensureReady(signal);
+		if (signal?.aborted) throw abortError();
 		const conn = this.conn;
 		const modeConfigId = conn?.sessions.get(sessionId)?.mode?.configId;
 		if (modeConfigId) return await this.setConfigOption(sessionId, modeConfigId, modeId, signal);
@@ -567,6 +618,7 @@ export class AgyAcpClient implements AcpTransport {
 
 	async logout(signal?: AbortSignal): Promise<void> {
 		await this.ensureReady(signal);
+		if (signal?.aborted) throw abortError();
 		await abortable(this.request("auth/logout", {}, this.handshakeTimeoutMs), signal);
 	}
 

@@ -102,6 +102,7 @@ export interface AgyNativeProviderHandle {
 	provider: Provider<typeof AGY_API>;
 	gate: GateServer;
 	syncSession(ctx: SessionSyncContext): void;
+	reconcileBoundSession(): void;
 	expectLiveRequest(signal: AbortSignal | undefined): void;
 	/** Lets the Agy tool call behind a Pi approval tool call run, and returns its output. */
 	runApprovedTool(
@@ -268,8 +269,15 @@ export function createAgyNativeProvider(options: AgyNativeProviderOptions): AgyN
 				const conversation = forwardable(context.messages, context.messages);
 				const branchConversation = view?.branchMessages ? forwardable(view.branchMessages, view.branchMessages) : undefined;
 				const rawMark = view ? view.branchMark : latestAgyTurnMark(conversation);
-				const mark = rawMark && view?.unrecoverable?.has(rawMark.acpSessionId) ? undefined : rawMark;
-				const continuity = validateTurnContinuity({ warm: mark !== undefined, conversation, mark, branchConversation });
+				const recoveredFromUnrecoverable = Boolean(rawMark && view?.unrecoverable?.has(rawMark.acpSessionId));
+				const mark = recoveredFromUnrecoverable ? undefined : rawMark;
+				const continuity = validateTurnContinuity({
+					warm: mark !== undefined,
+					conversation,
+					mark,
+					branchConversation,
+					recoveredFromUnrecoverable,
+				});
 				if (!continuity.ok) {
 					writer.fail("error", continuity.reason);
 					return;
@@ -332,7 +340,7 @@ export function createAgyNativeProvider(options: AgyNativeProviderOptions): AgyN
 		return events;
 	};
 
-	const provider: Provider<typeof AGY_API> = {
+	const provider: Provider<typeof AGY_API> & { getDefaultModelId?: () => string | undefined } = {
 		id: AGY_PROVIDER_ID,
 		name: "Antigravity",
 		baseUrl: `acp://${AGY_PROVIDER_ID}`,
@@ -392,6 +400,9 @@ export function createAgyNativeProvider(options: AgyNativeProviderOptions): AgyN
 			}
 			activePiSessionId = ctx.piSessionId;
 			sessions.cwd = ctx.cwd;
+			sessions.reconcileBoundSession();
+		},
+		reconcileBoundSession(): void {
 			sessions.reconcileBoundSession();
 		},
 		expectLiveRequest(signal: AbortSignal | undefined): void {

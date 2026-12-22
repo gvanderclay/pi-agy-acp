@@ -1112,3 +1112,38 @@ test("/agy sessions with replayed history notifies via withSession and places lo
 	assert.ok(markData.timestamp >= trailingUserTs, "mark timestamp must be >= trailing replayed user timestamp");
 	assert.equal(markData.messageId, undefined, "trailing user turn has no assistant messageId");
 });
+
+test("/agy compact runs explicit ACP compaction and cancelled /agy sessions reconciles boundSession", async (t) => {
+	let compacted = 0;
+	let reconciled = 0;
+	let sawCommandCtx = false;
+	const { deps } = stubDeps(t, {
+		onCommandContext: () => {
+			sawCommandCtx = true;
+		},
+		handle: stubHandle({
+			compactSession: async () => {
+				compacted += 1;
+				return "Checkpoint created.";
+			},
+			reconcileBoundSession: () => {
+				reconciled += 1;
+			},
+			listSessions: async () => [{ sessionId: "s-cancel", cwd: "/work", title: "Cancelled" }],
+			loadSession: async (sessionId) => ({
+				sessionId,
+				replayUpdates: [{ type: "user_message_chunk", text: "Hi" }],
+			}),
+		}),
+	});
+	const harness = makeCtx({ selectResult: "Cancelled [s-cancel]" });
+	await handleAgyCommand("compact", harness.ctx, deps);
+	assert.equal(sawCommandCtx, true);
+	assert.equal(compacted, 1);
+	assert.match(harness.notifications.at(-1)?.message ?? "", /Antigravity session compacted:\nCheckpoint created\./);
+
+	(harness.ctx as unknown as Record<string, unknown>).newSession = async () => ({ cancelled: true });
+	await handleAgyCommand("sessions", harness.ctx, deps);
+	assert.equal(reconciled, 1);
+	assert.match(harness.notifications.at(-1)?.message ?? "", /cancelled/i);
+});

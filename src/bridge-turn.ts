@@ -36,7 +36,9 @@ import { SESSION_RESPONSE_PREFIX, type SessionManager } from "./session-manager.
 import { errorMessage, finishFromStopReason, type MessageWriter } from "./stream-writer.ts";
 import { projectPiTools } from "./tools.ts";
 
-const DEFAULT_PARK_BATCH_MS = 10;
+// Give parallel `agy 1.6.2` PreToolUse hook spawns (~30-45ms Node startup jitter)
+// time to arrive together so sibling tool calls batch into one Pi approval turn.
+const DEFAULT_PARK_BATCH_MS = 50;
 /** Below the hook's one-hour timeout, so Agy gets Pi's reason instead of a hook timeout. */
 const DEFAULT_HOOK_DEADLINE_MS = 55 * 60_000;
 const DEFAULT_WATCHDOG_IDLE_MS = 180_000;
@@ -179,7 +181,11 @@ export type TurnBridge = ReturnType<typeof createTurnBridge>;
 
 export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionManager) {
 	const log = options.log ?? (() => {});
-	const parkBatchMs = options.parkBatchMs ?? DEFAULT_PARK_BATCH_MS;
+	const requestedBatchMs = options.parkBatchMs ?? DEFAULT_PARK_BATCH_MS;
+	const parkBatchMs =
+		options.mcpPreDetachMs !== undefined && options.mcpPreDetachMs > 0
+			? Math.min(requestedBatchMs, Math.max(0, Math.floor(options.mcpPreDetachMs / 3)))
+			: requestedBatchMs;
 	const hookDeadlineMs = options.hookDeadlineMs ?? DEFAULT_HOOK_DEADLINE_MS;
 	const watchdogIdleMs = options.watchdogIdleMs ?? DEFAULT_WATCHDOG_IDLE_MS;
 	const retryStormLimitMs = options.retryStormLimitMs ?? DEFAULT_RETRY_STORM_LIMIT_MS;
@@ -200,12 +206,16 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 		if (!streamOptions?.onResponse) return;
 		const headers: Record<string, string> = {};
 		if (status === 429 && errorDetail) {
-			const resetMatch = /resets in\s+(\d+)\s*([smhd])/i.exec(errorDetail);
-			if (resetMatch) {
-				const amount = Number(resetMatch[1]);
-				const unit = resetMatch[2]!.toLowerCase();
-				const mult = unit === "s" ? 1 : unit === "m" ? 60 : unit === "h" ? 3600 : 86400;
-				if (Number.isFinite(amount) && amount > 0) headers["retry-after"] = String(amount * mult);
+			const resetClause = /resets in\s+((?:\d+\s*[smhd]\s*)+)/i.exec(errorDetail);
+			if (resetClause) {
+				let totalSeconds = 0;
+				for (const part of resetClause[1]!.matchAll(/(\d+)\s*([smhd])/gi)) {
+					const amount = Number(part[1]);
+					const unit = part[2]!.toLowerCase();
+					const mult = unit === "s" ? 1 : unit === "m" ? 60 : unit === "h" ? 3600 : 86400;
+					if (Number.isFinite(amount) && amount > 0) totalSeconds += amount * mult;
+				}
+				if (totalSeconds > 0) headers["retry-after"] = String(totalSeconds);
 			}
 		}
 		void Promise.resolve(streamOptions.onResponse({ status, headers }, model)).catch((err) =>
@@ -775,8 +785,11 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 		const { result } = phase;
 		const heldQuotaError = bridge.warningFilter.finish((kind, text) => writer.append(kind, text));
 		const usage = result.turnUsage ?? bridge.latestUsageUpdate?.turnUsage ?? result.usage;
-		message.usage = normalizeTurnUsage(bridge.model, usage, bridge.latestUsageUpdate);
+		message.usage = normalizeTurnUsage(bridge.model, usage, bridge.latestUsageUpdate, bridge.stepCount, {
+			capToContextWindow: result.stopReason === "end_turn",
+		});
 		message.usage.totalTokens = piTranscriptTokens(context, message);
+		bridge.logMonitor?.stop();
 		const logErrorReport = bridge.logMonitor?.latestErrorReport();
 		const terminalError =
 			heldQuotaError ??
@@ -874,18 +887,43 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 			});
 		}
 		const steering = userMessagesToPromptBlocks(tail.steeringUsers, options);
-		const outgoingPrompt = [...followUpBlocks, ...steering];
-		if (outgoingPrompt.length > 0 && bridge.terminalOutcome?.kind !== "error") {
-			const rewritten = (await streamOptions?.onPayload?.({ sessionId: bridge.sessionId, prompt: outgoingPrompt }, model)) as
-				| { prompt?: AcpPromptBlock[] }
-				| undefined;
-			const finalOutgoing = rewritten?.prompt ?? outgoingPrompt;
-			const shouldSteer = bridge.terminalOutcome === null;
-			if (bridge.terminalOutcome?.kind === "done") {
-				bridge.terminalOutcome = null;
+		const outgoingPrompt = guardPromptBlockSize([...followUpBlocks, ...steering]);
+		const hasOpenInterruptions =
+			bridge.pendingParks.length > 0 ||
+			bridge.pendingMcpParks.length > 0 ||
+			bridge.activePermissions > 0 ||
+			bridge.activeElicitations > 0;
+		if (outgoingPrompt.length > 0 && bridge.terminalOutcome?.kind !== "error" && !bridge.aborted) {
+			let finalOutgoing = outgoingPrompt;
+			if (streamOptions?.onPayload) {
+				try {
+					const rewritten = (await streamOptions.onPayload(
+						{ sessionId: bridge.sessionId, prompt: outgoingPrompt },
+						model,
+					)) as { prompt?: AcpPromptBlock[] } | undefined;
+					if (rewritten?.prompt) finalOutgoing = guardPromptBlockSize(rewritten.prompt);
+				} catch (error) {
+					const reason = errorMessage(error);
+					clearBridge(bridge, { cancelReason: reason });
+					writer.fail(bridge.aborted ? "aborted" : "error", bridge.aborted ? "Request was aborted" : reason);
+					return true;
+				}
 			}
-			log(`${shouldSteer ? "steering" : "follow-up"} prompt sid=${bridge.sessionId}`);
-			sendPrompt(bridge, finalOutgoing, shouldSteer);
+			if (bridge.aborted) {
+				clearBridge(bridge);
+				writer.fail("aborted", "Request was aborted");
+				return true;
+			}
+			const shouldSteer = bridge.terminalOutcome === null;
+			if (!shouldSteer || !hasOpenInterruptions) {
+				if (bridge.terminalOutcome?.kind === "done") {
+					bridge.warningFilter.flush((kind, text) => writer.append(kind, text));
+					bridge.warningFilter = new WarningLineFilter(bridge.model.id);
+					bridge.terminalOutcome = null;
+				}
+				log(`${shouldSteer ? "steering" : "follow-up"} prompt sid=${bridge.sessionId}`);
+				sendPrompt(bridge, finalOutgoing, shouldSteer);
+			}
 		}
 		flushBufferedUpdates(bridge);
 		armWatchdog(bridge);

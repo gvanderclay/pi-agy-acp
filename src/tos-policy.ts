@@ -49,20 +49,29 @@ function isForeignAssistant(message: Message): boolean {
 	return message.role === "assistant" && message.provider !== AGY_PROVIDER_ID;
 }
 
-function extractHandoffSlice(unseen: readonly Message[], mark: AgyTurnMark | undefined): {
+function isCompletedAssistant(message: Message): boolean {
+	return message.role === "assistant" && message.stopReason !== "aborted" && message.stopReason !== "error";
+}
+
+function extractHandoffSlice(
+	unseen: readonly Message[],
+	mark: AgyTurnMark | undefined,
+	includeAgyAssistants = false,
+): {
 	handoff: CrossProviderHandoffSlice | undefined;
 	lastForeignTimestamp: number | undefined;
 } {
 	let lastForeignIdx = -1;
 	for (let i = unseen.length - 1; i >= 0; i--) {
-		if (isForeignAssistant(unseen[i]!)) {
+		const msg = unseen[i]!;
+		if (isForeignAssistant(msg) || (includeAgyAssistants && isCompletedAssistant(msg))) {
 			lastForeignIdx = i;
 			break;
 		}
 	}
 	if (lastForeignIdx < 0) return { handoff: undefined, lastForeignTimestamp: undefined };
 
-	// Include any tool results immediately following the last foreign assistant call so
+	// Include any tool results immediately following the last assistant call so
 	// failure flags can annotate the summarized tool line without leaking later user prompts.
 	let handoffEnd = lastForeignIdx + 1;
 	while (handoffEnd < unseen.length && unseen[handoffEnd]!.role === "toolResult") {
@@ -77,12 +86,14 @@ function extractHandoffSlice(unseen: readonly Message[], mark: AgyTurnMark | und
 	};
 }
 
-export function validateTurnContinuity({ warm, conversation, mark, branchConversation }: {
+export function validateTurnContinuity({ warm, conversation, mark, branchConversation, recoveredFromUnrecoverable }: {
 	warm: boolean;
 	conversation: readonly Message[];
 	mark: AgyTurnMark | undefined;
 	/** Full branch conversation (including turns hidden by Pi compaction), when available. */
 	branchConversation?: readonly Message[];
+	/** True when recovering into a fresh ACP session after a dead/overflowed Agy session was retired. */
+	recoveredFromUnrecoverable?: boolean;
 }): TurnContinuityResult {
 	if (!warm && mark) {
 		return {
@@ -91,13 +102,14 @@ export function validateTurnContinuity({ warm, conversation, mark, branchConvers
 		};
 	}
 
+	const includeAgyAssistants = Boolean(recoveredFromUnrecoverable && !mark);
 	const unseen = sliceAfterMark(conversation, mark);
 	const historyUnseen = branchConversation ? sliceAfterMark(branchConversation, mark) : unseen;
-	const { handoff, lastForeignTimestamp } = extractHandoffSlice(historyUnseen, mark);
+	const { handoff, lastForeignTimestamp } = extractHandoffSlice(historyUnseen, mark, includeAgyAssistants);
 
 	if (!handoff) {
-		// Also check `unseen` in case a test or extension put a foreign reply only in `conversation`.
-		const fallback = extractHandoffSlice(unseen, mark);
+		// Also check `unseen` in case a test or extension put a prior reply only in `conversation`.
+		const fallback = extractHandoffSlice(unseen, mark, includeAgyAssistants);
 		if (!fallback.handoff) {
 			const unseenUsers: UserMessage[] = [];
 			for (const message of unseen) {

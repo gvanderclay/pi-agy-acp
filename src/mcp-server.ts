@@ -169,7 +169,8 @@ function decodedBase64Bytes(data: string): number {
 }
 
 function guardMcpText(text: string, spillDir: string, maxBytes = MAX_MCP_TEXT_RESULT_BYTES): string {
-	const cap = Math.max(256, maxBytes);
+	const cap = Math.max(0, maxBytes);
+	if (cap === 0) return "";
 	const totalBytes = Buffer.byteLength(text, "utf8");
 	if (totalBytes <= cap) return text;
 	let spillNote = "";
@@ -181,7 +182,9 @@ function guardMcpText(text: string, spillDir: string, maxBytes = MAX_MCP_TEXT_RE
 	} catch {
 		spillNote = `\n[... truncated (${totalBytes} bytes exceeded Antigravity's 10,240-byte MCP output limit) ...]\n`;
 	}
-	const budget = Math.max(0, cap - Buffer.byteLength(spillNote, "utf8"));
+	const noteBytes = Buffer.byteLength(spillNote, "utf8");
+	if (noteBytes >= cap) return sliceUtf8Head(spillNote.trim(), cap);
+	const budget = cap - noteBytes;
 	const headBudget = Math.floor(budget * 0.6);
 	const tailBudget = Math.max(0, budget - headBudget);
 	return `${sliceUtf8Head(text, headBudget)}${spillNote}${sliceUtf8Tail(text, tailBudget)}`;
@@ -189,49 +192,73 @@ function guardMcpText(text: string, spillDir: string, maxBytes = MAX_MCP_TEXT_RE
 
 function toMcpContent(parts: readonly (TextContent | ImageContent)[], spillDir: string): Array<Record<string, unknown>> {
 	const out: Array<Record<string, unknown>> = [];
-	const normalized: Array<{ kind: "text"; text: string } | { kind: "image"; item: Record<string, unknown>; bytes: number }> = [];
-	let nonTextBytes = 0;
-	let totalTextBytes = 0;
+	const textParts = parts.filter((part): part is TextContent => part.type === "text");
+	const totalTextBytes = textParts.reduce((sum, part) => sum + Buffer.byteLength(part.text, "utf8"), 0);
+	const hasText = totalTextBytes > 0;
+	// Reserve enough room for text (or a spill note) so keeping an image never pushes total output > MAX_MCP_TEXT_RESULT_BYTES.
+	const reservedForText = hasText ? Math.min(totalTextBytes, 512) : 0;
+	const imageBudget = Math.max(0, MAX_MCP_TEXT_RESULT_BYTES - reservedForText);
+
+	const normalized: Array<{ kind: "text"; text: string } | { kind: "image"; item: Record<string, unknown> } | { kind: "omittedImage"; mimeType: string; bytes: number }> = [];
+	let imageBytesUsed = 0;
 
 	for (const part of parts) {
 		if (part.type === "text") {
-			totalTextBytes += Buffer.byteLength(part.text, "utf8");
 			normalized.push({ kind: "text", text: part.text });
 		} else if (part.type === "image") {
 			const decoded = decodedBase64Bytes(part.data);
-			if (decoded > MAX_MCP_IMAGE_DECODED_BYTES || nonTextBytes + decoded > MAX_MCP_TEXT_RESULT_BYTES) {
-				const note = `[Image (${part.mimeType}, ${decoded} bytes) omitted: exceeds Antigravity's ${MAX_MCP_IMAGE_DECODED_BYTES}-byte MCP tool result limit and would be silently dropped.]`;
-				const noteBytes = Buffer.byteLength(note, "utf8");
-				nonTextBytes += noteBytes;
-				normalized.push({ kind: "image", item: { type: "text", text: note }, bytes: noteBytes });
+			if (decoded > MAX_MCP_IMAGE_DECODED_BYTES || imageBytesUsed + decoded > imageBudget) {
+				normalized.push({ kind: "omittedImage", mimeType: part.mimeType, bytes: decoded });
 			} else {
-				nonTextBytes += decoded;
-				normalized.push({ kind: "image", item: { type: "image", data: part.data, mimeType: part.mimeType }, bytes: decoded });
+				imageBytesUsed += decoded;
+				normalized.push({ kind: "image", item: { type: "image", data: part.data, mimeType: part.mimeType } });
 			}
 		}
 	}
 
-	const textBudget = Math.max(256, MAX_MCP_TEXT_RESULT_BYTES - nonTextBytes);
+	const omittedImages = normalized.filter(
+		(entry): entry is { kind: "omittedImage"; mimeType: string; bytes: number } => entry.kind === "omittedImage",
+	);
+	let omittedNote = "";
+	if (omittedImages.length === 1) {
+		const only = omittedImages[0]!;
+		omittedNote = `[Image (${only.mimeType}, ${only.bytes} bytes) omitted: exceeds Antigravity's ${MAX_MCP_IMAGE_DECODED_BYTES}-byte MCP tool result limit and would be silently dropped.]`;
+	} else if (omittedImages.length > 1) {
+		const totalOmitted = omittedImages.reduce((sum, item) => sum + item.bytes, 0);
+		omittedNote = `[${omittedImages.length} images (${totalOmitted} bytes total) omitted: exceed Antigravity's ${MAX_MCP_IMAGE_DECODED_BYTES}-byte MCP tool result limit.]`;
+	}
+	const omittedBytes = omittedNote ? Buffer.byteLength(omittedNote, "utf8") : 0;
+	const textBudget = Math.max(0, MAX_MCP_TEXT_RESULT_BYTES - imageBytesUsed - omittedBytes);
+
 	if (totalTextBytes > textBudget) {
-		const combinedText = normalized
-			.filter((entry): entry is { kind: "text"; text: string } => entry.kind === "text")
-			.map((entry) => entry.text)
-			.join("\n");
+		const combinedText = textParts.map((part) => part.text).join("\n");
 		const guarded = guardMcpText(combinedText, spillDir, textBudget);
 		let emittedText = false;
+		let emittedOmitted = false;
 		for (const entry of normalized) {
 			if (entry.kind === "text") {
-				if (!emittedText) {
+				if (!emittedText && guarded) {
 					out.push({ type: "text", text: guarded });
 					emittedText = true;
 				}
-			} else {
+			} else if (entry.kind === "image") {
 				out.push(entry.item);
+			} else if (!emittedOmitted && omittedNote) {
+				out.push({ type: "text", text: omittedNote });
+				emittedOmitted = true;
 			}
 		}
 	} else {
+		let emittedOmitted = false;
 		for (const entry of normalized) {
-			out.push(entry.kind === "text" ? { type: "text", text: entry.text } : entry.item);
+			if (entry.kind === "text") {
+				out.push({ type: "text", text: entry.text });
+			} else if (entry.kind === "image") {
+				out.push(entry.item);
+			} else if (!emittedOmitted && omittedNote) {
+				out.push({ type: "text", text: omittedNote });
+				emittedOmitted = true;
+			}
 		}
 	}
 	if (out.length === 0) out.push({ type: "text", text: "" });

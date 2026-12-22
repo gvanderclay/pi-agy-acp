@@ -12,13 +12,14 @@
 
 import { stripVTControlCharacters } from "node:util";
 import type { AssistantMessage, Message, UserMessage } from "@earendil-works/pi-ai";
-import type {
-	CustomEntry,
-	EntryRenderOptions,
-	ExtensionAPI,
-	ExtensionContext,
-	ExtensionUIContext,
-	Theme,
+import {
+	truncateToVisualLines,
+	type CustomEntry,
+	type EntryRenderOptions,
+	type ExtensionAPI,
+	type ExtensionContext,
+	type ExtensionUIContext,
+	type Theme,
 } from "@earendil-works/pi-coding-agent";
 import {
 	isRecord,
@@ -449,33 +450,14 @@ export class AutonomousCardBuffer {
 
 // --- Custom Entry Renderers -------------------------------------------------
 
-const ANSI_CSI_RE = /^\x1b\[[0-9;?]*[ -/]*[@-~]/;
-
-/** Truncates a string to `width` visible characters without slicing ANSI escape sequences or dropping resets. */
+/** Truncates a string to `width` terminal columns using Pi's ANSI/grapheme/wide-char-aware truncator. */
 export function truncateAnsiLine(line: string, width: number): string {
 	if (width <= 0) return "";
-	if (stripVTControlCharacters(line).length <= width) return line;
-	const budget = Math.max(1, width - 1);
-	let visible = 0;
-	let out = "";
-	let sawAnsi = false;
-	for (let i = 0; i < line.length && visible < budget; ) {
-		if (line[i] === "\x1b") {
-			const match = ANSI_CSI_RE.exec(line.slice(i));
-			if (match) {
-				out += match[0];
-				sawAnsi = true;
-				i += match[0].length;
-				continue;
-			}
-		}
-		const cp = line.codePointAt(i)!;
-		const char = String.fromCodePoint(cp);
-		out += char;
-		visible += 1;
-		i += char.length;
-	}
-	return sawAnsi ? `${out}\x1b[0m…` : `${out}…`;
+	const fit = truncateToVisualLines(line, 1, width, 0, "start");
+	if (fit.skippedCount === 0) return line;
+	if (width === 1) return "…";
+	const head = (truncateToVisualLines(line, 1, width - 1, 0, "start").visualLines[0] ?? "").trimEnd();
+	return line.includes("\x1b") ? `${head}\x1b[0m…` : `${head}…`;
 }
 
 function textComponent(lines: string[]) {
@@ -597,16 +579,22 @@ export function replayUpdatesToPiMessages(
 		ts += 1;
 		if (update.type === "user_message_chunk") {
 			flushAssistant();
-			currentUser ??= { text: "", ts };
+			const chunkTs = update.timestamp ?? ts;
+			currentUser ??= { text: "", ts: chunkTs };
+			if (update.timestamp !== undefined) currentUser.ts = Math.max(currentUser.ts, update.timestamp);
 			currentUser.text += update.text;
 		} else if (update.type === "agent_thought_chunk") {
 			flushUser();
-			currentAssistant ??= { thinking: "", text: "", ts };
+			const chunkTs = update.timestamp ?? ts;
+			currentAssistant ??= { thinking: "", text: "", ts: chunkTs };
+			if (update.timestamp !== undefined) currentAssistant.ts = Math.max(currentAssistant.ts, update.timestamp);
 			currentAssistant.thinking += update.text;
 			if (update.messageId) currentAssistant.messageId = update.messageId;
 		} else if (update.type === "agent_message_chunk") {
 			flushUser();
-			currentAssistant ??= { thinking: "", text: "", ts };
+			const chunkTs = update.timestamp ?? ts;
+			currentAssistant ??= { thinking: "", text: "", ts: chunkTs };
+			if (update.timestamp !== undefined) currentAssistant.ts = Math.max(currentAssistant.ts, update.timestamp);
 			currentAssistant.text += update.text;
 			if (update.messageId) currentAssistant.messageId = update.messageId;
 		}

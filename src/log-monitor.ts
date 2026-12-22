@@ -327,9 +327,9 @@ export class AgyLogMonitor {
 		this.lastDetail = "";
 	}
 
-	/** Last `errorreport.go` message observed during this turn (correlates real errors vs model prose). */
+	/** Last `errorreport.go` message observed during this turn (polls files without triggering `onStorm`). */
 	latestErrorReport(): string | undefined {
-		this.poll();
+		this.pollFiles();
 		return this.lastErrorReport;
 	}
 
@@ -381,11 +381,15 @@ export class AgyLogMonitor {
 		}
 	}
 
-	poll(): void {
-		if (this.fired) return;
+	private pollFiles(): void {
 		for (const filePath of this.discoverLogFiles()) {
 			this.pollFile(filePath);
 		}
+	}
+
+	poll(): void {
+		if (this.fired) return;
+		this.pollFiles();
 		this.checkElapsed();
 	}
 

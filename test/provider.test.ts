@@ -227,7 +227,8 @@ test("modelsFromSessionConfig maps per-model thinking levels and context windows
 
 	assert.equal(byId.get("claude-opus-5-5")?.reasoning, true);
 	assert.equal(byId.get("claude-opus-5-5")?.thinkingLevelMap?.xhigh, null);
-	assert.equal(byId.get("claude-opus-5-5")?.contextWindow, 200_000);
+	assert.equal(byId.get("claude-opus-5-5")?.contextWindow, 1_000_000);
+	assert.equal(byId.get("claude-opus-5-5")?.maxTokens, 128_000);
 
 	assert.equal(byId.get("gpt-oss-120b-medium")?.reasoning, false);
 	assert.equal(byId.get("gpt-oss-120b-medium")?.thinkingLevelMap, undefined);

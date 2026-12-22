@@ -548,3 +548,90 @@ test("askBtw prefers view.branchMark and forwards messageId on mid-branch rewind
 	assert.equal(forks[0]?.sessionId, "parent");
 	assert.equal(forks[0]?.messageId, "step-3");
 });
+
+test("askBtw rejects mid-branch without a messageId anchor instead of leaking tip turns", async (t) => {
+	const { sessions, forks } = setup(t, {
+		getSessionView: () => ({
+			branchMark: mark,
+			retired: new Set(),
+			latestTimestamp: () => 20,
+		}),
+	});
+	await assert.rejects(sessions.askBtw("what changed?"), /mid-branch without a messageId/i);
+	assert.deepEqual(forks, []);
+});
+
+test("waitForAvailableCommands uses additive observer so /agy commands mid-turn never clobbers turn listener", async (t) => {
+	const { sessions } = setup(t);
+	const transport = await sessions.getTransport();
+	let turnListenerCalls = 0;
+	let activeListener: AcpUpdateListener | undefined;
+	const observers = new Set<(sid: string, u: AcpSessionUpdate | undefined, raw: unknown) => void>();
+	transport.availableCommands = () => undefined;
+	transport.setUpdateListener = (_sid, fn) => {
+		activeListener = fn;
+	};
+	transport.observeSessionUpdates = (fn) => {
+		observers.add(fn);
+		return () => observers.delete(fn);
+	};
+	await sessions.acquireSession(noServers, [], model);
+	transport.setUpdateListener("new", () => {
+		turnListenerCalls += 1;
+	});
+
+	const cmdPromise = sessions.getAvailableCommands();
+	await setImmediate();
+	for (const obs of observers) {
+		obs("new", { type: "available_commands_update", commands: [{ name: "usage", description: "Quota" }] }, {});
+	}
+	const cmds = await cmdPromise;
+	assert.deepEqual(cmds, [{ name: "usage", description: "Quota" }]);
+	activeListener?.({ type: "agent_message_chunk", text: "still alive" }, {});
+	assert.equal(turnListenerCalls, 1, "active turn listener must remain intact");
+});
+
+test("concurrent internal commands serialize in FIFO order without clobbering each other's listeners", async (t) => {
+	const { sessions, turn } = setup(t);
+	const transport = await sessions.getTransport();
+	let listener: AcpUpdateListener | undefined;
+	transport.setUpdateListener = (_sid, fn) => {
+		listener = fn;
+	};
+	transport.availableCommands = () => [
+		{ name: "usage", description: "Quota" },
+		{ name: "compact", description: "Compact" },
+	];
+	await turn();
+
+	const order: string[] = [];
+	let releaseFirst!: () => void;
+	const firstStarted = new Promise<void>((resolve) => {
+		transport.prompt = async ({ prompt }) => {
+			const text = prompt.map((b) => (b.type === "text" ? b.text : "")).join("");
+			order.push(`start:${text}`);
+			if (text === "/usage") {
+				resolve();
+				await new Promise<void>((r) => {
+					releaseFirst = r;
+				});
+				listener?.({ type: "agent_message_chunk", text: "USAGE_OUT" }, {});
+			} else {
+				listener?.({ type: "agent_message_chunk", text: "COMPACT_OUT" }, {});
+			}
+			order.push(`end:${text}`);
+			return { stopReason: "end_turn", usage: undefined };
+		};
+	});
+
+	const p1 = sessions.queryUsage();
+	await firstStarted;
+	const p2 = sessions.compactSession();
+	await setImmediate();
+	assert.deepEqual(order, ["start:/usage"], "second internal command must wait for first");
+	releaseFirst();
+	const [r1, r2] = await Promise.all([p1, p2]);
+	assert.equal(r1?.text, "USAGE_OUT");
+	assert.equal(r2, "COMPACT_OUT");
+	assert.deepEqual(order, ["start:/usage", "end:/usage", "start:/compact", "end:/compact"]);
+});

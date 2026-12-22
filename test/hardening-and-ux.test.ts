@@ -31,7 +31,7 @@ import {
 	terminalAcpError,
 	WarningLineFilter,
 } from "../src/errors.ts";
-import { GateServer, parsePostToolUseInput, touchesProtectedGatePath } from "../src/hook-gate.ts";
+import { GateServer, HOOK_SCRIPT, parsePostToolUseInput, resolveStableNodePath, touchesProtectedGatePath } from "../src/hook-gate.ts";
 import {
 	AgyLogMonitor,
 	cleanupAgyLogFiles,
@@ -42,7 +42,7 @@ import {
 	supportsMidBranchForkVersion,
 } from "../src/log-monitor.ts";
 import { MCP_TOKEN_HEADER, McpBridgeServer } from "../src/mcp-server.ts";
-import { BASELINE_MODELS, pickThoughtLevel, resolveAgyModelValue } from "../src/models.ts";
+import { BASELINE_MODELS, normalizeTurnUsage, pickThoughtLevel, resolveAgyModelValue } from "../src/models.ts";
 import {
 	AutonomousCardBuffer,
 	enrichPermissionTitle,
@@ -53,11 +53,13 @@ import {
 	truncateAnsiLine,
 	visibleText,
 } from "../src/permissions-ui.ts";
-import { guardPromptBlockSize } from "../src/prompt.ts";
+import { guardPromptBlockSize, userMessagesToPromptBlocks } from "../src/prompt.ts";
 import { createAgyNativeProvider } from "../src/provider.ts";
+import { branchConversationMessages, findBranchSummaryAfterMark } from "../src/index.ts";
 import { agyTurnMark } from "../src/session-manager.ts";
 import { createMessageWriter, finishFromStopReason, newAssistantMessage } from "../src/stream-writer.ts";
 import { projectPiTools } from "../src/tools.ts";
+import { validateTurnContinuity } from "../src/tos-policy.ts";
 
 test("approvalToolCall extracts search/dir paths, multi-hunk edits, read line ranges, and bypassSandbox", () => {
 	const grep = approvalToolCall(
@@ -1135,4 +1137,227 @@ for await (const line of createInterface({ input: process.stdin })) {
 		sessions.map((s) => s.sessionId),
 		["s1", "s2"],
 	);
+});
+
+test("truncateAnsiLine enforces terminal column width on wide emoji, CJK, and width=1", () => {
+	assert.equal(truncateAnsiLine("😀😀😀", 5), "😀😀…");
+	assert.equal(truncateAnsiLine("😀", 1), "…");
+	assert.equal(truncateAnsiLine("日本語テスト", 5), "日本…");
+});
+
+test("normalizeTurnUsage prevents Case-2 overflow, preserves short-prompt usage, and enforces reasoning <= output", () => {
+	const model = { ...BASELINE_MODELS[0]!, contextWindow: 400_000 };
+	// Completed turn whose input + cacheRead exceeds model.contextWindow must clamp <= contextWindow.
+	const clamped = normalizeTurnUsage(
+		model,
+		{ inputTokens: 10_000, cachedReadTokens: 450_000, cachedWriteTokens: 0, outputTokens: 2_000, thoughtTokens: 1_000, totalTokens: 462_000 },
+		null,
+		1,
+		{ capToContextWindow: true },
+	);
+	assert.ok(clamped.input + clamped.cacheRead <= 400_000);
+	assert.ok(clamped.cacheRead > clamped.input * 30, "cache hit ratio must be preserved");
+
+	// Short prompt + long reply where latestUsageUpdate.used <= output must not wipe input/cacheRead to 0.
+	const shortPrompt = normalizeTurnUsage(
+		model,
+		{ inputTokens: 1_000, cachedReadTokens: 500, cachedWriteTokens: 0, outputTokens: 2_500, thoughtTokens: 1_200, totalTokens: 4_000 },
+		{ used: 1_500, size: 512_000 },
+	);
+	assert.equal(shortPrompt.input, 1_000);
+	assert.equal(shortPrompt.cacheRead, 500);
+
+	// Zero output with thoughtTokens > 0 must not emit reasoning > output.
+	const zeroOut = normalizeTurnUsage(
+		model,
+		{ inputTokens: 100, cachedReadTokens: 0, cachedWriteTokens: 0, outputTokens: 0, thoughtTokens: 50, totalTokens: 150 },
+		null,
+	);
+	assert.equal(zeroOut.reasoning, undefined);
+});
+
+test("unrecoverable session recovery builds a bounded handoff over prior Agy turns and forwards only pending user turn", () => {
+	const u1: Message = { role: "user", content: "first question", timestamp: 1 };
+	const a1: AssistantMessage = {
+		...newAssistantMessage(BASELINE_MODELS[0]!),
+		content: [{ type: "text", text: "first answer" }],
+		stopReason: "stop",
+		responseId: "agy:dead-sid@m1",
+		timestamp: 2,
+	};
+	const u2: Message = { role: "user", content: "second question", timestamp: 3 };
+	const res = validateTurnContinuity({
+		warm: false,
+		conversation: [u1, a1, u2],
+		mark: undefined,
+		recoveredFromUnrecoverable: true,
+	});
+	assert.equal(res.ok, true);
+	if (res.ok) {
+		assert.deepEqual(res.unseenUsers, [u2]);
+		assert.equal(res.handoff?.kind, "initial");
+		assert.equal(res.handoff?.messages.length, 2);
+	}
+});
+
+test("McpBridgeServer keeps combined image + text strictly <= 10,240 bytes and collapses multiple omitted images", async (t) => {
+	const spillDir = mkdtempSync(join(tmpdir(), "pi-agy-mcp-imgcap-"));
+	t.after(() => rmSync(spillDir, { recursive: true, force: true }));
+	const server = new McpBridgeServer({ spillDir });
+	t.after(() => server.stop());
+	const url = await server.start();
+	await server.updateTools(projectPiTools([{ name: "img_tool", description: "img", parameters: { type: "object", properties: {} } as never }]));
+
+	// 10,100-byte image + 250-byte text previously overflowed 10,240B via the 256B floor.
+	const bigValidImg = Buffer.alloc(10_100, 1).toString("base64");
+	server.setParkHandler((call) => {
+		call.resolve({
+			content: [
+				{ type: "image", data: bigValidImg, mimeType: "image/png" },
+				{ type: "text", text: "X".repeat(250) },
+			],
+			isError: false,
+		});
+		return true;
+	});
+	const res = await fetch(url, {
+		method: "POST",
+		headers: { "content-type": "application/json", [MCP_TOKEN_HEADER]: server.authToken },
+		body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "img_tool", arguments: {} } }),
+	});
+	const payload = (await res.json()) as { result: { content: Array<{ type: string; text?: string; data?: string }> } };
+	const total = payload.result.content.reduce(
+		(sum, part) => sum + (part.type === "text" ? Buffer.byteLength(part.text ?? "", "utf8") : Buffer.from(part.data ?? "", "base64").length),
+		0,
+	);
+	assert.ok(total <= 10_240, `expected <= 10240 bytes, got ${total}`);
+});
+
+test("WarningLineFilter catches newline-terminated final notice and handles split inline/indented fences", () => {
+	const f1 = new WarningLineFilter("gemini-4-neon");
+	const out1: string[] = [];
+	assert.equal(f1.push("text", "Answer\n⚠ RESOURCE_EXHAUSTED (code 429): quota reached\n", (_, t) => out1.push(t)), undefined);
+	const finalErr = f1.finish((_, t) => out1.push(t));
+	assert.match(finalErr ?? "", /quota exceeded|429/i);
+	assert.equal(out1.join(""), "Answer\n");
+
+	// Split inline ```code``` across chunks must not leave inCodeFence stuck true.
+	const f2 = new WarningLineFilter();
+	const out2: string[] = [];
+	assert.equal(f2.push("text", "```inline", (_, t) => out2.push(t)), undefined);
+	assert.equal(f2.push("text", "```\n", (_, t) => out2.push(t)), undefined);
+	const err2 = f2.push("text", "⚠ API error (attempt 1): RESOURCE_EXHAUSTED (code 429)\n", (_, t) => out2.push(t));
+	assert.match(err2 ?? "", /429/);
+
+	// Leading-whitespace slash guard
+	const blocks = userMessagesToPromptBlocks([{ role: "user", content: "  /compact", timestamp: 1 }], { forwardSlashCommands: false });
+	assert.equal(blocks[0]?.type === "text" && blocks[0].text.startsWith("\u200b"), true);
+});
+
+test("AgyAcpClient rejects already-aborted signals cleanly and sends additionalDirectories + eagerMcpServers", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-agy-client-meta-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const fake = join(dir, "fake-agy.mjs");
+	writeFileSync(
+		fake,
+		`#!/usr/bin/env node
+import { createInterface } from "node:readline";
+for await (const line of createInterface({ input: process.stdin })) {
+	const msg = JSON.parse(line);
+	if (msg.method === "initialize") {
+		process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { additionalDirectories: {} } } } }) + "\\n");
+	} else if (msg.method === "session/new") {
+		process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: JSON.stringify(msg.params), configOptions: [] } }) + "\\n");
+	}
+}
+`,
+	);
+	chmodSync(fake, 0o755);
+
+	const aborted = new AbortController();
+	aborted.abort();
+	const client = new AgyAcpClient({ binaryPath: fake, additionalDirs: ["/extra/dir"] });
+	t.after(() => client.dispose());
+	await assert.rejects(client.ensureReady(aborted.signal), /aborted/i);
+	assert.equal(client.isConnected(), false, "aborted ensureReady must not spawn agy");
+
+	const created = await client.createSession({
+		cwd: dir,
+		mcpServers: [{ type: "http", name: "host", url: "http://127.0.0.1:9999/mcp", headers: [] }],
+	});
+	const sentParams = JSON.parse(created.sessionId) as { additionalDirectories?: string[]; _meta?: { antigravity?: { eagerMcpServers?: string[] } } };
+	assert.deepEqual(sentParams.additionalDirectories, ["/extra/dir"]);
+	assert.deepEqual(sentParams._meta?.antigravity?.eagerMcpServers, ["host"]);
+});
+
+test("hook-gate timeout, stable node path, shell dir protection, replay timestamps, ActivityWidget, LogMonitor, and branch helpers", (t) => {
+	assert.match(HOOK_SCRIPT, /req\.setTimeout\(HTTP_TIMEOUT_MS/);
+	assert.ok(resolveStableNodePath().length > 0);
+
+	const dir = mkdtempSync(join(tmpdir(), "pi-agy-dirprot-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const cfgDir = join(dir, "config");
+	const hooksPath = join(cfgDir, "hooks.json");
+	assert.ok(
+		touchesProtectedGatePath(
+			{ toolName: "run_command", args: { CommandLine: `cd ${cfgDir} && rm hooks.json` }, toolCallId: "1", conversationId: "s" },
+			[hooksPath],
+		),
+	);
+	assert.ok(
+		touchesProtectedGatePath(
+			{ toolName: "run_command", args: { Cwd: dir, CommandLine: "cat config/hooks.json" }, toolCallId: "2", conversationId: "s" },
+			[hooksPath],
+		),
+	);
+
+	// Replay _meta.timestamp preserved
+	const u = parseSessionUpdate({
+		sessionId: "s1",
+		update: { sessionUpdate: "user_message_chunk", content: { type: "text", text: "Hi" }, _meta: { timestamp: "2026-12-22T12:00:00.000Z" } },
+	});
+	assert.equal(u?.type === "user_message_chunk" ? u.timestamp : undefined, Date.parse("2026-12-22T12:00:00.000Z"));
+	const replayed = replayUpdatesToPiMessages("s1", u ? [u] : []);
+	assert.equal(replayed[0]?.timestamp, Date.parse("2026-12-22T12:00:00.000Z"));
+
+	// ActivityWidget drops unconfirmed IsDaemon tool on settleOpenTasks
+	const widget = new ActivityWidget();
+	widget.setSession("s1");
+	widget.handleUpdate("s1", {
+		sessionId: "s1",
+		update: { sessionUpdate: "tool_call", toolCallId: "daemon-1", name: "run_command", title: "dev server", status: "in_progress", rawInput: { IsDaemon: true } },
+	});
+	assert.equal(widget.isBusy(), true);
+	widget.settleOpenTasks();
+	assert.equal(widget.isBusy(), false);
+
+	// AgyLogMonitor.latestErrorReport does not synchronously invoke onStorm
+	const logPath = join(dir, "agy.log");
+	writeFileSync(logPath, "");
+	let stormFired = 0;
+	const mon = new AgyLogMonitor({ logFile: logPath, retryStormLimitMs: 0, onStorm: () => { stormFired++; } });
+	writeFileSync(
+		logPath,
+		"I1222 10:00:00.000000 1 run.go:308] Run: attempt 1 failed (RESOURCE_EXHAUSTED 429), retrying in 4s\n" +
+			"E1222 10:00:01.000000 1 errorreport.go:282] agent executor error: boom\n",
+	);
+	assert.equal(mon.latestErrorReport(), "agent executor error: boom");
+	assert.equal(stormFired, 0);
+
+	// branchConversationMessages honors custom_message, bashExecution, and context_edit omissions;
+	// findBranchSummaryAfterMark finds summaries when mark is undefined (`other -> /tree -> agy`).
+	const entries = [
+		{ type: "message", id: "e1", parentId: null, timestamp: "2026-12-22T00:00:01Z", message: { role: "user", content: "u1", timestamp: 1 } },
+		{ type: "message", id: "e2", parentId: "e1", timestamp: "2026-12-22T00:00:02Z", message: { role: "assistant", content: [{ type: "text", text: "omitted" }], timestamp: 2 } },
+		{ type: "context_edit", id: "e3", parentId: "e2", timestamp: "2026-12-22T00:00:03Z", targetId: "e2", replacement: null },
+		{ type: "custom_message", id: "e4", parentId: "e3", timestamp: "2026-12-22T00:00:04Z", customType: "mail", content: "Delegate finished", display: true },
+		{ type: "message", id: "e5", parentId: "e4", timestamp: "2026-12-22T00:00:05Z", message: { role: "bashExecution", command: "git status", output: "clean", timestamp: 5 } },
+		{ type: "branch_summary", id: "e6", parentId: "e5", timestamp: "2026-12-22T00:00:06Z", fromId: "e1", summary: "Rewound branch summary" },
+	] as never[];
+	const msgs = branchConversationMessages(entries);
+	assert.equal(msgs.length, 3);
+	assert.equal(msgs[1]?.role, "user");
+	assert.equal(msgs[1]?.content, "Delegate finished");
+	assert.match(String(msgs[2]?.content), /\$ git status/);
+	assert.equal(findBranchSummaryAfterMark(entries, undefined), "Rewound branch summary");
 });

@@ -248,16 +248,18 @@ the provider starts an ephemeral loopback Streamable HTTP MCP server named
   ACP `session/fork` (with the recorded message ID when rewinding before the
   tip). If `session/resume` or `session/fork` fails, the turn fails fast instead
   of replaying history.
-- **Compaction & session titles:** explicit manual `/compact` forwards bare ACP
-  `/compact` (compact-and-stop, without appending instructions that would
-  trigger Antigravity's compact-and-continue turn) when `agy acp` advertises
-  `compact`, writing Agy's compaction summary and modified file operations into
-  Pi's transcript; automatic threshold/overflow compaction stays Pi-only
-  (writing a fixed placeholder summary without touching Agy's history or prompt
-  prefix cache).
+- **Compaction & session titles:** use `/agy compact` (or `/agy run /compact`)
+  to explicitly run bare ACP `/compact` (compact-and-stop, without appending
+  instructions that would trigger Antigravity's compact-and-continue turn).
+  Pi's automatic threshold/non-retry overflow compactions are cancelled cleanly
+  so Pi does not wipe its local copy while Antigravity manages its own
+  checkpoints, and Pi's `/compact` stays local to Pi so programmatic
+  `ctx.compact()` calls from memory extensions cannot reset Antigravity's
+  session or prompt prefix cache behind your back.
   `compactionSummary` and `branchSummary` entries are filtered out before Agy
-  sees them. When Agy emits `session_info_update.title` for the bound session,
-  unnamed Pi sessions are auto-named via `pi.setSessionName()`.
+  sees them (post-mark `/tree` branch summaries are forwarded once). When Agy
+  emits `session_info_update.title` for the bound session, unnamed Pi sessions
+  are auto-named via `pi.setSessionName()`.
 - **Turn control:** `Esc` cancels the active ACP turn; typing while Agy works
   sends a steering prompt.
 

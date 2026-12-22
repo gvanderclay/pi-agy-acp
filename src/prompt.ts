@@ -109,7 +109,7 @@ export function userMessagesToPromptBlocks(
 	}
 	if (!options?.forwardSlashCommands) {
 		const first = blocks.find((block) => block.type === "text" && block.text.trim());
-		if (first?.type === "text" && first.text.startsWith("/")) first.text = "\u200b" + first.text;
+		if (first?.type === "text" && first.text.trimStart().startsWith("/")) first.text = "\u200b" + first.text;
 	}
 	return blocks;
 }

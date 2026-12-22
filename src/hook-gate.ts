@@ -9,16 +9,18 @@
  */
 
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { accessSync, constants as fsConstants, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { homedir } from "node:os";
-import { basename, dirname, resolve } from "node:path";
+import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { isRecord } from "./acp-wire.ts";
 
 export const GATE_URL_ENV = "PI_AGY_GATE_URL";
 export const HOOK_ENTRY_NAME = "pi-gate";
 /** Agy waits this many seconds for the hook; the provider answers well before. */
 export const HOOK_TIMEOUT_SECONDS = 3600;
+/** Exit 0 with explicit deny slightly before `agy >= 1.5.25` times out and fails open. */
+const HOOK_HTTP_TIMEOUT_MS = Math.max(30_000, (HOOK_TIMEOUT_SECONDS - 15) * 1000);
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const LOOPBACK_HOST = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i;
 
@@ -27,6 +29,7 @@ export const HOOK_SCRIPT = `// Installed by pi-agy-acp. Posts Agy's PreToolUse/P
 import { request } from "node:http";
 
 const url = process.env.${GATE_URL_ENV};
+const HTTP_TIMEOUT_MS = ${HOOK_HTTP_TIMEOUT_MS};
 process.stdin.setEncoding("utf8");
 let input = "";
 for await (const chunk of process.stdin) input += chunk;
@@ -53,6 +56,9 @@ if (!url) {
 				res.on("data", (chunk) => (out += chunk));
 				res.on("end", () => (res.statusCode === 200 ? resolve(out) : reject(new Error("gate answered " + res.statusCode))));
 				res.on("error", reject);
+			});
+			req.setTimeout(HTTP_TIMEOUT_MS, () => {
+				req.destroy(new Error("gate timed out after " + HTTP_TIMEOUT_MS + "ms"));
 			});
 			req.on("error", reject);
 			req.end(input);
@@ -203,16 +209,25 @@ export function touchesProtectedGatePath(
 				const protectedPath = protectedPaths[i]!;
 				const canonical = canonicalTargets[i]!;
 				const base = basename(canonical);
+				const protectedDir = dirname(protectedPath);
+				const canonicalDir = dirname(canonical);
 				if (
 					expandedCommand.includes(protectedPath) ||
 					expandedCommand.includes(canonical) ||
-					expandedCommand.includes("pi-gate-hook.mjs")
+					expandedCommand.includes("pi-gate-hook.mjs") ||
+					expandedCommand.includes(protectedDir) ||
+					expandedCommand.includes(canonicalDir)
 				) {
 					return canonical;
 				}
-				// Catch relative command references (e.g. `cat hooks.json`) when Cwd is the protected file's directory.
-				if (cmdCwd && expandedCommand.includes(base) && canonicalizePath(cmdCwd) === dirname(canonical)) {
-					return canonical;
+				// Catch relative command references (e.g. `cat hooks.json` or `rm config/hooks.json`) against cmdCwd.
+				if (cmdCwd && expandedCommand.includes(base)) {
+					const canonicalCmdCwd = canonicalizePath(cmdCwd);
+					if (canonicalCmdCwd === canonicalDir) return canonical;
+					for (const token of expandedCommand.split(/[\s"'`|&;<>()]+/)) {
+						if (!token || !token.includes(base)) continue;
+						if (canonicalizePath(token, cmdCwd) === canonical) return canonical;
+					}
 				}
 			}
 		}
@@ -270,6 +285,40 @@ export interface HookInstallOptions {
 	installPostToolUse?: boolean;
 }
 
+/**
+ * Resolves a stable `node` launcher path so Homebrew Cellar upgrades do not break
+ * `hooks.json` (which would cause `agy >= 1.5.25` PreToolUse hooks to fail open).
+ */
+export function resolveStableNodePath(execPath = process.execPath): string {
+	if (process.platform === "win32") return execPath;
+	let realExec: string;
+	try {
+		realExec = realpathSync(execPath);
+	} catch {
+		return execPath;
+	}
+	const candidates = [
+		...(process.env.PATH ?? "")
+			.split(delimiter)
+			.filter(Boolean)
+			.map((dir) => join(dir, "node")),
+		"/opt/homebrew/bin/node",
+		"/usr/local/bin/node",
+	];
+	const seen = new Set<string>();
+	for (const candidate of candidates) {
+		if (seen.has(candidate)) continue;
+		seen.add(candidate);
+		try {
+			accessSync(candidate, fsConstants.X_OK);
+			if (realpathSync(candidate) === realExec) return candidate;
+		} catch {
+			// Skip missing or non-matching candidates.
+		}
+	}
+	return execPath;
+}
+
 /** Writes the hook script and the `pi-gate` entry, keeping every other entry in hooks.json. */
 export function installHook(options: HookInstallOptions): void {
 	const { hooksPath } = options;
@@ -290,7 +339,7 @@ export function installHook(options: HookInstallOptions): void {
 	}
 	const config: unknown = raw === undefined || raw.trim() === "" ? {} : JSON.parse(raw);
 	if (!isRecord(config)) throw new Error(`${hooksPath} does not hold a JSON object`);
-	const command = hookCommand(options.nodePath ?? process.execPath, options.scriptPath);
+	const command = hookCommand(options.nodePath ?? resolveStableNodePath(), options.scriptPath);
 	const entry: Record<string, unknown> = {
 		PreToolUse: [{
 			matcher: "*",

@@ -193,12 +193,24 @@ export class WarningLineFilter {
 		// same chunk accurately guard lines inside fenced blocks.
 		let cursor = 0;
 		let visibleOut = "";
+		let trailingHeld = "";
 		while (cursor < text.length) {
 			const nl = text.indexOf("\n", cursor);
 			if (nl === -1) break;
 			const line = text.slice(cursor, nl);
 			const lineWithNl = text.slice(cursor, nl + 1);
 			const startsLine = cursor === 0 ? this.atLineStart : true;
+			// Flush any held trailing warning line if real non-whitespace content follows it.
+			if (trailingHeld) {
+				if (line.trim() === "") {
+					trailingHeld += lineWithNl;
+					this.atLineStart = true;
+					cursor = nl + 1;
+					continue;
+				}
+				visibleOut += trailingHeld;
+				trailingHeld = "";
+			}
 			if (startsLine && this.isFenceToggle(line)) {
 				this.inCodeFence = !this.inCodeFence;
 				visibleOut += lineWithNl;
@@ -212,6 +224,13 @@ export class WarningLineFilter {
 					if (visibleOut) emit(kind, visibleOut);
 					return formatAgyError(retry.detail, this.modelId);
 				}
+				if (/^[ \t]*⚠/.test(line)) {
+					// Hold complete warning lines until subsequent prose confirms they are not the final notice.
+					trailingHeld = lineWithNl;
+					this.atLineStart = true;
+					cursor = nl + 1;
+					continue;
+				}
 			}
 			visibleOut += lineWithNl;
 			this.atLineStart = true;
@@ -220,26 +239,34 @@ export class WarningLineFilter {
 
 		const tail = text.slice(cursor);
 		if (tail.length > 0) {
+			if (trailingHeld) {
+				if (tail.trim() === "") {
+					this.held = { kind, text: trailingHeld + tail + pendingSystemTag };
+					if (visibleOut) emit(kind, visibleOut);
+					return undefined;
+				}
+				visibleOut += trailingHeld;
+				trailingHeld = "";
+			}
 			const tailAtLineStart = cursor === 0 ? this.atLineStart : true;
 			const trimmedTail = tail.replace(/^[ \t]+/, "");
-			const partialFence =
+			// Hold pure leading indentation and any line starting with ` or ~ until `\n` so
+			// split inline ```code``` or indented closing fences are only classified on complete lines.
+			const deferFenceCheck =
 				tailAtLineStart &&
-				(trimmedTail === "`" || trimmedTail === "``" || trimmedTail === "~" || trimmedTail === "~~");
+				(trimmedTail === "" || trimmedTail.startsWith("`") || trimmedTail.startsWith("~"));
 			if (
-				partialFence ||
+				deferFenceCheck ||
 				(!this.inCodeFence && tailAtLineStart && (mayBecomeRetryNotice(tail) || TRAILING_WARNING.test(tail)))
 			) {
 				this.held = { kind, text: tail + pendingSystemTag };
 			} else {
-				if (tailAtLineStart && this.isFenceToggle(tail)) {
-					this.inCodeFence = !this.inCodeFence;
-				}
 				visibleOut += tail;
 				this.atLineStart = false;
 				if (pendingSystemTag) this.held = { kind, text: pendingSystemTag };
 			}
-		} else if (pendingSystemTag) {
-			this.held = { kind, text: pendingSystemTag };
+		} else if (trailingHeld || pendingSystemTag) {
+			this.held = { kind, text: trailingHeld + pendingSystemTag };
 		}
 
 		if (visibleOut) emit(kind, visibleOut);

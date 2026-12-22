@@ -232,20 +232,21 @@ export class ActivityWidget {
 	}
 
 	/**
-	 * Drops non-background tool entries whose terminal `tool_call_update` never
-	 * arrived before turn end, keeping real background snapshots/subagents/terminals intact.
+	 * Drops tool entries whose terminal `tool_call_update` never arrived before turn end,
+	 * keeping only work confirmed in official `background` snapshots (or unexpired timers).
 	 */
 	settleOpenTasks(): void {
 		let changed = false;
+		const now = Date.now();
 		for (const [id, tool] of [...this.toolStates.entries()]) {
 			if (this.background.has(`tool:${id}`)) continue;
-			const isExplicitBackground =
-				isRecord(tool.rawInput) &&
-				("DurationSeconds" in tool.rawInput ||
-					"CronExpression" in tool.rawInput ||
-					tool.rawInput.IsDaemon === true ||
-					tool.rawInput.isDaemon === true);
-			if (isExplicitBackground) continue;
+			const durationSec =
+				isRecord(tool.rawInput) && typeof tool.rawInput.DurationSeconds === "number"
+					? tool.rawInput.DurationSeconds
+					: undefined;
+			if (durationSec !== undefined && Number.isFinite(durationSec) && durationSec > 0) {
+				if (now - tool.startedAt < (durationSec + 15) * 1000) continue;
+			}
 			this.toolStates.delete(id);
 			changed = true;
 		}

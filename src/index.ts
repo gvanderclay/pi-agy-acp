@@ -61,7 +61,10 @@ import {
 import { approvalRenderers } from "./tool-renderers.ts";
 import { describeAgyHandoff } from "./tos-policy.ts";
 
-const COMPACTION_SUMMARY = "Pi compacted its copy of this conversation without a summary. Antigravity keeps the full conversation in its own session.";
+const COMPACTION_SUMMARY =
+	"Pi compacted its local copy of this conversation without a summary. Antigravity keeps its own session; use /agy compact to compact Antigravity explicitly.";
+const OVERFLOW_RECOVERY_SUMMARY =
+	"Previous Antigravity session exceeded its context limit and was retired. The next turn will open a fresh Antigravity session with a bounded handoff summary.";
 
 function latestMark(entries: readonly AgyEntryLike[]): AgyTurnMark | undefined {
 	let latest: AgyTurnMark | undefined;
@@ -71,35 +74,114 @@ function latestMark(entries: readonly AgyEntryLike[]): AgyTurnMark | undefined {
 	return latest;
 }
 
-function branchConversationMessages(entries: readonly SessionEntry[]): Message[] {
-	return entries.flatMap<Message>((entry) => {
-		if (entry.type !== "message") return [];
-		const { message } = entry;
-		return message.role === "system" || message.role === "user" || message.role === "assistant" || message.role === "toolResult"
-			? message : [];
-	});
+function contentToText(content: unknown): string {
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	return content
+		.map((part) => (isRecord(part) && part.type === "text" && typeof part.text === "string" ? part.text : ""))
+		.filter(Boolean)
+		.join("\n");
 }
 
-function findBranchSummaryAfterMark(entries: readonly SessionEntry[], mark: AgyTurnMark | undefined): string | undefined {
-	if (!mark) return undefined;
-	let markIdx = -1;
-	for (let i = entries.length - 1; i >= 0; i--) {
-		const entry = entries[i]!;
-		const marks = agyEntryMarks([entry]);
-		const hit = marks.find(
-			(candidate) =>
-				candidate.acpSessionId === mark.acpSessionId &&
-				candidate.timestamp === mark.timestamp &&
-				candidate.messageId === mark.messageId,
-		);
-		if (hit) {
-			markIdx = i;
-			break;
+/**
+ * Extracts branch conversation messages including `custom_message` (`session_mail`,
+ * `claim-verifier`, delegate notices) and `!` `bashExecution` entries while honoring
+ * Pi 1.11 `context_edit` omissions and replacements (without cutting off pre-compaction
+ * history needed for cross-provider handoffs).
+ */
+export function branchConversationMessages(entries: readonly SessionEntry[]): Message[] {
+	const edits = new Map<string, { replacement: null | { content: unknown } }>();
+	for (const entry of entries) {
+		const raw = entry as unknown as Record<string, unknown>;
+		if (raw.type === "context_edit" && typeof raw.targetId === "string") {
+			const replacement = raw.replacement === null
+				? null
+				: isRecord(raw.replacement)
+					? { content: raw.replacement.content }
+					: undefined;
+			if (replacement !== undefined) edits.set(raw.targetId, { replacement });
 		}
 	}
-	if (markIdx < 0) return undefined;
+
+	const out: Message[] = [];
+	for (const entry of entries) {
+		const raw = entry as unknown as Record<string, unknown>;
+		const id = typeof raw.id === "string" ? raw.id : undefined;
+		const edit = id ? edits.get(id) : undefined;
+		if (edit?.replacement === null) continue;
+
+		if (entry.type === "message") {
+			const message = entry.message as unknown as Record<string, unknown>;
+			const role = typeof message.role === "string" ? message.role : "";
+			if (role === "system" || role === "user" || role === "assistant" || role === "toolResult") {
+				if (edit?.replacement) {
+					const nextContent =
+						(role === "assistant" || role === "toolResult") && typeof edit.replacement.content === "string"
+							? [{ type: "text", text: edit.replacement.content }]
+							: edit.replacement.content;
+					out.push({ ...(entry.message as unknown as Record<string, unknown>), content: nextContent } as unknown as Message);
+				} else {
+					out.push(entry.message as unknown as Message);
+				}
+			} else if (role === "bashExecution" && message.excludeFromContext !== true) {
+				const cmd = typeof message.command === "string" ? message.command : "";
+				const output = typeof message.output === "string" ? message.output : "";
+				const text = [cmd ? `$ ${cmd}` : "", output].filter(Boolean).join("\n").trim();
+				if (text) {
+					out.push({
+						role: "user",
+						content: text,
+						timestamp: typeof message.timestamp === "number" ? message.timestamp : Date.parse(String(raw.timestamp ?? "")) || 0,
+					});
+				}
+			}
+		} else if (entry.type === "custom_message") {
+			const rawContent = edit?.replacement ? edit.replacement.content : (raw.content ?? []);
+			const text = contentToText(rawContent).trim();
+			if (text) {
+				out.push({
+					role: "user",
+					content: text,
+					timestamp: typeof raw.timestamp === "number" ? raw.timestamp : Date.parse(String(raw.timestamp ?? "")) || 0,
+				});
+			}
+		}
+	}
+	return out;
+}
+
+export function findBranchSummaryAfterMark(entries: readonly SessionEntry[], mark: AgyTurnMark | undefined): string | undefined {
+	let startIdx = 0;
+	if (mark) {
+		let markIdx = -1;
+		for (let i = entries.length - 1; i >= 0; i--) {
+			const entry = entries[i]!;
+			const marks = agyEntryMarks([entry]);
+			const hit = marks.find(
+				(candidate) =>
+					candidate.acpSessionId === mark.acpSessionId &&
+					candidate.timestamp === mark.timestamp &&
+					candidate.messageId === mark.messageId,
+			);
+			if (hit) {
+				markIdx = i;
+				break;
+			}
+		}
+		if (markIdx < 0) return undefined;
+		startIdx = markIdx + 1;
+	} else {
+		// No prior Agy turn on this branch (e.g. `other -> /tree -> agy`): collect branch summaries
+		// after the latest compaction entry (or from the start of the branch).
+		for (let i = entries.length - 1; i >= 0; i--) {
+			if (entries[i]!.type === "compaction") {
+				startIdx = i + 1;
+				break;
+			}
+		}
+	}
 	const summaries: string[] = [];
-	for (let i = markIdx + 1; i < entries.length; i++) {
+	for (let i = startIdx; i < entries.length; i++) {
 		const entry = entries[i]!;
 		if (entry.type === "branch_summary" && typeof entry.summary === "string" && entry.summary.trim()) {
 			summaries.push(entry.summary.trim());
@@ -194,6 +276,7 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 
 	// The run's prompt options; handlers that run after this one still edit the same object.
 	let promptOptions: BuildSystemPromptOptions | undefined;
+	let commandPromptOptions: BuildSystemPromptOptions | undefined;
 
 	const activity = new ActivityWidget();
 	const planWidget = new PlanWidget();
@@ -305,7 +388,7 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 		},
 		getAvailableTools,
 		getSystemPromptAppend: () => {
-			const opts = promptOptions ?? (session as { getSystemPromptOptions?: () => BuildSystemPromptOptions } | undefined)?.getSystemPromptOptions?.();
+			const opts = promptOptions ?? commandPromptOptions;
 			return opts ? agyRoleInstructions(opts, config.systemPromptSections) : undefined;
 		},
 		getSessionView: (): SessionView | undefined => {
@@ -381,6 +464,16 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 		getProjectedMcpTools: () => selectMcpTools(getAvailableTools(), config.mcpTools).map((tool) => tool.name),
 		appendEntry: (customType, data) => pi.appendEntry(customType, data),
 		onUsageReport: (event) => pi.events.emit("agy-native:usage", event),
+		onCommandContext: (ctx) => {
+			const getter = (ctx as { getSystemPromptOptions?: () => BuildSystemPromptOptions }).getSystemPromptOptions;
+			if (typeof getter === "function") {
+				try {
+					commandPromptOptions = getter();
+				} catch {
+					// Best effort.
+				}
+			}
+		},
 	});
 
 	const run = (
@@ -582,7 +675,6 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 
 	let warnedCredits = false;
 	let warnedUntrustedCwd: string | undefined;
-	let inAgentRun = false;
 
 	const warnAgySafetyNotices = (ctx: ExtensionContext): void => {
 		if (!ctx.hasUI) return;
@@ -612,7 +704,7 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 	pi.on("session_start", (event, ctx) => {
 		session = ctx;
 		promptOptions = undefined;
-		inAgentRun = false;
+		commandPromptOptions = undefined;
 		activity.attach(ctx);
 		planWidget.attach(ctx);
 		const piSessionId = ctx.sessionManager.getSessionId();
@@ -643,7 +735,21 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 
 	pi.on("session_before_tree", (event, ctx) => {
 		if (!onAgy(ctx)) return undefined;
-		const branchToTarget = ctx.sessionManager.getBranch(event.preparation.targetId);
+		const targetEntry = ctx.sessionManager.getEntry(event.preparation.targetId);
+		const isUserNavTarget =
+			targetEntry !== undefined &&
+			((targetEntry.type === "message" && targetEntry.message.role === "user") || targetEntry.type === "custom_message");
+		const effectiveLeafId = isUserNavTarget ? (targetEntry.parentId ?? undefined) : event.preparation.targetId;
+		if (event.preparation.userWantsSummary && !config.sideRequestModel?.trim()) {
+			if (ctx.hasUI) {
+				ctx.ui.notify(
+					"Skipping /tree summary: sideRequestModel is not configured in agy-native.json (stateless summaries never run on Antigravity).",
+					"warning",
+				);
+			}
+		}
+		if (!effectiveLeafId) return undefined;
+		const branchToTarget = ctx.sessionManager.getBranch(effectiveLeafId);
 		const targetMark = latestMark(branchToTarget);
 		if (!targetMark) return undefined;
 		const allMarks = agyEntryMarks(ctx.sessionManager.getEntries());
@@ -661,7 +767,11 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 
 	pi.on("session_before_fork", (event, ctx) => {
 		if (!onAgy(ctx)) return undefined;
-		const branchToEntry = ctx.sessionManager.getBranch(event.entryId);
+		const position = (event as { position?: "before" | "at" }).position ?? "before";
+		const selected = ctx.sessionManager.getEntry(event.entryId);
+		const effectiveLeafId = position === "before" ? (selected?.parentId ?? undefined) : event.entryId;
+		if (!effectiveLeafId) return undefined;
+		const branchToEntry = ctx.sessionManager.getBranch(effectiveLeafId);
 		const targetMark = latestMark(branchToEntry);
 		if (!targetMark) return undefined;
 		const allMarks = agyEntryMarks(ctx.sessionManager.getEntries());
@@ -684,12 +794,22 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("model_select", (event, ctx) => {
-		syncTools(event.model.provider === AGY_PROVIDER_ID);
-		if (event.model.provider !== AGY_PROVIDER_ID) return;
+		const isAgy = event.model.provider === AGY_PROVIDER_ID;
+		syncTools(isAgy);
+		if (!isAgy) {
+			planWidget.clear();
+			return;
+		}
 		if (event.previousModel?.provider === AGY_PROVIDER_ID) return;
 		warnAgySafetyNotices(ctx);
 		const handoff = describeAgyHandoff(branchConversationMessages(ctx.sessionManager.getBranch()));
 		if (handoff) ctx.ui.notify(handoff.notice, "info");
+	});
+
+	// Never let Pi's cache warmer trigger side requests or bill sideRequestModel on agy-native.
+	pi.on("cache_warming_decision", (_event, ctx) => {
+		if (!onAgy(ctx)) return undefined;
+		return { action: "stop" };
 	});
 
 	// Agy keeps the full conversation, so it is not sent Pi's compaction or pre-mark branch summaries.
@@ -702,6 +822,12 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 
 	pi.on("session_before_compact", async (event, ctx) => {
 		if (!onAgy(ctx)) return undefined;
+		// Antigravity manages its own automatic checkpoints. Cancelling Pi's automatic threshold
+		// and non-retry overflow compactions prevents Pi from wiping its local transcript with a
+		// hollow placeholder on normal turns.
+		if (event.reason === "threshold" || (event.reason === "overflow" && !event.willRetry)) {
+			return { cancel: true };
+		}
 		// Fold files Antigravity edited/wrote into Pi's compaction details (Pi ignores preparation.fileOps
 		// when an extension supplies `compaction`, so return `details` explicitly).
 		const fileOps = collectAgyFileOps(event.branchEntries);
@@ -715,25 +841,10 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 		for (const mod of modifiedSet) readSet.delete(mod);
 		const details = { readFiles: [...readSet].sort(), modifiedFiles: [...modifiedSet].sort() };
 
-		let summary = COMPACTION_SUMMARY;
-		if (event.reason === "manual" && !inAgentRun) {
-			try {
-				const level = pi.getThinkingLevel();
-				const agySummary = await handle.compactSession({
-					customInstructions: event.customInstructions,
-					model: ctx.model,
-					reasoning: level === "off" ? undefined : level,
-					signal: event.signal,
-				});
-				if (event.signal.aborted) return { cancel: true };
-				if (agySummary) summary = agySummary;
-			} catch (error) {
-				if (event.signal.aborted) return { cancel: true };
-				const message = error instanceof Error ? error.message : String(error);
-				log?.(`ACP /compact failed: ${message}`);
-				ctx.ui.notify(`Antigravity /compact failed (${message}); compacted Pi transcript only.`, "warning");
-			}
-		}
+		// Never fire ACP `/compact` inside `session_before_compact`: programmatic `ctx.compact()`
+		// (e.g. from memory extensions) also emits `reason: "manual"`. Users compact Antigravity
+		// explicitly with `/agy compact` (or `/agy run /compact`).
+		const summary = event.reason === "overflow" && event.willRetry ? OVERFLOW_RECOVERY_SUMMARY : COMPACTION_SUMMARY;
 		return {
 			compaction: {
 				summary,
@@ -745,13 +856,15 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("before_agent_start", (event, ctx) => {
-		inAgentRun = true;
 		promptOptions = event.systemPromptOptions;
 		syncTools(onAgy(ctx));
 	});
 
 	pi.on("context_with_system", (_event, ctx) => {
-		if (onAgy(ctx)) handle.expectLiveRequest(ctx.signal);
+		// Arm live request for direct agy-native models and Pi 1.11 virtual models that may route to agy-native.
+		if (onAgy(ctx) || ctx.model?.api === "pi-virtual") {
+			handle.expectLiveRequest(ctx.signal);
+		}
 	});
 
 	pi.on("agent_end", () => {
@@ -759,7 +872,6 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("agent_settled", (event) => {
-		inAgentRun = false;
 		if (event.aborted) {
 			handle.abandonParkedTurn("Pi cancelled the turn.");
 			activity.cancel();
@@ -772,6 +884,7 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 	pi.on("session_shutdown", async () => {
 		session = undefined;
 		promptOptions = undefined;
+		commandPromptOptions = undefined;
 		readySessions.clear();
 		disposeFormatters();
 		activity.dispose();

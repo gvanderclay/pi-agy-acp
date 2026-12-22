@@ -23,16 +23,25 @@ const MODEL_CACHE_TTL_MS = 15 * 60_000;
 const AGY_INPUT_LIMITS = {
 	maxRequestBytes: 185_000,
 	images: {
-		resize: { maxWidth: 1568, maxHeight: 1568, maxBytes: 4 * 1024 * 1024 },
+		resize: { maxWidth: 2000, maxHeight: 2000, maxBytes: 4 * 1024 * 1024, jpegQuality: 80 },
 	},
 } as const;
 
 function defaultContextWindow(modelId: string): number {
 	const lowered = modelId.toLowerCase();
-	if (lowered.includes("claude")) return 200_000;
+	if (lowered.includes("claude")) {
+		// Claude 5.x models expose 1M context windows in Pi 1.11 / Antigravity.
+		return /claude-(?:opus|sonnet)-5/i.test(lowered) ? 1_000_000 : 200_000;
+	}
 	if (lowered.includes("gpt")) return 128_000;
 	// Antigravity docs list Gemini Neon/Carbon/Helium context windows up to 512K tokens.
 	return 512_000;
+}
+
+function defaultMaxTokens(modelId: string): number {
+	const lowered = modelId.toLowerCase();
+	if (/claude-(?:opus|sonnet)-5/i.test(lowered)) return 128_000;
+	return 65_536;
 }
 
 function buildThinkingLevelMap(supported: ReadonlySet<string>): ThinkingLevelMap | undefined {
@@ -95,7 +104,7 @@ function toPiModel(
 		inputLimits: AGY_INPUT_LIMITS,
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		contextWindow: contextWindow ?? defaultContextWindow(id),
-		maxTokens: 65_536,
+		maxTokens: defaultMaxTokens(id),
 	};
 }
 
@@ -171,8 +180,10 @@ export function createModelCatalog(
 	const withContextWindow = (model: Model<typeof AGY_API>): Model<typeof AGY_API> => ({
 		...model,
 		contextWindow: contextWindow ?? defaultContextWindow(model.id),
+		maxTokens: defaultMaxTokens(model.id),
 	});
 	let models = BASELINE_MODELS.map(withContextWindow);
+	let defaultModelId: string | undefined = BASELINE_MODELS[0]?.id;
 
 	const refreshModels = async (context: RefreshModelsContext): Promise<void> => {
 		const storedModels = (context.stored?.models ?? []).filter(
@@ -182,6 +193,7 @@ export function createModelCatalog(
 			await context.publish({
 				update: () => {
 					models = storedModels.map(withContextWindow);
+					if (!models.some((m) => m.id === defaultModelId)) defaultModelId = models[0]?.id;
 				},
 			});
 		}
@@ -204,12 +216,18 @@ export function createModelCatalog(
 			return;
 		}
 		try {
-			const discovered = modelsFromSessionConfig(await probe(context.signal), contextWindow);
+			const probedConfig = await probe(context.signal);
+			const discovered = modelsFromSessionConfig(probedConfig, contextWindow);
+			const recommended = probedConfig.model?.currentValue;
 			if (discovered.length > 0) {
 				await context.publish({
 					persist: { models: discovered, checkedAt: Date.now() },
 					update: () => {
 						models = discovered;
+						defaultModelId =
+							recommended && discovered.some((m) => m.id === recommended)
+								? recommended
+								: discovered[0]?.id;
 					},
 				});
 			}
@@ -220,7 +238,7 @@ export function createModelCatalog(
 		}
 	};
 
-	return { getModels: () => models, refreshModels };
+	return { getModels: () => models, getDefaultModelId: () => defaultModelId, refreshModels };
 }
 
 /**
@@ -237,6 +255,7 @@ export function normalizeTurnUsage(
 	raw: AcpUsage | undefined,
 	latestUsageUpdate: { used: number; size: number } | null,
 	_stepCount?: number,
+	options?: { capToContextWindow?: boolean },
 ): Usage {
 	if (!raw) return zeroUsage();
 
@@ -244,16 +263,32 @@ export function normalizeTurnUsage(
 	let cacheRead = Math.max(0, raw.cachedReadTokens);
 	let cacheWrite = Math.max(0, raw.cachedWriteTokens);
 	const output = Math.max(0, raw.outputTokens);
-	const reasoning = raw.thoughtTokens > 0 ? Math.min(raw.thoughtTokens, output || raw.thoughtTokens) : undefined;
+	// Pi 1.11 requires Usage.reasoning <= Usage.output; omit when output is 0.
+	const reasoning = raw.thoughtTokens > 0 && output > 0 ? Math.min(raw.thoughtTokens, output) : undefined;
 
 	if (latestUsageUpdate && latestUsageUpdate.used > 0) {
 		const rawPromptTotal = input + cacheRead + cacheWrite;
-		const targetContext = Math.max(0, latestUsageUpdate.used - output);
-		if (rawPromptTotal > targetContext * 1.2 && rawPromptTotal > 0) {
+		// When usage_update reported pre-generation occupancy (used <= output on a short prompt
+		// with a long reply), keep latestUsageUpdate.used as the prompt target instead of 0.
+		const targetContext = latestUsageUpdate.used > output ? latestUsageUpdate.used - output : latestUsageUpdate.used;
+		if (targetContext > 0 && rawPromptTotal > targetContext) {
 			const ratio = targetContext / rawPromptTotal;
 			input = Math.round(input * ratio);
 			cacheRead = Math.round(cacheRead * ratio);
 			cacheWrite = Math.round(cacheWrite * ratio);
+		}
+	}
+
+	// On completed turns (`stopReason === "stop"`), Pi's Case-2 `isContextOverflow` checks
+	// `usage.input + usage.cacheRead > model.contextWindow` and triggers spurious auto-compactions
+	// if Agy's multi-step cumulative usage or larger server window exceeds Pi's configured contextWindow.
+	if (options?.capToContextWindow && model.contextWindow > 0) {
+		const promptOccupancy = input + cacheRead;
+		if (promptOccupancy > model.contextWindow) {
+			const ratio = model.contextWindow / promptOccupancy;
+			input = Math.floor(input * ratio);
+			cacheRead = Math.floor(cacheRead * ratio);
+			cacheWrite = Math.floor(cacheWrite * ratio);
 		}
 	}
 

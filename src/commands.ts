@@ -44,6 +44,8 @@ export interface AgyCommandHandle {
 	getCachedAvailableCommands?(): readonly AcpAvailableCommand[];
 	runAgyCommand?(commandText: string, signal?: AbortSignal): Promise<{ text: string; sessionId: string }>;
 	askBtw?(question: string, signal?: AbortSignal): Promise<{ text: string; sourceSessionId: string }>;
+	compactSession?(options?: { signal?: AbortSignal }): Promise<string | undefined>;
+	reconcileBoundSession?(): void;
 	logout?(signal?: AbortSignal): Promise<void>;
 	probeMcpServers(): Promise<{ configured: boolean; tools: string[]; ok: boolean; detail?: string }>;
 	isTurnActive(): boolean;
@@ -70,6 +72,7 @@ export interface AgyCommandDeps {
 	getProjectedMcpTools: () => string[];
 	appendEntry: (customType: string, data?: unknown) => void;
 	onUsageReport?: (event: AgyUsageEvent) => void;
+	onCommandContext?: (ctx: ExtensionCommandContext) => void;
 	isDebugEnabled?: () => boolean;
 }
 
@@ -657,6 +660,7 @@ async function runSessions(ctx: ExtensionCommandContext, deps: AgyCommandDeps): 
 				},
 			});
 			if (created.cancelled) {
+				deps.handle.reconcileBoundSession?.();
 				notify(ctx, "Session load was cancelled.", "warning");
 			}
 			return;
@@ -782,6 +786,31 @@ async function runLogout(ctx: ExtensionCommandContext, deps: AgyCommandDeps): Pr
 	}
 }
 
+async function runCompact(ctx: ExtensionCommandContext, deps: AgyCommandDeps): Promise<void> {
+	if (!canMutate(ctx, deps)) {
+		notify(ctx, "Cannot compact Antigravity while a turn is active or messages are pending.", "error");
+		return;
+	}
+	if (!deps.handle.compactSession) {
+		notify(ctx, "Antigravity compaction is unavailable.", "error");
+		return;
+	}
+	try {
+		const summary = await deps.handle.compactSession({ signal: ctx.signal });
+		if (ctx.signal?.aborted) {
+			notify(ctx, "Antigravity compaction was cancelled.", "warning");
+			return;
+		}
+		if (!summary) {
+			notify(ctx, "Nothing to compact (no active Antigravity tip session or server did not advertise /compact).", "warning");
+			return;
+		}
+		notify(ctx, `Antigravity session compacted:\n${summary}`);
+	} catch (error) {
+		notify(ctx, `Antigravity compaction failed: ${errorText(error)}`, "error");
+	}
+}
+
 function runLogin(ctx: ExtensionCommandContext, deps: AgyCommandDeps): void {
 	const binary = deps.resolveBinary();
 	notify(
@@ -798,6 +827,7 @@ const AGY_SUBCOMMANDS = [
 	{ name: "sessions", description: "List and load Agy sessions for this cwd (with visual replay)" },
 	{ name: "commands", description: "List native Antigravity slash commands advertised via ACP" },
 	{ name: "run", description: "Run an advertised native Antigravity slash command (/agy run /<cmd>)" },
+	{ name: "compact", description: "Explicitly compact Antigravity's own conversation checkpoint via ACP /compact" },
 	{ name: "btw", description: "Ask a side question in a throwaway session/fork without altering history" },
 	{ name: "credits", description: "Inspect useG1Credits setting for Pi's Antigravity profile" },
 	{ name: "restart", description: "Dispose the warm Antigravity worker so the next turn starts fresh" },
@@ -815,6 +845,7 @@ const COMMAND_HELP = [
 	"  sessions                       List Agy sessions for this cwd; load one interactively into an empty Pi branch",
 	"  commands                       List native Antigravity slash commands advertised over ACP",
 	"  run /<cmd> [args]              Execute an advertised Antigravity slash command on the active session",
+	"  compact                        Explicitly compact Antigravity's conversation checkpoint via ACP /compact",
 	"  btw <question>                 Ask a side question in a throwaway session/fork without touching main history",
 	"  credits                        Check whether useG1Credits is enabled for Pi's Antigravity profile",
 	"  restart                        Dispose the warm Antigravity worker so the next turn starts fresh",
@@ -878,6 +909,7 @@ export async function handleAgyCommand(
 	ctx: ExtensionCommandContext,
 	deps: AgyCommandDeps,
 ): Promise<void> {
+	deps.onCommandContext?.(ctx);
 	const { subcommand, rest } = parseAgyCommand(args);
 	switch (subcommand) {
 		case "":
@@ -904,6 +936,9 @@ export async function handleAgyCommand(
 			return;
 		case "run":
 			await runAgySlashCommand(ctx, deps, rest);
+			return;
+		case "compact":
+			await runCompact(ctx, deps);
 			return;
 		case "btw":
 			await runBtw(ctx, deps, rest);

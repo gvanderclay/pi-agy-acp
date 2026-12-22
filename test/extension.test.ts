@@ -377,7 +377,7 @@ process.stdin.on("data", (chunk) => {
 	assert.ok(!openActive.includes("deferred_a"), openActive.join(","));
 });
 
-test("session_info_update names unnamed Pi sessions and manual /compact forwards to ACP /compact", async (t) => {
+test("session_info_update names unnamed Pi sessions; Pi /compact stays local while /agy compact forwards to ACP /compact", async (t) => {
 	const dir = mkdtempSync(join(tmpdir(), "pi-agy-ux-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const agentDir = join(dir, "agent");
@@ -457,6 +457,7 @@ export default function (pi) {
 			"--model", "agy-native/gemini-4-neon",
 			"remember token 99 " + "y".repeat(400),
 			"/test-compact",
+			"/agy compact",
 		],
 		{
 			cwd: dir,
@@ -472,6 +473,8 @@ export default function (pi) {
 	const prompts = JSON.parse(readFileSync(promptsOut, "utf8")) as string[];
 	assert.equal(report.autoName, "Agy Auto Title");
 	assert.equal(report.afterCompactName, "Agy Auto Title");
-	assert.match(report.sawCompaction ?? "", /Agy compacted: \/compact$/);
+	// Programmatic/Pi ctx.compact() must stay local so memory extensions never silently reset Agy's cache.
+	assert.match(report.sawCompaction ?? "", /use \/agy compact to compact Antigravity explicitly/i);
+	// Explicit `/agy compact` forwards bare `/compact` to ACP.
 	assert.equal(prompts.at(-1), "/compact");
 });

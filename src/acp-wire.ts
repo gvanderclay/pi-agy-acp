@@ -217,9 +217,9 @@ export interface AcpPlanEntry {
 }
 
 export type AcpSessionUpdate =
-	| { type: "agent_message_chunk"; text: string; messageId?: string }
-	| { type: "agent_thought_chunk"; text: string; messageId?: string }
-	| { type: "user_message_chunk"; text: string; messageId?: string }
+	| { type: "agent_message_chunk"; text: string; messageId?: string; timestamp?: number }
+	| { type: "agent_thought_chunk"; text: string; messageId?: string; timestamp?: number }
+	| { type: "user_message_chunk"; text: string; messageId?: string; timestamp?: number }
 	| { type: "usage_update"; used: number; size: number; turnUsage?: AcpUsage }
 	| {
 			type: "tool_call" | "tool_call_update";
@@ -268,6 +268,24 @@ function contentBlockText(block: unknown): string {
 	return isRecord(block) && block.type === "text" ? (optionalString(block.text) ?? "") : "";
 }
 
+function extractMetaTimestamp(record: Record<string, unknown>, parent?: Record<string, unknown>): number | undefined {
+	for (const holder of [record, parent]) {
+		if (!holder) continue;
+		const meta = isRecord(holder._meta) ? holder._meta : undefined;
+		const agy = isRecord(meta?.antigravity) ? meta.antigravity : undefined;
+		for (const candidate of [meta?.timestamp, agy?.timestamp, holder.timestamp]) {
+			if (typeof candidate === "number" && Number.isFinite(candidate) && candidate > 0) {
+				return candidate < 1e12 ? Math.round(candidate * 1000) : Math.round(candidate);
+			}
+			if (typeof candidate === "string" && candidate.trim()) {
+				const parsed = Date.parse(candidate);
+				if (Number.isFinite(parsed) && parsed > 0) return parsed;
+			}
+		}
+	}
+	return undefined;
+}
+
 export function parseSessionUpdate(params: unknown): AcpSessionUpdate | null {
 	const update = updateOf(params);
 	const parent = isRecord(params) ? params : undefined;
@@ -276,10 +294,12 @@ export function parseSessionUpdate(params: unknown): AcpSessionUpdate | null {
 		case "agent_thought_chunk":
 		case "user_message_chunk": {
 			const messageId = extractMessageId(update, parent);
+			const timestamp = extractMetaTimestamp(update, parent);
 			return {
 				type: update.sessionUpdate,
 				text: contentBlockText(update.content),
 				...(messageId ? { messageId } : {}),
+				...(timestamp !== undefined ? { timestamp } : {}),
 			};
 		}
 		case "usage_update": {

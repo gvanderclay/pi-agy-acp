@@ -157,6 +157,8 @@ export interface SessionManagerOptions {
 	/** Agy's config and conversation folder for the `agy acp` Pi starts, kept apart from `~/.gemini`. */
 	geminiDir: string;
 	agyMode?: AgyMode;
+	/** Additional workspace directories passed on session open/resume/fork/load when supported. */
+	additionalDirs?: readonly string[];
 	/** Minutes before releasing the idle worker; defaults to 30, 0 disables. */
 	idleReleaseMinutes?: number;
 	idleReleaseMs?: number;
@@ -261,23 +263,55 @@ export class SessionManager {
 		return this.internalCommandSessions.has(sessionId);
 	}
 
-	private async withInternalCommand<T>(sessionId: string, run: () => Promise<T>): Promise<T> {
-		this.internalCommandSessions.add(sessionId);
-		const promise = run();
-		this.internalCommandInFlight = promise.then(
-			() => undefined,
-			() => undefined,
-		);
-		try {
-			return await promise;
-		} finally {
-			this.internalCommandSessions.delete(sessionId);
-			if (this.internalCommandInFlight !== null) {
-				const current = this.internalCommandInFlight;
-				void current.then(() => {
-					if (this.internalCommandInFlight === current) this.internalCommandInFlight = null;
-				});
+	private async awaitInternalCommands(signal?: AbortSignal): Promise<void> {
+		while (this.internalCommandInFlight) {
+			if (signal?.aborted) throw new Error("Request was aborted");
+			const current = this.internalCommandInFlight;
+			if (!signal) {
+				await current;
+				continue;
 			}
+			await new Promise<void>((resolvePromise, rejectPromise) => {
+				const onAbort = () => rejectPromise(new Error("Request was aborted"));
+				signal.addEventListener("abort", onAbort, { once: true });
+				current.then(
+					() => {
+						signal.removeEventListener("abort", onAbort);
+						resolvePromise();
+					},
+					() => {
+						signal.removeEventListener("abort", onAbort);
+						resolvePromise();
+					},
+				);
+			});
+		}
+	}
+
+	private async withInternalCommand<T>(
+		sessionId: string,
+		run: () => Promise<T>,
+		signal?: AbortSignal,
+	): Promise<T> {
+		const previous = this.internalCommandInFlight ?? Promise.resolve();
+		let releaseLock!: () => void;
+		const myLock = new Promise<void>((resolvePromise) => {
+			releaseLock = resolvePromise;
+		});
+		const tail = previous.then(() => myLock);
+		this.internalCommandInFlight = tail;
+		try {
+			await previous;
+			if (signal?.aborted) throw new Error("Request was aborted");
+			this.internalCommandSessions.add(sessionId);
+			try {
+				return await run();
+			} finally {
+				this.internalCommandSessions.delete(sessionId);
+			}
+		} finally {
+			releaseLock();
+			if (this.internalCommandInFlight === tail) this.internalCommandInFlight = null;
 		}
 	}
 
@@ -427,16 +461,20 @@ export class SessionManager {
 				throw new Error(`Antigravity did not advertise '/${name}'. Available: ${advertised}.`);
 			}
 			const chunks: string[] = [];
-			await this.withInternalCommand(sessionId, async () => {
-				transport.setUpdateListener(sessionId, (update) => {
-					if (update.type === "agent_message_chunk") chunks.push(update.text);
-				});
-				try {
-					await transport.prompt({ sessionId, prompt: [{ type: "text", text: normalized }], signal: options.signal });
-				} finally {
-					transport.setUpdateListener(sessionId, undefined);
-				}
-			});
+			await this.withInternalCommand(
+				sessionId,
+				async () => {
+					transport.setUpdateListener(sessionId, (update) => {
+						if (update.type === "agent_message_chunk") chunks.push(update.text);
+					});
+					try {
+						await transport.prompt({ sessionId, prompt: [{ type: "text", text: normalized }], signal: options.signal });
+					} finally {
+						transport.setUpdateListener(sessionId, undefined);
+					}
+				},
+				options.signal,
+			);
 			return { text: chunks.join("").trim(), sessionId };
 		} finally {
 			this.scheduleIdleRelease();
@@ -459,6 +497,9 @@ export class SessionManager {
 		}
 		const atTip = !mark || !view || view.latestTimestamp(mark.acpSessionId) === mark.timestamp;
 		const forkMessageId = !atTip && mark?.messageId ? mark.messageId : undefined;
+		if (!atTip && !forkMessageId) {
+			throw new Error("Cannot run /agy btw mid-branch without a messageId anchor (would leak later turns from the session tip).");
+		}
 		this.clearIdleTimer();
 		const temporary: { sessionId?: string } = {};
 		this.temporarySessions.add(temporary);
@@ -468,10 +509,14 @@ export class SessionManager {
 			if (info.supportsFork === false || !transport.forkSession) {
 				throw new Error("agy acp does not support session/fork.");
 			}
+			if (forkMessageId && !supportsMidBranchForkVersion(info.name, info.version)) {
+				throw new Error(`agy ${info.version} does not support mid-branch session/fork for /agy btw.`);
+			}
 			const { sessionId: forkId } = await transport.forkSession({
 				sessionId: sourceSessionId,
 				cwd: this.cwd,
 				mcpServers: [],
+				additionalDirectories: this.options.additionalDirs,
 				...(forkMessageId ? { messageId: forkMessageId } : {}),
 				signal,
 			});
@@ -550,7 +595,35 @@ export class SessionManager {
 	): Promise<readonly AcpAvailableCommand[] | undefined> {
 		if (!transport.availableCommands) return undefined;
 		const immediate = transport.availableCommands(sessionId);
-		if (immediate !== undefined || waitMs <= 0) return immediate;
+		if (immediate !== undefined || waitMs <= 0 || signal?.aborted) return immediate;
+		// Prefer additive observers so calling `/agy commands` mid-turn never clobbers the active turn's listener.
+		if (transport.observeSessionUpdates) {
+			return await new Promise<readonly AcpAvailableCommand[] | undefined>((resolvePromise) => {
+				let settled = false;
+				let disposeObserver: (() => void) | undefined;
+				const finish = (value: readonly AcpAvailableCommand[] | undefined) => {
+					if (settled) return;
+					settled = true;
+					clearTimeout(timer);
+					signal?.removeEventListener("abort", onAbort);
+					disposeObserver?.();
+					resolvePromise(value);
+				};
+				const onAbort = () => finish(undefined);
+				const timer = setTimeout(() => finish(transport.availableCommands?.(sessionId)), waitMs);
+				timer.unref();
+				signal?.addEventListener("abort", onAbort, { once: true });
+				disposeObserver = transport.observeSessionUpdates!((sid, update) => {
+					if (sid === sessionId && update?.type === "available_commands_update") finish(update.commands);
+				});
+				const afterRegister = transport.availableCommands?.(sessionId);
+				if (afterRegister !== undefined) finish(afterRegister);
+			});
+		}
+		// Never overwrite setUpdateListener on a bound session while a turn or internal command is running.
+		if (this.boundSession?.acpSessionId === sessionId && (this.options.isBusy?.() || this.internalCommandSessions.has(sessionId))) {
+			return transport.availableCommands?.(sessionId);
+		}
 		return await new Promise<readonly AcpAvailableCommand[] | undefined>((resolvePromise) => {
 			let settled = false;
 			const finish = (value: readonly AcpAvailableCommand[] | undefined) => {
@@ -582,16 +655,20 @@ export class SessionManager {
 		const commands = await this.waitForAvailableCommands(transport, sessionId, 0, signal);
 		if (!commands?.some((command) => command.name === "usage")) return undefined;
 		const chunks: string[] = [];
-		await this.withInternalCommand(sessionId, async () => {
-			transport.setUpdateListener(sessionId, (update) => {
-				if (update.type === "agent_message_chunk") chunks.push(update.text);
-			});
-			try {
-				await transport.prompt({ sessionId, prompt: [{ type: "text", text: "/usage" }], signal });
-			} finally {
-				transport.setUpdateListener(sessionId, undefined);
-			}
-		});
+		await this.withInternalCommand(
+			sessionId,
+			async () => {
+				transport.setUpdateListener(sessionId, (update) => {
+					if (update.type === "agent_message_chunk") chunks.push(update.text);
+				});
+				try {
+					await transport.prompt({ sessionId, prompt: [{ type: "text", text: "/usage" }], signal });
+				} finally {
+					transport.setUpdateListener(sessionId, undefined);
+				}
+			},
+			signal,
+		);
 		const text = chunks.join("").trim();
 		return text ? { text, sessionId } : undefined;
 	}
@@ -608,16 +685,20 @@ export class SessionManager {
 			if (commands) this.noteAvailableCommands(commands);
 			if (!commands?.some((command) => command.name === "usage")) return undefined;
 			const chunks: string[] = [];
-			await this.withInternalCommand(sessionId, async () => {
-				transport.setUpdateListener(sessionId, (update) => {
-					if (update.type === "agent_message_chunk") chunks.push(update.text);
-				});
-				try {
-					await transport.prompt({ sessionId, prompt: [{ type: "text", text: "/usage" }], signal });
-				} finally {
-					transport.setUpdateListener(sessionId, undefined);
-				}
-			});
+			await this.withInternalCommand(
+				sessionId,
+				async () => {
+					transport.setUpdateListener(sessionId, (update) => {
+						if (update.type === "agent_message_chunk") chunks.push(update.text);
+					});
+					try {
+						await transport.prompt({ sessionId, prompt: [{ type: "text", text: "/usage" }], signal });
+					} finally {
+						transport.setUpdateListener(sessionId, undefined);
+					}
+				},
+				signal,
+			);
 			const text = chunks.join("").trim();
 			return text || undefined;
 		};
@@ -724,23 +805,27 @@ export class SessionManager {
 			const warningFilter = new WarningLineFilter();
 			let filterError: string | undefined;
 			let promptResult: AcpPromptResult | undefined;
-			await this.withInternalCommand(targetSessionId, async () => {
-				transport.setUpdateListener(targetSessionId, (update) => {
-					if (update.type === "agent_message_chunk") {
-						const err = warningFilter.push("text", update.text, (_kind, value) => chunks.push(value));
-						if (err) filterError ??= err;
-					}
-				});
-				try {
-					promptResult = await transport.prompt({
-						sessionId: targetSessionId,
-						prompt: [{ type: "text", text }],
-						signal: options.signal,
+			await this.withInternalCommand(
+				targetSessionId,
+				async () => {
+					transport.setUpdateListener(targetSessionId, (update) => {
+						if (update.type === "agent_message_chunk") {
+							const err = warningFilter.push("text", update.text, (_kind, value) => chunks.push(value));
+							if (err) filterError ??= err;
+						}
 					});
-				} finally {
-					transport.setUpdateListener(targetSessionId, undefined);
-				}
-			});
+					try {
+						promptResult = await transport.prompt({
+							sessionId: targetSessionId,
+							prompt: [{ type: "text", text }],
+							signal: options.signal,
+						});
+					} finally {
+						transport.setUpdateListener(targetSessionId, undefined);
+					}
+				},
+				options.signal,
+			);
 			const resolvedResult = promptResult as AcpPromptResult | undefined;
 			if (!resolvedResult || resolvedResult.stopReason === "cancelled" || resolvedResult.stopReason === "refusal" || options.signal?.aborted) {
 				return undefined;
@@ -918,14 +1003,18 @@ export class SessionManager {
 		view: SessionView | null = this.options.getSessionView?.() ?? null,
 	): Promise<SessionAcquisition> {
 		this.clearIdleTimer();
-		if (this.internalCommandInFlight) await this.internalCommandInFlight;
+		const signal = streamOptions?.signal;
+		await this.awaitInternalCommands(signal);
 		try {
 			const transport = await this.getTransport();
 			const mcpServers = await ensureMcpServers();
-			const signal = streamOptions?.signal;
 			const systemPromptAppend = this.options.getSystemPromptAppend?.();
 			const result = await this.openSession(transport, view ?? viewFromMessages(messages), {
-				cwd: this.cwd, systemPromptAppend, mcpServers, signal,
+				cwd: this.cwd,
+				systemPromptAppend,
+				mcpServers,
+				...(this.options.additionalDirs?.length ? { additionalDirectories: this.options.additionalDirs } : {}),
+				signal,
 			});
 			const { sessionId } = result;
 			const alreadyBound = this.boundSession !== undefined;
