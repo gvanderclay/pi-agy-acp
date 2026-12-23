@@ -24,7 +24,8 @@ const HOOK_HTTP_TIMEOUT_MS = Math.max(30_000, (HOOK_TIMEOUT_SECONDS - 15) * 1000
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const LOOPBACK_HOST = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i;
 
-export const HOOK_SCRIPT = `// Installed by pi-agy-acp. Posts Agy's PreToolUse/PostToolUse input to the Pi session
+function hookScript(strict: boolean): string {
+	return `// Installed by pi-agy-acp. Posts Agy's PreToolUse/PostToolUse input to the Pi session
 // that started this agy acp process, and prints Pi's decision.
 import { request } from "node:http";
 
@@ -46,7 +47,7 @@ try {
 } catch {}
 
 if (!url) {
-	print(isPostToolUse ? {} : { decision: "allow" });
+	print(isPostToolUse ? {} : ${strict ? '{ decision: "deny", reason: "Missing permission gate." }' : '{ decision: "allow" }'});
 } else {
 	try {
 		const body = await new Promise((resolve, reject) => {
@@ -67,7 +68,7 @@ if (!url) {
 			print({});
 		} else {
 			const answer = JSON.parse(body);
-			if (typeof answer?.decision !== "string") throw new Error("gate answer has no decision");
+			if (${strict ? 'answer?.decision !== "deny" && answer?.decision !== "auto_approve"' : 'typeof answer?.decision !== "string"'}) throw new Error("gate answer has no decision");
 			print(answer);
 		}
 	} catch (error) {
@@ -75,6 +76,9 @@ if (!url) {
 	}
 }
 `;
+}
+
+export const HOOK_SCRIPT = hookScript(false);
 
 export interface HookToolCall {
 	toolName: string;
@@ -281,6 +285,8 @@ export interface HookInstallOptions {
 	hooksPath: string;
 	scriptPath: string;
 	nodePath?: string;
+	/** An isolated host profile: no other hooks or fallback to native permissions. */
+	managed?: boolean;
 	/** Register `PostToolUse` to capture native subagent tool outputs (default false to avoid per-tool spawns). */
 	installPostToolUse?: boolean;
 }
@@ -329,7 +335,8 @@ export function installHook(options: HookInstallOptions): void {
 	} catch {
 		currentScript = undefined;
 	}
-	if (currentScript !== HOOK_SCRIPT) writeFileAtomic(options.scriptPath, HOOK_SCRIPT, 0o600);
+	const script = options.managed ? hookScript(true) : HOOK_SCRIPT;
+	if (currentScript !== script) writeFileAtomic(options.scriptPath, script, 0o600);
 
 	let raw: string | undefined;
 	try {
@@ -339,7 +346,12 @@ export function installHook(options: HookInstallOptions): void {
 	}
 	const config: unknown = raw === undefined || raw.trim() === "" ? {} : JSON.parse(raw);
 	if (!isRecord(config)) throw new Error(`${hooksPath} does not hold a JSON object`);
-	const command = hookCommand(options.nodePath ?? resolveStableNodePath(), options.scriptPath);
+	if (options.managed && Object.keys(config).some((key) => key !== HOOK_ENTRY_NAME)) {
+		throw new Error("The managed Antigravity profile cannot contain additional hooks.");
+	}
+	const run = hookCommand(options.nodePath ?? resolveStableNodePath(), options.scriptPath);
+	// Agy can fail open on command errors. Return an explicit denial even if Node won't start.
+	const command = options.managed ? `${run} || printf '%s' '{"decision":"deny","reason":"Permission gate failed."}'` : run;
 	const entry: Record<string, unknown> = {
 		PreToolUse: [{
 			matcher: "*",

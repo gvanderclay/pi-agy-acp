@@ -7,6 +7,7 @@ import { test, type TestContext } from "node:test";
 import { promisify } from "node:util";
 
 const root = resolve(import.meta.dirname, "..");
+const piCli = process.env.PI_AGY_TEST_CLI ?? join(root, "node_modules/.bin/pi");
 
 test("a session on another model is never sent the Agy approval tools, even when its tool list names them", async (t) => {
 	const dir = mkdtempSync(join(tmpdir(), "pi-agy-extension-"));
@@ -14,7 +15,7 @@ test("a session on another model is never sent the Agy approval tools, even when
 	const out = join(dir, "tools.jsonl");
 	const approvalTools = ["agy_command", "agy_edit", "agy_write", "agy_search_web", "agy_invoke_subagent", "agy_send_message", "agy_manage_task", "agy_tool"];
 	const run = promisify(execFile)(
-		join(root, "node_modules/.bin/pi"),
+		piCli,
 		[
 			"-p", "--no-session", "--no-extensions", "--no-skills", "--no-context-files",
 			"-e", join(root, "src/index.ts"),
@@ -182,7 +183,7 @@ export default function (pi) {
 		writeFileSync(${JSON.stringify(out)}, JSON.stringify({ reply, received }));
 	});
 }`);
-	const run = promisify(execFile)(join(root, "node_modules/.bin/pi"), [
+	const run = promisify(execFile)(piCli, [
 		"-p", "--no-session", "--no-extensions", "--no-skills", "--no-context-files",
 		"-e", join(root, "src/index.ts"), "-e", join(root, "test/fixtures/fake-model.ts"),
 		"-e", probe, "--model", "fake/model", "hello",
@@ -259,7 +260,7 @@ async function checkHeadlessGate(t: TestContext, readiness: string) {
 	const mcpOut = join(dir, "mcp-out.json");
 
 	const run = promisify(execFile)(
-		join(root, "node_modules/.bin/pi"),
+		piCli,
 		[
 			"-p", "--no-session", "--no-extensions", "--no-skills", "--no-context-files",
 			"-e", deferredExt,
@@ -352,7 +353,7 @@ process.stdin.on("data", (chunk) => {
 
 	// 1) --tools read,agy_command excludes deferred_a and deferred_b entirely.
 	const runRestricted = promisify(execFile)(
-		join(root, "node_modules/.bin/pi"),
+		piCli,
 		["-p", "--no-session", "--no-extensions", "--no-skills", "--no-context-files", "-e", join(root, "src/index.ts"), "-e", extPath, "--model", "agy-native/gemini-4-neon", "--tools", "read,agy_command", "hi"],
 		{ cwd: dir, env: { PATH: process.env.PATH, HOME: dir, PI_CODING_AGENT_DIR: agentDir, PI_AGY_ACP_BIN: fakeAgy, PI_OFFLINE: "1" } },
 	);
@@ -366,7 +367,7 @@ process.stdin.on("data", (chunk) => {
 
 	// 2) Without --tools, deferred_b is activated once, while deferred_a (deactivated in session_start) is NOT re-activated by before_agent_start.
 	const runOpen = promisify(execFile)(
-		join(root, "node_modules/.bin/pi"),
+		piCli,
 		["-p", "--no-session", "--no-extensions", "--no-skills", "--no-context-files", "-e", join(root, "src/index.ts"), "-e", extPath, "--model", "agy-native/gemini-4-neon", "hi"],
 		{ cwd: dir, env: { PATH: process.env.PATH, HOME: dir, PI_CODING_AGENT_DIR: agentDir, PI_AGY_ACP_BIN: fakeAgy, PI_OFFLINE: "1" } },
 	);
@@ -450,7 +451,7 @@ export default function (pi) {
 	writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ compaction: { keepRecentTokens: 1, reserveTokens: 100 } }));
 
 	const run = promisify(execFile)(
-		join(root, "node_modules/.bin/pi"),
+		piCli,
 		[
 			"-p", "--no-extensions", "--no-skills", "--no-context-files",
 			"-e", join(root, "src/index.ts"), "-e", probeExt,

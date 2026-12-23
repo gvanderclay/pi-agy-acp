@@ -3,7 +3,8 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { AgyAcpClient } from "../src/acp-client.ts";
+import { setImmediate as nextTurn } from "node:timers/promises";
+import { AcpRpcError, AgyAcpClient, type AcpProcess, type AcpProcessOptions } from "../src/acp-client.ts";
 import type { AcpElicitationRequest } from "../src/acp-wire.ts";
 
 // Answers like agy 1.5.18 with no sign-in for its --gemini-dir: initialize succeeds and
@@ -349,6 +350,185 @@ type LoggedMessage = {
 	result?: unknown;
 	error?: { code: number; message: string };
 };
+
+// A host pipe, not a local executable. Holds prompts open until the test sends a reply or exits.
+const HOST_BINARY = "/machine only/bin/agy";
+function hostPipe() {
+	const exit = Promise.withResolvers<number>();
+	const starts: AcpProcessOptions[] = [];
+	const writes: LoggedMessage[] = [];
+	const output = (message: LoggedMessage, newline = true) => {
+		const text = JSON.stringify({ jsonrpc: "2.0", ...message });
+		starts[0]!.onStdout(new TextEncoder().encode(text + (newline ? "\n" : "")));
+	};
+	let closes = 0;
+	const proc: AcpProcess = {
+		exited: exit.promise,
+		write(frame) {
+			const message = JSON.parse(String(frame)) as LoggedMessage;
+			writes.push(message);
+			if (message.method === "initialize") output({ id: message.id, result: { protocolVersion: 1 } });
+			if (message.method === "session/new") output({ id: message.id, result: { sessionId: "s" } });
+		},
+		close() {
+			closes++;
+			exit.reject(new Error("closed"));
+		},
+	};
+	const startProcess = async (options: AcpProcessOptions) => {
+		starts.push(options);
+		return proc;
+	};
+	return { startProcess, starts, writes, output, exit, proc, get closes() { return closes; } };
+}
+
+test("host launch uses only the approved executable, shared flags and explicit env; streams frames and cancels", async (t) => {
+	const host = hostPipe();
+	const client = new AgyAcpClient({
+		binaryPath: HOST_BINARY,
+		startProcess: host.startProcess,
+		env: { NO_PROXY: "internal" },
+		geminiDir: "/owner/profile",
+		sandbox: true,
+		logFile: "/owner/agy.log",
+		additionalDirs: [" /work/docs ", "", "/work/data"],
+		onPermissionRequest: async () => "deny",
+	});
+	t.after(() => client.dispose());
+	const { sessionId } = await client.createSession({ cwd: "/work" });
+	assert.equal(host.starts.length, 1);
+	const start = host.starts[0]!;
+	assert.deepEqual(start.argv, [
+		HOST_BINARY, "acp", "--process-per-session", "--gemini-dir", "/owner/profile",
+		"--sandbox", "--log-file", "/owner/agy.log", "--add-dir", "/work/docs", "--add-dir", "/work/data",
+	]);
+	assert.deepEqual(start.env, { NO_PROXY: "internal" });
+	assert.equal(client.isConnected(), true);
+	const chunks: string[] = [];
+	client.setUpdateListener(sessionId, (update) => {
+		if (update.type === "agent_message_chunk") chunks.push(update.text);
+	});
+	const controller = new AbortController();
+	const prompt = client.prompt({ sessionId, prompt: [], signal: controller.signal });
+	await nextTurn();
+	const request = host.writes.at(-1)!;
+	assert.equal(request.method, "session/prompt");
+	const update = { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "🌊" } };
+	const line = JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update } });
+	const bytes = new TextEncoder().encode(`bad\nOpening in existing browser session.${line}\r\n${line}\n`);
+	const split = bytes.indexOf(0xf0) + 1;
+	start.onStdout(bytes.subarray(0, split));
+	start.onStdout(bytes.subarray(split));
+	assert.deepEqual(chunks, ["🌊", "🌊"]);
+	host.output({ id: 99, method: "session/request_permission", params: {
+		sessionId, options: [{ kind: "reject_always", optionId: "deny" }],
+	} });
+	await nextTurn();
+	assert.deepEqual(host.writes.at(-1)?.result, { outcome: { outcome: "selected", optionId: "deny" } });
+	controller.abort();
+	assert.equal((await prompt).stopReason, "cancelled");
+	assert.equal(host.writes.at(-1)?.method, "session/cancel");
+	host.output({ id: request.id, result: { stopReason: "cancelled" } });
+	client.dispose();
+	assert.equal(host.closes, 1);
+});
+
+test("host launch rejects missing or relative paths and forbidden arguments before calling the starter", async () => {
+	const host = hostPipe();
+	for (const binaryPath of [undefined, "agy", "./bin/agy"]) {
+		const client = new AgyAcpClient({ binaryPath, startProcess: host.startProcess });
+		await assert.rejects(client.ensureReady(), /absolute binaryPath/);
+	}
+	const client = new AgyAcpClient({ binaryPath: HOST_BINARY, startProcess: host.startProcess, additionalDirs: ["--agent"] });
+	await assert.rejects(client.ensureReady(), /Forbidden/);
+	assert.equal(host.starts.length, 0);
+});
+
+for (const stop of ["abort", "dispose", "timeout"]) {
+	test(`${stop} while host start is pending rejects promptly and closes any late process without initializing`, async (t) => {
+		const host = hostPipe();
+		const start = Promise.withResolvers<AcpProcess>();
+		const client = new AgyAcpClient({ binaryPath: HOST_BINARY, startProcess: () => start.promise, handshakeTimeoutMs: 100 });
+		t.after(() => client.dispose());
+		if (stop === "timeout") t.mock.timers.enable({ apis: ["setTimeout"] });
+		const controller = new AbortController();
+		const ready = client.ensureReady(controller.signal);
+		assert.equal(client.isConnected(), false);
+		if (stop === "abort") controller.abort();
+		else if (stop === "dispose") client.dispose();
+		else t.mock.timers.tick(100);
+		await assert.rejects(ready, stop === "timeout" ? /timed out/ : new RegExp(stop));
+		start.resolve(host.proc);
+		await nextTurn();
+		assert.equal(host.closes, 1);
+		assert.deepEqual(host.writes, []);
+		assert.equal(client.isConnected(), false);
+	});
+}
+
+test("host start failures allow another attempt, and one waiter aborting leaves a shared start intact", async (t) => {
+	const host = hostPipe();
+	let attempts = 0;
+	const client = new AgyAcpClient({
+		binaryPath: HOST_BINARY, processPerSession: false,
+		startProcess: async (options) => {
+			if (++attempts === 1) throw new Error("Work revoked");
+			return host.startProcess(options);
+		},
+	});
+	t.after(() => client.dispose());
+	await assert.rejects(client.ensureReady(), /Work revoked/);
+	const controller = new AbortController();
+	const first = client.ensureReady(controller.signal);
+	const second = client.ensureReady();
+	controller.abort();
+	await assert.rejects(first, /aborted/);
+	await second;
+	assert.equal(attempts, 2);
+	assert.deepEqual(host.starts[0]?.argv, [HOST_BINARY, "acp"]);
+	assert.deepEqual(host.starts[0]?.env, {});
+	assert.equal(host.writes.length, 1);
+	assert.equal(client.isConnected(), true);
+});
+
+test("host process loss rejects outstanding RPCs and disconnects observers without exposing stderr or machine details", async (t) => {
+	const host = hostPipe();
+	const logs: string[] = [];
+	const client = new AgyAcpClient({ binaryPath: HOST_BINARY, startProcess: host.startProcess, log: (line) => logs.push(line) });
+	t.after(() => client.dispose());
+	let disconnects = 0;
+	client.observeSessionUpdates(() => {}, () => disconnects++);
+	const { sessionId } = await client.createSession({ cwd: "/work" });
+	const prompt = client.prompt({ sessionId, prompt: [] });
+	const logout = client.logout();
+	await nextTurn();
+	host.starts[0]!.onStderr?.(Buffer.from("private stderr"));
+	host.exit.reject(new Error("private reason"));
+	for (const pending of [prompt, logout]) {
+		await assert.rejects(pending, { message: "agy acp exited unexpectedly (process lost)" });
+	}
+	assert.equal(client.agentInfo(), undefined);
+	assert.equal(client.isConnected(), false);
+	client.dispose();
+	assert.equal(disconnects, 1);
+	assert.equal(host.closes, 1);
+	assert.doesNotMatch(logs.join("\n"), /private/);
+});
+
+test("host exit flushes an unterminated final RPC error before rejecting other outstanding requests", async (t) => {
+	const host = hostPipe();
+	const client = new AgyAcpClient({ binaryPath: HOST_BINARY, startProcess: host.startProcess });
+	t.after(() => client.dispose());
+	await client.ensureReady();
+	const pending = client.logout();
+	const other = client.logout();
+	await nextTurn();
+	const request = host.writes.find(({ method }) => method === "auth/logout")!;
+	host.output({ id: request.id, error: { code: -32001, message: "final error" } }, false);
+	host.exit.resolve(2);
+	await assert.rejects(pending, (error) => error instanceof AcpRpcError && error.code === -32001 && error.message === "final error");
+	await assert.rejects(other, { message: "agy acp exited unexpectedly (code 2)" });
+});
 
 function writeMockAgy(dir: string): string {
 	const binaryPath = join(dir, "agy-mock.mjs");

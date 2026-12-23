@@ -1,0 +1,27 @@
+{
+	"name": "@gvanderclay/agy-roam",
+	"version": "0.1.0",
+	"private": true,
+	"exports": {
+		"./contract.ts": "./contract.ts"
+	},
+	"type": "module",
+	"scripts": {
+		"typecheck": "tsc --noEmit -p .",
+		"test": "node --import @earendil-works/pi-roam/v1/testing/register --test --test-timeout=60000 test/*.test.ts",
+		"test:page": "node --import @earendil-works/pi-roam/v1/testing/page --test --test-timeout=60000 test/*.test.tsx",
+		"check": "npm run typecheck && pi-roam plugin check .. && npm test && npm run test:page"
+	},
+	"peerDependencies": {
+		"@earendil-works/pi-roam": "^1.10.0"
+	},
+	"devDependencies": {
+		"@earendil-works/pi-roam": "1.11.0",
+		"@testing-library/dom": "10.4.2",
+		"@testing-library/user-event": "14.6.14",
+		"@types/jsdom": "30.0.0",
+		"@types/node": "^26.0.0",
+		"jsdom": "31.0.1",
+		"typescript": "^5.9.0"
+	}
+}

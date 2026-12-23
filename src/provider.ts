@@ -7,6 +7,7 @@
  */
 
 import {
+	calculateCost,
 	createAssistantMessageEventStream,
 	type Api,
 	type AssistantMessage,
@@ -17,6 +18,7 @@ import {
 	type StreamOptions,
 	type TranscriptContext,
 } from "@earendil-works/pi-ai";
+import { estimateTokens } from "@earendil-works/pi-coding-agent";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { AgyAcpClient, resolveAgyBinary, type AcpTransport } from "./acp-client.ts";
@@ -28,18 +30,16 @@ import {
 	type AcpSessionSummary,
 	type AcpTierInfo,
 } from "./acp-wire.ts";
-import { forwardable, type ApprovedToolResult } from "./approval.ts";
+import type { ApprovedToolResult } from "./approval.ts";
 import { createTurnBridge, type TurnBridgeOptions } from "./bridge-turn.ts";
 import { DEFAULT_SYSTEM_PROMPT_SECTIONS, type AgyMode, type AgyPermissionsMode } from "./config.ts";
-import { buildCrossProviderHandoff } from "./handoff.ts";
+import { runLiveTurn } from "./live-turn.ts";
 import { GATE_URL_ENV, installHook, type GateServer } from "./hook-gate.ts";
 import { pruneDeadAgyLogFiles } from "./log-monitor.ts";
 import { AGY_API, AGY_PROVIDER_ID, createModelCatalog } from "./models.ts";
-import { userMessagesToPromptBlocks } from "./prompt.ts";
 import { SessionManager, type LoadedSessionReplay, type SessionManagerOptions } from "./session-manager.ts";
 import { isSideRequestReentry, runSideRequest, type SideRequestOptions } from "./side-requests.ts";
 import { createMessageWriter, errorMessage, newAssistantMessage } from "./stream-writer.ts";
-import { latestAgyTurnMark, validateTurnContinuity } from "./tos-policy.ts";
 
 export {
 	AGY_COMMAND_TOOL, AGY_EDIT_TOOL, AGY_WRITE_TOOL, AGY_SEARCH_TOOL, AGY_SUBAGENT_TOOL, AGY_MESSAGE_TOOL,
@@ -162,6 +162,8 @@ export function createAgyNativeProvider(options: AgyNativeProviderOptions): AgyN
 	const bridge = createTurnBridge(
 		{
 			...options,
+			calculateCost,
+			estimateTokens,
 			protectedGatePaths,
 			mcpSpillDir: options.mcpSpillDir ?? join(options.cacheDir, "mcp-spill"),
 		},
@@ -251,75 +253,12 @@ export function createAgyNativeProvider(options: AgyNativeProviderOptions): AgyN
 		context: TranscriptContext,
 		streamOptions?: SimpleStreamOptions,
 	): Promise<void> {
-		const signal = streamOptions?.signal;
 		const message = newAssistantMessage(model);
 		const writer = createMessageWriter(stream, message);
-		const turn = { writer, message, context, model, streamOptions };
-		let session;
-		let finalPrompt: AcpPromptBlock[];
 		turnActive = true;
 		activeTurnMessage = message;
 		try {
-			try {
-				const view = options.getSessionView?.();
-				if (view?.incompatibleReason) {
-					writer.fail("error", view.incompatibleReason);
-					return;
-				}
-				const conversation = forwardable(context.messages, context.messages);
-				const branchConversation = view?.branchMessages ? forwardable(view.branchMessages, view.branchMessages) : undefined;
-				const rawMark = view ? view.branchMark : latestAgyTurnMark(conversation);
-				const recoveredFromUnrecoverable = Boolean(rawMark && view?.unrecoverable?.has(rawMark.acpSessionId));
-				const mark = recoveredFromUnrecoverable ? undefined : rawMark;
-				const continuity = validateTurnContinuity({
-					warm: mark !== undefined,
-					conversation,
-					mark,
-					branchConversation,
-					recoveredFromUnrecoverable,
-				});
-				if (!continuity.ok) {
-					writer.fail("error", continuity.reason);
-					return;
-				}
-				if (await bridge.resumeParkedTurn(turn)) return;
-				const userBlocks = userMessagesToPromptBlocks(continuity.unseenUsers, options);
-				if (userBlocks.length === 0) {
-					writer.fail("error", "No prompt content found to send to Antigravity.");
-					return;
-				}
-				const handoffText = continuity.handoff
-					? buildCrossProviderHandoff({
-							kind: continuity.handoff.kind,
-							messages: continuity.handoff.messages,
-							cwd: sessions.cwd,
-							sessionName: view?.sessionName,
-							sessionFile: view?.sessionFile,
-						})
-					: undefined;
-				const branchSummaryText = view?.branchSummaryAfterMark?.trim()
-					? `<branch-summary>\nSummary of the abandoned branch before rewinding this conversation with /tree:\n\n${view.branchSummaryAfterMark.trim()}\n</branch-summary>`
-					: undefined;
-				const contextPrefixBlocks: AcpPromptBlock[] = [];
-				if (branchSummaryText) contextPrefixBlocks.push({ type: "text", text: branchSummaryText });
-				if (handoffText) contextPrefixBlocks.push({ type: "text", text: handoffText });
-				const promptBlocks: AcpPromptBlock[] = [...contextPrefixBlocks, ...userBlocks];
-
-				session = await sessions.acquireSession(bridge.ensureMcpServers, context.messages, model, streamOptions, view ?? null);
-				const rewritten = (await streamOptions?.onPayload?.({ sessionId: session.sessionId, prompt: promptBlocks }, model)) as
-					| { prompt?: AcpPromptBlock[] }
-					| undefined;
-				finalPrompt = rewritten?.prompt ?? promptBlocks;
-			} catch (error) {
-				if (session) sessions.scheduleIdleRelease();
-				if (signal?.aborted) writer.fail("aborted", "Request was aborted");
-				else writer.fail("error", errorMessage(error));
-				return;
-			}
-
-			const { transport, sessionId, continuedFrom, appliedModelId, appliedThoughtLevel } = session;
-			log(`prompt sid=${sessionId} warm=${!!continuedFrom} blocks=${finalPrompt.length}`);
-			await bridge.startTurn(turn, transport, sessionId, finalPrompt, { appliedModelId, appliedThoughtLevel });
+			await runLiveTurn(sessions, bridge, { writer, message, context, model, streamOptions }, options);
 		} finally {
 			if (message.stopReason !== "toolUse") turnActive = false;
 		}

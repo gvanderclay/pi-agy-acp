@@ -322,6 +322,19 @@ Google.
 | Extension boundaries | Uses only official ACP JSON-RPC, official `PreToolUse` hooks (`config/hooks.json`), and an opt-in token-authenticated loopback HTTP MCP server (`host`). Activity UI reads ACP updates only (no private state-file polling). |
 | Security & headless defaults | Loopback `Host`/`Origin` validation, `timingSafeEqual` token auth, and 4 MiB body limits on both HTTP servers. Config is global-only (`~/.pi/agent/agy-native.json`). Headless permissions and elicitation fail closed unless explicitly authorized. |
 
+## Pi Roam Plugin
+
+This repository also ships a native Pi Roam provider plugin (`gvanderclay.agy`)
+under `roam/` (declared via `chord.plugins` in `package.json`). It shares the
+ACP protocol, continuity, and hook-gating primitives from `src/` while keeping
+its own isolated per-session profile (`~/.config/pi/agy-roam/<session>`),
+private-session trust checks, fail-closed managed hook, and explicit owner read
+approvals.
+
+See [roam/README.md](roam/README.md) for Roam installation, manual sign-in,
+verification, and rollback instructions (disabling the Roam plugin does not
+affect the Pi CLI extension).
+
 ## Development & Testing
 
 Offline verification (zero tokens, no live Antigravity or LLM calls by default):
@@ -329,6 +342,13 @@ Offline verification (zero tokens, no live Antigravity or LLM calls by default):
 ```bash
 pnpm typecheck              # TypeScript check
 PI_AGY_ACP_LIVE=0 pnpm check  # typecheck + unit/policy tests (explicitly offline)
+./test/packaged-cli.sh      # pack tarball and run extension tests without checkout node_modules
+```
+
+For the Pi Roam plugin:
+
+```bash
+cd roam && npm run typecheck && npm test && npm run test:page && pi-roam plugin check ..
 ```
 
 > **Note:** `pnpm test` runs `test/*.test.ts` and inherits `PI_AGY_ACP_LIVE`

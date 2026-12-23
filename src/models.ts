@@ -1,14 +1,6 @@
 import { closeSync, mkdirSync, openSync, statSync, unlinkSync } from "node:fs";
 import { dirname } from "node:path";
-import {
-	calculateCost,
-	type Api,
-	type Model,
-	type ModelThinkingLevel,
-	type RefreshModelsContext,
-	type ThinkingLevelMap,
-	type Usage,
-} from "@earendil-works/pi-ai";
+import type { Api, calculateCost, Model, ModelThinkingLevel, RefreshModelsContext, ThinkingLevelMap, Usage } from "@earendil-works/pi-ai";
 import type { AcpTransport } from "./acp-client.ts";
 import type { AcpChoice, AcpSessionConfig, AcpUsage } from "./acp-wire.ts";
 import { errorMessage, zeroUsage } from "./stream-writer.ts";
@@ -255,7 +247,7 @@ export function normalizeTurnUsage(
 	raw: AcpUsage | undefined,
 	latestUsageUpdate: { used: number; size: number } | null,
 	_stepCount?: number,
-	options?: { capToContextWindow?: boolean },
+	options?: { capToContextWindow?: boolean; calculateCost?: typeof calculateCost },
 ): Usage {
 	if (!raw) return zeroUsage();
 
@@ -302,7 +294,7 @@ export function normalizeTurnUsage(
 		totalTokens,
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 	};
-	usage.cost = calculateCost(model, usage);
+	if (options?.calculateCost) usage.cost = options.calculateCost(model, usage);
 	return usage;
 }
 

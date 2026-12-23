@@ -1,5 +1,4 @@
-import type { Api, AssistantMessage, Model, StreamOptions, Tool, TranscriptContext } from "@earendil-works/pi-ai";
-import { estimateTokens } from "@earendil-works/pi-coding-agent";
+import type { Api, AssistantMessage, calculateCost, Message, Model, StreamOptions, Tool, TranscriptContext } from "@earendil-works/pi-ai";
 import type { AcpMcpServerHttp, AcpTransport } from "./acp-client.ts";
 import {
 	isRecord,
@@ -47,6 +46,10 @@ const MAX_WATCHDOG_STRETCH_MS = 30 * 60_000;
 const TERMINAL_TOOL_STATUSES = new Set(["completed", "failed", "cancelled", "canceled"]);
 
 export interface TurnBridgeOptions {
+	estimateTokens?: (message: Exclude<Message, { role: "system" }>) => number;
+	calculateCost?: typeof calculateCost;
+	/** Limit approval to explicitly mapped calls, released only through runApprovedTool, never a transcript result. */
+	managedApproval?: (call: HookToolCall) => ReturnType<typeof approvalToolCall> | undefined;
 	forwardSlashCommands?: boolean;
 	canRequestPiApproval?: () => boolean;
 	parkBatchMs?: number;
@@ -112,6 +115,7 @@ interface Turn {
 
 /** An Agy tool call waiting in the `pi-gate` hook for Pi's decision. */
 interface ParkedHook {
+	projection?: ReturnType<typeof approvalToolCall>;
 	id: string;
 	call: HookToolCall;
 	subagent: boolean;
@@ -165,7 +169,8 @@ interface ActiveBridge {
 }
 
 /** Pi's own transcript size, so Pi's context meter and compaction ignore Agy's separate history. */
-function piTranscriptTokens(context: TranscriptContext, message: AssistantMessage): number {
+function piTranscriptTokens(context: TranscriptContext, message: AssistantMessage, estimateTokens: TurnBridgeOptions["estimateTokens"]): number {
+	if (!estimateTokens) return message.usage.totalTokens;
 	let total = estimateTokens(message);
 	for (const entry of context.messages) if (entry.role !== "system") total += estimateTokens(entry);
 	return total;
@@ -344,8 +349,17 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 		if (options.canRequestPiApproval?.() === false) {
 			return Promise.resolve(deny("No Pi permission handler is ready for this headless session."));
 		}
+		let projection: ParkedHook["projection"];
+		if (options.managedApproval) {
+			if (call.conversationId !== bridge.sessionId || !call.toolCallId ||
+				bridge.pendingParks.some((park) => park.id === call.toolCallId) || bridge.awaitingResults.has(call.toolCallId) ||
+				approvedToolCalls.has(call.toolCallId)) return Promise.resolve(deny("Not a distinct foreground action."));
+			projection = options.managedApproval(call);
+			if (!projection) return Promise.resolve(deny("This tool is not permitted in this session."));
+		}
 		return new Promise<HookDecision>((resolvePromise) => {
 			const park: ParkedHook = {
+				projection,
 				id: call.toolCallId ?? `agy-hook-${++hookSeq}`,
 				call,
 				subagent: call.conversationId !== undefined && call.conversationId !== bridge.sessionId,
@@ -737,7 +751,7 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 		bridge.detachSignal = null;
 		bridge.writer = null;
 		bridge.onRawUpdate = undefined;
-		message.usage.totalTokens = piTranscriptTokens(context, message);
+		message.usage.totalTokens = piTranscriptTokens(context, message, options.estimateTokens);
 		if (bridge.appliedModelId) message.responseModel = bridge.appliedModelId;
 		if (bridge.appliedThoughtLevel) message.providerThinkingLevel = bridge.appliedThoughtLevel;
 
@@ -745,7 +759,7 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 			bridge.warningFilter.flush((kind, text) => writer.append(kind, text));
 			bridge.stepCount += 1;
 			for (const park of phase.hooks) {
-				const call = approvalToolCall(park.call, park.subagent, sessions.cwd);
+				const call = park.projection ?? approvalToolCall(park.call, park.subagent, sessions.cwd);
 				writer.emitToolCall(park.id, call.name, call.arguments);
 			}
 			for (const mcpCall of phase.mcpCalls) {
@@ -786,9 +800,10 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 		const heldQuotaError = bridge.warningFilter.finish((kind, text) => writer.append(kind, text));
 		const usage = result.turnUsage ?? bridge.latestUsageUpdate?.turnUsage ?? result.usage;
 		message.usage = normalizeTurnUsage(bridge.model, usage, bridge.latestUsageUpdate, bridge.stepCount, {
+			calculateCost: options.calculateCost,
 			capToContextWindow: result.stopReason === "end_turn",
 		});
-		message.usage.totalTokens = piTranscriptTokens(context, message);
+		message.usage.totalTokens = piTranscriptTokens(context, message, options.estimateTokens);
 		bridge.logMonitor?.stop();
 		const logErrorReport = bridge.logMonitor?.latestErrorReport();
 		const terminalError =
@@ -866,6 +881,7 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 		for (const park of hooks) {
 			const result = resultById.get(park.id)!;
 			if (result.isError) park.answer(deny(toolResultText(result) || "Pi blocked this tool call."));
+			else if (options.managedApproval) park.answer(deny("No live approval."));
 			else park.answer({ decision: "auto_approve" });
 		}
 		const mcpCalls = [...bridge.awaitingMcpResults.values()];
@@ -1076,6 +1092,10 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 		steerActiveTurn,
 		abandonParkedTurn,
 		runApprovedTool,
+		pendingApproval(id: string) {
+			const park = activeBridge?.awaitingResults.get(id);
+			return park && !park.answered ? park.projection : undefined;
+		},
 		async dispose(): Promise<void> {
 			clearActivityObserver();
 			mcpServer?.setParkHandler(undefined);

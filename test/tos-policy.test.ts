@@ -24,13 +24,17 @@ function send(handle: AgyNativeProviderHandle, messages: Message[], model = neon
 }
 
 test("runtime sources don't inject history, exclude defaults, access OAuth files or SQLite, or spoof SSH", () => {
-	const src = join(import.meta.dirname, "..", "src");
-	for (const file of readdirSync(src, { encoding: "utf8", recursive: true })) {
-		if (!file.endsWith(".ts")) continue;
+	const src = join(import.meta.dirname, "..");
+	const files = (dir: string): string[] => readdirSync(join(src, dir), { withFileTypes: true }).flatMap((entry) => {
+		const file = join(dir, entry.name);
+		if (!entry.isDirectory()) return /\.tsx?$/.test(file) ? [file] : [];
+		return ["node_modules", "test"].includes(entry.name) ? [] : files(file);
+	});
+	for (const file of [...files("src"), ...files("roam")]) {
 		const source = readFileSync(join(src, file), "utf8");
 		assert.doesNotMatch(source, /conversation_(history|context)|excludeDefaultComponents|SSH_CONNECTION|\bsqlite3?\b/i, file);
 		assert.doesNotMatch(source, /oauth[_-]?(creds?|credentials?|tokens?)|(?:access[_-]?|refresh[_-]?)?tokens?\.json|credentials\.json/i, file);
-		if (file !== "tos-policy.ts") {
+		if (file !== join("src", "tos-policy.ts")) {
 			assert.doesNotMatch(source, /--agent\b|--dangerously-skip-permissions|--include-default-customizations=false/, file);
 		}
 	}

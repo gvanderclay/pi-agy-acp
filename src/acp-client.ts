@@ -3,10 +3,10 @@
  * user's own configuration; the environment carries the Pi gate address.
  */
 
-import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { accessSync, constants as fsConstants, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { delimiter, join } from "node:path";
+import { delimiter, isAbsolute, join } from "node:path";
 import {
 	ACP_AUTH_REQUIRED,
 	ACP_PROTOCOL_VERSION,
@@ -223,8 +223,26 @@ export class AcpRpcError extends Error {
 	}
 }
 
+/** The host supplies the authorized machine, working directory and cancellation context. */
+export interface AcpProcessOptions {
+	readonly argv: readonly string[];
+	/** Only the explicit additions, never the Node launcher's inherited environment. */
+	readonly env: Record<string, string>;
+	readonly onStdout: (bytes: Uint8Array) => void;
+	readonly onStderr?: (bytes: Uint8Array) => void;
+}
+
+/** Subset of a host's pipe process. `exited` settles after stdout drains, and may reject on close or loss. */
+export interface AcpProcess {
+	write(data: Uint8Array | string): void;
+	close(): void;
+	readonly exited: Promise<number>;
+}
+
 export interface AgyAcpClientOptions {
 	binaryPath?: string;
+	/** Instead of Node spawn. Requires the host's explicit absolute binaryPath; no local discovery or fallback. */
+	startProcess?: (options: AcpProcessOptions) => Promise<AcpProcess>;
 	/** Passed as `--gemini-dir`: where Agy keeps its config and conversations instead of `~/.gemini`. */
 	geminiDir?: string;
 	/** Pass `--sandbox` to `agy acp` to run terminal commands inside Agy's OS sandbox. */
@@ -355,14 +373,22 @@ interface PendingRequest {
 	reject: (error: Error) => void;
 }
 
+interface StdoutFrames {
+	data(bytes: Uint8Array): void;
+	end(): void;
+}
+
 interface Connection {
-	proc: ChildProcessWithoutNullStreams;
+	starting?: Promise<void>;
+	waiters: number;
+	write?: (frame: string) => boolean;
+	shutdown?: (reason: Error) => void;
+	closed?: Error;
 	binaryPath: string;
-	binarySig: string | undefined;
+	binarySig?: string;
 	sessions: Map<string, AcpSessionConfig>;
 	availableCommands: Map<string, AcpAvailableCommand[]>;
 	cancellingSessions: Set<string>;
-	stderrTail: string[];
 	/** Signs in the Agy this connection runs, which keeps its own sign-in over SSH. */
 	signInCommand: string;
 }
@@ -391,7 +417,14 @@ export class AgyAcpClient implements AcpTransport {
 		if (this.disposed) return Promise.reject(new Error("AgyAcpClient was disposed"));
 		if (signal?.aborted) return Promise.reject(abortError());
 		this.ready ??= this.handshake();
-		return abortable(this.ready, signal);
+		const ready = abortable(this.ready, signal);
+		const conn = this.conn;
+		if (!conn?.starting || this.info) return ready;
+		// One caller cancelling must not kill a shared start another caller still needs.
+		conn.waiters++;
+		return ready.finally(() => {
+			if (--conn.waiters === 0 && signal?.aborted && !this.info) this.close(conn, abortError());
+		});
 	}
 
 	agentInfo(): AcpAgentInfo | undefined {
@@ -560,7 +593,7 @@ export class AgyAcpClient implements AcpTransport {
 	}
 
 	isConnected(): boolean {
-		return this.conn !== null;
+		return this.conn?.write !== undefined;
 	}
 
 	async setConfigOption(
@@ -693,7 +726,7 @@ export class AgyAcpClient implements AcpTransport {
 		this.disposed = true;
 		if (this.conn) this.close(this.conn, new Error("AgyAcpClient was disposed"));
 		else this.disconnectObservers();
-		if (this.options.logFile && process.env.PI_AGY_ACP_DEBUG !== "1") {
+		if (!this.options.startProcess && this.options.logFile && process.env.PI_AGY_ACP_DEBUG !== "1") {
 			cleanupAgyLogFiles(this.options.logFile);
 		}
 	}
@@ -706,6 +739,8 @@ export class AgyAcpClient implements AcpTransport {
 	private async handshake(): Promise<AcpAgentInfo> {
 		const conn = this.connect();
 		try {
+			if (conn.starting) await conn.starting;
+			if (conn.closed) throw conn.closed;
 			const raw = await this.request(
 				"initialize",
 				{
@@ -719,6 +754,7 @@ export class AgyAcpClient implements AcpTransport {
 				},
 				this.handshakeTimeoutMs,
 			);
+			if (conn.closed) throw conn.closed;
 			const info = parseInitializeResult(raw);
 			if (info.protocolVersion !== ACP_PROTOCOL_VERSION) {
 				throw new Error(
@@ -734,7 +770,11 @@ export class AgyAcpClient implements AcpTransport {
 	}
 
 	private connect(): Connection {
-		const binary = resolveAgyBinary(this.options.binaryPath);
+		const { startProcess, binaryPath } = this.options;
+		const binary = startProcess ? binaryPath : resolveAgyBinary(binaryPath);
+		if (startProcess && (!binary || !isAbsolute(binary) || binary.includes("\0"))) {
+			throw new Error("Starting agy acp through the host requires an absolute binaryPath.");
+		}
 		if (!binary) {
 			throw new Error(
 				"Antigravity CLI ('agy') was not found on PATH. Install it or set PI_AGY_ACP_BIN to its path.",
@@ -749,26 +789,50 @@ export class AgyAcpClient implements AcpTransport {
 			if (dir.trim()) args.push("--add-dir", dir.trim());
 		}
 		assertValidAgySpawnArgs(args);
-		const proc = spawn(binary, args, {
+
+		const signInArgs = this.options.geminiDir ? ["acp", "--gemini-dir", this.options.geminiDir, "--login"] : ["acp", "--login"];
+		const conn: Connection = {
+			waiters: 0,
+			binaryPath: binary,
+			sessions: new Map(),
+			availableCommands: new Map(),
+			cancellingSessions: new Set(),
+			signInCommand: [binary, ...signInArgs].join(" "),
+		};
+		const stdout = this.stdoutFrames(conn);
+		if (startProcess) {
+			this.conn = conn;
+			// Stop waiting immediately on disposal. A host start already in flight can still
+			// return a handle; startHostProcess is responsible for closing it in that case.
+			const stopped = Promise.withResolvers<never>();
+			conn.shutdown = stopped.reject;
+			const ms = this.handshakeTimeoutMs;
+			const timer = setTimeout(() => stopped.reject(new Error(`agy acp start timed out after ${ms}ms`)), ms).unref();
+			const started = this.startHostProcess(conn, startProcess, args, stdout);
+			conn.starting = Promise.race([started, stopped.promise]).finally(() => clearTimeout(timer));
+		} else {
+			this.startNodeProcess(conn, args, stdout);
+			this.conn = conn;
+		}
+		return conn;
+	}
+
+	private startNodeProcess(conn: Connection, args: string[], stdout: StdoutFrames): void {
+		const proc = spawn(conn.binaryPath, args, {
 			env: buildSubprocessEnv(this.options.env),
 			detached: !IS_WINDOWS,
 			stdio: ["pipe", "pipe", "pipe"],
 		});
-
-		const signInArgs = this.options.geminiDir ? ["acp", "--gemini-dir", this.options.geminiDir, "--login"] : ["acp", "--login"];
-		const conn: Connection = {
-			proc,
-			binaryPath: binary,
-			binarySig: binarySignature(binary),
-			sessions: new Map(),
-			availableCommands: new Map(),
-			cancellingSessions: new Set(),
-			stderrTail: [],
-			signInCommand: [binary, ...signInArgs].join(" "),
+		conn.binarySig = binarySignature(conn.binaryPath);
+		conn.write = (frame) => {
+			if (!proc.stdin.writable) return false;
+			proc.stdin.write(frame);
+			return true;
 		};
-		this.conn = conn;
+		conn.shutdown = () => terminateProcess(proc);
 		trackProcess(proc);
 
+		const stderrTail: string[] = [];
 		proc.stdin.on("error", (error) => this.log(`stdin error: ${error.message}`));
 		proc.stderr.on("data", (chunk: Buffer) => {
 			const text = chunk.toString();
@@ -776,10 +840,63 @@ export class AgyAcpClient implements AcpTransport {
 			for (const line of text.split(/\r?\n/)) {
 				const trimmed = line.trim();
 				if (!trimmed) continue;
-				conn.stderrTail.push(trimmed);
-				if (conn.stderrTail.length > MAX_STDERR_LINES) conn.stderrTail.shift();
+				stderrTail.push(trimmed);
+				if (stderrTail.length > MAX_STDERR_LINES) stderrTail.shift();
 			}
 		});
+		proc.stdout.on("data", stdout.data);
+		proc.stdout.on("end", stdout.end);
+		proc.on("error", (error: NodeJS.ErrnoException) => {
+			this.close(conn, new Error(`Failed to start agy acp ('${conn.binaryPath}'): ${error.message}`));
+		});
+		// Use `close` (after stdout drains) rather than `exit` so a final JSON-RPC
+		// error response emitted right before process exit is still delivered.
+		proc.on("close", (code, signal) => {
+			const tail = stderrTail.length > 0 ? `\nLast stderr:\n${stderrTail.join("\n")}` : "";
+			this.close(conn, new Error(`agy acp exited unexpectedly (code ${code}, signal ${signal})${tail}`));
+		});
+	}
+
+	private async startHostProcess(
+		conn: Connection,
+		start: NonNullable<AgyAcpClientOptions["startProcess"]>,
+		args: string[],
+		stdout: StdoutFrames,
+	): Promise<void> {
+		const proc = await start({ argv: [conn.binaryPath, ...args], env: { ...this.options.env }, onStdout: stdout.data });
+		const shutdown = () => {
+			try {
+				proc.close();
+			} catch {
+				// The machine may already be gone.
+			}
+		};
+		const exited = (reason: Error) => {
+			stdout.end();
+			this.close(conn, reason);
+		};
+		// Observe even a late handle before closing it: close() can reject exited.
+		proc.exited.then(
+			(code) => exited(new Error(`agy acp exited unexpectedly (code ${code})`)),
+			() => exited(new Error("agy acp exited unexpectedly (process lost)")),
+		);
+		if (conn.closed) {
+			shutdown();
+			return;
+		}
+		conn.shutdown = shutdown;
+		conn.write = (frame) => {
+			try {
+				proc.write(frame);
+				return true;
+			} catch {
+				this.close(conn, new Error("Failed to write to agy acp"));
+				return false;
+			}
+		};
+	}
+
+	private stdoutFrames(conn: Connection): StdoutFrames {
 		let stdoutBuf: Buffer = Buffer.alloc(0);
 		let discardingOversized = false;
 		const consumeLine = (rawLine: string) => {
@@ -790,8 +907,9 @@ export class AgyAcpClient implements AcpTransport {
 				this.log(`line handler failed: ${String(error)}`);
 			}
 		};
-		proc.stdout.on("data", (chunk: Buffer) => {
+		const data = (bytes: Uint8Array) => {
 			if (this.conn !== conn) return;
+			let chunk = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
 			if (discardingOversized) {
 				const nl = chunk.indexOf(0x0a);
 				if (nl < 0) return;
@@ -818,46 +936,38 @@ export class AgyAcpClient implements AcpTransport {
 				}
 				consumeLine(frame.toString("utf8").replace(/\r$/, ""));
 			}
-		});
-		proc.stdout.on("end", () => {
+		};
+		const end = () => {
 			if (this.conn === conn && !discardingOversized && stdoutBuf.length > 0 && stdoutBuf.length <= MAX_NDJSON_FRAME_BYTES) {
 				consumeLine(stdoutBuf.toString("utf8").replace(/\r$/, ""));
 			}
 			stdoutBuf = Buffer.alloc(0);
-		});
-		proc.on("error", (error: NodeJS.ErrnoException) => {
-			this.close(conn, new Error(`Failed to start agy acp ('${binary}'): ${error.message}`));
-		});
-		// Use `close` (after stdout drains) rather than `exit` so a final JSON-RPC
-		// error response emitted right before process exit is still delivered.
-		proc.on("close", (code, signal) => {
-			const tail = conn.stderrTail.length > 0 ? `\nLast stderr:\n${conn.stderrTail.join("\n")}` : "";
-			this.close(conn, new Error(`agy acp exited unexpectedly (code ${code}, signal ${signal})${tail}`));
-		});
-		return conn;
+		};
+		return { data, end };
 	}
 
 	private close(conn: Connection, reason: Error): void {
 		if (this.conn !== conn) return;
 		this.log(`closing connection: ${reason.message}`);
+		conn.closed = reason;
 		this.conn = null;
 		this.ready = null;
 		this.info = undefined;
 		this.draining = Promise.resolve();
 		for (const entry of [...this.pending.values()]) entry.reject(reason);
 		this.pending.clear();
-		terminateProcess(conn.proc);
+		if (this.options.startProcess) this.listeners.clear();
+		conn.shutdown?.(reason);
 		this.disconnectObservers();
 	}
 
 	private write(message: object): boolean {
-		const stdin = this.conn?.proc.stdin;
-		if (!stdin?.writable) return false;
+		const write = this.conn?.write;
+		if (!write) return false;
 		const serialized = JSON.stringify(message, (_key, value: unknown) =>
 			typeof value === "string" ? sanitizeJsonString(value) : value,
 		);
-		stdin.write(`${serialized}\n`);
-		return true;
+		return write(`${serialized}\n`);
 	}
 
 	private notify(method: string, params: unknown): void {
@@ -964,7 +1074,9 @@ export class AgyAcpClient implements AcpTransport {
 		else {
 			const { code } = message.outcome.error;
 			const text = code === ACP_AUTH_REQUIRED && this.conn
-				? `Antigravity is not signed in for Pi. Run: ${this.conn.signInCommand}`
+				? this.options.startProcess
+					? "Antigravity is not signed in. Use the manual login command in the provider settings."
+					: `Antigravity is not signed in for Pi. Run: ${this.conn.signInCommand}`
 				: message.outcome.error.message;
 			entry.reject(new AcpRpcError(text, code));
 		}

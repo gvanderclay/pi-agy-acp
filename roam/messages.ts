@@ -1,0 +1,38 @@
+import { agyPlugin } from "./plugin.ts";
+
+export const messages = agyPlugin.messages({
+	en: {
+		title: "Antigravity (ACP)",
+		privateOnly: "Only the machine owner can use Antigravity. Choose a private session on This device with no other members or open invitations.",
+		folder: "Trusted project folder",
+		badFolder: "Enter an existing absolute project path on This device, without symbolic links.",
+		trust: "Use the session’s work folder. Only choose a project you trust: the Antigravity CLI runs locally and sends prompts and approved file contents to Google.",
+		manual: "Install the official agy CLI on This device. After adding the provider, open its settings for the manual sign-in command. Never paste credentials into Roam.",
+		login: "Run this command in a trusted terminal on This device to sign in to this session’s separate Antigravity profile:",
+		baseline: "These are starting models, not a verified list for your account.",
+		refresh: "Refresh starts a temporary Antigravity session to list models. It sends no prompt and allows no tools.",
+		signedOut: "Sign in to Antigravity using the command below, then refresh models.",
+		missingCli: "The agy executable is missing or unsafe. Install the official CLI at the path shown below.",
+		invalidLocation: "The work folder must be a trusted local project on This device. Check its path and permissions.",
+		probeFailed: "Could not refresh Antigravity models. Check your installation and try again.",
+		stale: "Showing the last successful model list. Availability may have changed.",
+		blocked: "Unavailable. Check the session’s sharing settings, provider Use and Work on This device.",
+	},
+	de: {
+		title: "Antigravity (ACP)",
+		privateOnly: "Nur der Eigentümer dieses Geräts kann Antigravity nutzen. Wähle eine private Sitzung auf diesem Gerät ohne weitere Mitglieder oder offene Einladungen.",
+		folder: "Vertrauenswürdiger Projektordner",
+		badFolder: "Gib einen vorhandenen absoluten Projektpfad auf diesem Gerät ohne symbolische Links ein.",
+		trust: "Gib den Arbeitsordner der Sitzung an. Wähle nur ein Projekt, dem du vertraust: Die Antigravity-CLI läuft lokal und sendet Eingaben und freigegebene Dateiinhalte an Google.",
+		manual: "Installiere die offizielle agy-CLI auf diesem Gerät. Nach dem Hinzufügen findest du den Anmeldebefehl in den Einstellungen des Anbieters. Füge keine Zugangsdaten in Roam ein.",
+		login: "Führe diesen Befehl in einem vertrauenswürdigen Terminal auf diesem Gerät aus, um dich im separaten Antigravity-Profil dieser Sitzung anzumelden:",
+		baseline: "Diese vorläufige Modellliste ist nicht für dein Konto bestätigt.",
+		refresh: "Beim Aktualisieren startet eine temporäre Antigravity-Sitzung zur Modellabfrage. Sie sendet keine Nachricht und erlaubt keine Werkzeuge.",
+		signedOut: "Melde dich mit dem Befehl unten bei Antigravity an und aktualisiere dann die Modelle.",
+		missingCli: "Die Datei agy fehlt oder ist unsicher. Installiere die offizielle CLI unter dem unten gezeigten Pfad.",
+		invalidLocation: "Der Arbeitsordner muss ein vertrauenswürdiges lokales Projekt auf diesem Gerät sein. Prüfe den Pfad und die Berechtigungen.",
+		probeFailed: "Die Antigravity-Modelle konnten nicht aktualisiert werden. Prüfe die Installation und versuche es erneut.",
+		stale: "Die letzte erfolgreiche Modellliste wird angezeigt. Die Verfügbarkeit kann sich geändert haben.",
+		blocked: "Nicht verfügbar. Prüfe die Sitzungsfreigaben und die Rechte zur Nutzung des Anbieters und zum Arbeiten auf diesem Gerät.",
+	},
+});

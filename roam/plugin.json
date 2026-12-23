@@ -1,0 +1,8 @@
+{
+	"$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
+	"name": "gvanderclay.agy",
+	"version": "0.1.0",
+	"title": "Antigravity (ACP)",
+	"description": "Chat with the stock Antigravity CLI in a private local session.",
+	"requires": ["pi.providers", "pi.harness", "pi.environments", "pi.sessions"]
+}

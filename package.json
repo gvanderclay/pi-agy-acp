@@ -29,8 +29,18 @@
 			"./src/index.ts"
 		]
 	},
+	"chord": {
+		"plugins": [
+			"roam"
+		]
+	},
 	"files": [
 		"src",
+		"roam/*.ts",
+		"roam/*.tsx",
+		"roam/plugin.json",
+		"roam/package.json",
+		"roam/README.md",
 		"README.md",
 		"LICENSE"
 	],
