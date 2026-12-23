@@ -5,13 +5,15 @@
 
 import { createRequire } from "node:module";
 import { join } from "node:path";
-import type { Message } from "@earendil-works/pi-ai";
+import type { Message, Model } from "@earendil-works/pi-ai";
 import {
 	getAgentDir,
 	type AgentToolUpdateCallback,
 	type BuildSystemPromptOptions,
 	type ExtensionAPI,
 	type ExtensionContext,
+	type ProviderConfig,
+	type ProviderModelConfig,
 	type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -36,6 +38,7 @@ import {
 	registerAgyEntryRenderers,
 } from "./permissions-ui.ts";
 import {
+	AGY_API,
 	AGY_COMMAND_TOOL,
 	AGY_EDIT_TOOL,
 	AGY_MESSAGE_TOOL,
@@ -65,6 +68,23 @@ const COMPACTION_SUMMARY =
 	"Pi compacted its local copy of this conversation without a summary. Antigravity keeps its own session; use /agy compact to compact Antigravity explicitly.";
 const OVERFLOW_RECOVERY_SUMMARY =
 	"Previous Antigravity session exceeded its context limit and was retired. The next turn will open a fresh Antigravity session with a bounded handoff summary.";
+
+function toProviderModelConfig(model: Model<typeof AGY_API>): ProviderModelConfig {
+	return {
+		type: "chat",
+		id: model.id,
+		name: model.name,
+		api: model.api,
+		baseUrl: model.baseUrl,
+		reasoning: model.reasoning,
+		...(model.thinkingLevelMap ? { thinkingLevelMap: model.thinkingLevelMap } : {}),
+		input: model.input,
+		...(model.inputLimits ? { inputLimits: model.inputLimits } : {}),
+		cost: model.cost,
+		contextWindow: model.contextWindow,
+		maxTokens: model.maxTokens,
+	};
+}
 
 function latestMark(entries: readonly AgyEntryLike[]): AgyTurnMark | undefined {
 	let latest: AgyTurnMark | undefined;
@@ -419,7 +439,27 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 		},
 	});
 
-	pi.registerProvider(handle.provider);
+	// Register via the config form with a literal apiKey when `agy` is installed so
+	// Pi's ModelRuntime marks `agy-native` provisionally configured synchronously,
+	// avoiding the startup availability-refresh race where defaultProvider/defaultModel
+	// falls back to another provider before async auth checks commit.
+	if (resolveAgyBinary() !== undefined) {
+		const providerConfig: ProviderConfig & { getDefaultModelId?: () => string | undefined } = {
+			name: handle.provider.name,
+			baseUrl: handle.provider.baseUrl,
+			api: AGY_API,
+			apiKey: "agy-cli",
+			models: handle.provider.getModels().map(toProviderModelConfig),
+			refreshModels: async (context) => {
+				await handle.provider.refreshModels?.(context);
+				return handle.provider.getModels().map(toProviderModelConfig);
+			},
+			getDefaultModelId: handle.provider.getDefaultModelId,
+			streamSimple: (model, context, streamOptions) =>
+				handle.provider.streamSimple(model as Model<typeof AGY_API>, context, streamOptions),
+		};
+		pi.registerProvider(AGY_PROVIDER_ID, providerConfig);
+	}
 	let usageRequestInFlight = false;
 	pi.events.on("agy-native:request-usage", (raw) => {
 		if (!isRecord(raw) || usageRequestInFlight || handle.isTurnActive() || !handle.getSessionStatus().sessionId) {

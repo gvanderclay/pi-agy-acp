@@ -99,7 +99,7 @@ export function agyRoleInstructions(
 }
 
 export interface AgyNativeProviderHandle {
-	provider: Provider<typeof AGY_API>;
+	provider: Provider<typeof AGY_API> & { getDefaultModelId?: () => string | undefined };
 	gate: GateServer;
 	syncSession(ctx: SessionSyncContext): void;
 	reconcileBoundSession(): void;

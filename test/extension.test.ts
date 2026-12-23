@@ -478,3 +478,45 @@ export default function (pi) {
 	// Explicit `/agy compact` forwards bare `/compact` to ACP.
 	assert.equal(prompts.at(-1), "/compact");
 });
+
+test("defaultProvider/defaultModel selects agy-native/gemini-4-neon at startup alongside other provider extensions", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-agy-default-model-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const agentDir = join(dir, "agent");
+	mkdirSync(agentDir, { recursive: true });
+	writeFileSync(
+		join(agentDir, "settings.json"),
+		JSON.stringify({ defaultProvider: "agy-native", defaultModel: "gemini-4-neon" }),
+	);
+
+	const run = promisify(execFile)(
+		process.env.PI_AGY_TEST_CLI ?? join(root, "node_modules/.bin/pi"),
+		[
+			"--mode", "rpc", "--no-session", "--no-extensions", "--no-skills", "--no-context-files",
+			"-e", join(root, "test/fixtures/fake-model.ts"),
+			"-e", join(root, "src/index.ts"),
+		],
+		{
+			cwd: dir,
+			env: {
+				PATH: process.env.PATH,
+				HOME: dir,
+				PI_CODING_AGENT_DIR: agentDir,
+				PI_AGY_ACP_BIN: process.execPath,
+				PI_OFFLINE: "1",
+			},
+			timeout: 15_000,
+			signal: t.signal,
+		},
+	);
+	run.child.stdin?.end('{"type":"get_state"}\n');
+	const { stdout } = await run;
+	const stateLine = stdout
+		.split("\n")
+		.map((line) => line.trim())
+		.find((line) => line.includes('"command":"get_state"'));
+	assert.ok(stateLine, `expected get_state response in stdout: ${stdout}`);
+	const parsed = JSON.parse(stateLine) as { data?: { model?: { provider?: string; id?: string } } };
+	assert.equal(parsed.data?.model?.provider, "agy-native");
+	assert.equal(parsed.data?.model?.id, "gemini-4-neon");
+});
