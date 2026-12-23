@@ -30,7 +30,7 @@ test("loadAgyNativeConfig returns defaults when absent and parses valid override
 		idleReleaseMinutes: 30,
 		mcpPreDetachMs: 0,
 		mcpProgressIntervalMs: 15_000,
-		watchdogIdleMs: 180_000,
+		watchdogIdleMs: 900_000,
 		forwardSlashCommands: false,
 		syncSessionTitle: true,
 		additionalDirs: [],
@@ -128,7 +128,7 @@ test("loadAgyNativeConfig clamps bounded fields and falls back on invalid values
 	assert.equal(loadConfig(t, { watchdogIdleMs: 0 }).watchdogIdleMs, 0);
 	assert.equal(loadConfig(t, { watchdogIdleMs: 1 }).watchdogIdleMs, 10_000);
 	assert.equal(loadConfig(t, { watchdogIdleMs: 9_999_999 }).watchdogIdleMs, 3_600_000);
-	assert.equal(loadConfig(t, { watchdogIdleMs: "slow" }).watchdogIdleMs, 180_000);
+	assert.equal(loadConfig(t, { watchdogIdleMs: "slow" }).watchdogIdleMs, 900_000);
 
 	const warnings: string[] = [];
 	loadConfig(t, { agyMode: "yolo", sideRequestModel: "agy-native/gemini-4-neon" }, undefined, warnings);

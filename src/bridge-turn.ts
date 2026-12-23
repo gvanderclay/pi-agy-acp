@@ -40,7 +40,10 @@ import { projectPiTools } from "./tools.ts";
 const DEFAULT_PARK_BATCH_MS = 50;
 /** Below the hook's one-hour timeout, so Agy gets Pi's reason instead of a hook timeout. */
 const DEFAULT_HOOK_DEADLINE_MS = 55 * 60_000;
-const DEFAULT_WATCHDOG_IDLE_MS = 180_000;
+const DEFAULT_WATCHDOG_IDLE_MS = 900_000;
+const WATCHDOG_SLICE_MS = 60_000;
+const HOST_SLEEP_TOLERANCE_MS = 15_000;
+const DEFAULT_SILENCE_STATUS_MS = 15_000;
 const DEFAULT_RETRY_STORM_LIMIT_MS = 60_000;
 const MAX_WATCHDOG_STRETCH_MS = 30 * 60_000;
 const TERMINAL_TOOL_STATUSES = new Set(["completed", "failed", "cancelled", "canceled"]);
@@ -55,6 +58,8 @@ export interface TurnBridgeOptions {
 	parkBatchMs?: number;
 	hookDeadlineMs?: number;
 	watchdogIdleMs?: number;
+	/** Milliseconds of ACP silence before updating `onWorkingStatus`; 0 disables (default 15000). */
+	silenceStatusMs?: number;
 	/** Milliseconds of sustained silent 429/5xx retries in Agy's log before failing fast; 0 disables. */
 	retryStormLimitMs?: number;
 	/** Wait for `PostToolUse` hook output for native Agy subagents (requires `installPostToolUse: true`). */
@@ -151,7 +156,12 @@ interface ActiveBridge {
 	detachedMcpCalls: Map<string, ParkedMcpCall>;
 	parkBatchTimer: NodeJS.Timeout | null;
 	watchdogTimer: NodeJS.Timeout | null;
+	watchdogElapsedMs: number;
 	watchdogStretchMs: number;
+	silenceStatusTimer: NodeJS.Timeout | null;
+	silenceElapsedMs: number;
+	showingSilenceStatus: boolean;
+	retryStatus: { attempts: number; detail: string } | null;
 	logMonitor: AgyLogMonitor | null;
 	activePermissions: number;
 	activeElicitations: number;
@@ -193,6 +203,7 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 			: requestedBatchMs;
 	const hookDeadlineMs = options.hookDeadlineMs ?? DEFAULT_HOOK_DEADLINE_MS;
 	const watchdogIdleMs = options.watchdogIdleMs ?? DEFAULT_WATCHDOG_IDLE_MS;
+	const silenceStatusMs = options.silenceStatusMs ?? DEFAULT_SILENCE_STATUS_MS;
 	const retryStormLimitMs = options.retryStormLimitMs ?? DEFAULT_RETRY_STORM_LIMIT_MS;
 	const protectedGatePaths = options.protectedGatePaths ?? [];
 	const mcpPatterns = options.mcpToolPatterns ?? [];
@@ -484,6 +495,26 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 		}
 	};
 
+	const clearSilenceStatus = (bridge: ActiveBridge, clearLabel = false): void => {
+		if (bridge.silenceStatusTimer) {
+			clearTimeout(bridge.silenceStatusTimer);
+			bridge.silenceStatusTimer = null;
+		}
+		bridge.silenceElapsedMs = 0;
+		if (clearLabel && bridge.showingSilenceStatus) {
+			bridge.showingSilenceStatus = false;
+			options.onWorkingStatus?.(undefined);
+		}
+	};
+
+	const hasOpenForegroundTool = (bridge: ActiveBridge): boolean => {
+		for (const tool of bridge.tools.values()) {
+			const status = tool.status?.trim().toLowerCase();
+			if (!status || !TERMINAL_TOOL_STATUSES.has(status)) return true;
+		}
+		return false;
+	};
+
 	const isWatchdogPaused = (bridge: ActiveBridge): boolean =>
 		bridge.pendingParks.length > 0 ||
 		bridge.awaitingResults.size > 0 ||
@@ -492,23 +523,76 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 		bridge.detachedMcpCalls.size > 0 ||
 		bridge.activePermissions > 0 ||
 		bridge.activeElicitations > 0 ||
+		hasOpenForegroundTool(bridge) ||
 		options.isBusy?.() === true;
 
-	const armWatchdog = (bridge: ActiveBridge): void => {
+	const scheduleSilenceStatus = (bridge: ActiveBridge): void => {
+		if (bridge.silenceStatusTimer) {
+			clearTimeout(bridge.silenceStatusTimer);
+			bridge.silenceStatusTimer = null;
+		}
+		if (!options.onWorkingStatus || silenceStatusMs <= 0 || bridge.aborted || activeBridge !== bridge) return;
+		bridge.silenceStatusTimer = setTimeout(() => {
+			bridge.silenceStatusTimer = null;
+			if (bridge.aborted || activeBridge !== bridge) return;
+			if (isWatchdogPaused(bridge) || !bridge.writer || bridge.writer.isSettled) {
+				bridge.silenceElapsedMs = 0;
+				scheduleSilenceStatus(bridge);
+				return;
+			}
+			bridge.silenceElapsedMs += silenceStatusMs;
+			const seconds = Math.max(1, Math.round(bridge.silenceElapsedMs / 1_000));
+			bridge.showingSilenceStatus = true;
+			const label = bridge.retryStatus
+				? `Antigravity: retrying (attempt ${bridge.retryStatus.attempts}, ${seconds}s)…`
+				: `Antigravity: waiting for response (${seconds}s)…`;
+			options.onWorkingStatus?.(label);
+			scheduleSilenceStatus(bridge);
+		}, silenceStatusMs);
+		bridge.silenceStatusTimer.unref();
+	};
+
+	const armSilenceStatus = (bridge: ActiveBridge, clearLabel = false): void => {
+		clearSilenceStatus(bridge, clearLabel);
+		scheduleSilenceStatus(bridge);
+	};
+
+	const scheduleWatchdogSlice = (bridge: ActiveBridge): void => {
 		clearWatchdog(bridge);
 		if (watchdogIdleMs <= 0 || bridge.aborted || activeBridge !== bridge) return;
 		const effectiveMs = Math.min(MAX_WATCHDOG_STRETCH_MS, Math.max(watchdogIdleMs, bridge.watchdogStretchMs));
+		const remaining = Math.max(1, effectiveMs - bridge.watchdogElapsedMs);
+		const delay = Math.min(remaining, WATCHDOG_SLICE_MS);
+		const sliceStartedAt = Date.now();
 		bridge.watchdogTimer = setTimeout(() => {
 			bridge.watchdogTimer = null;
 			if (bridge.aborted || activeBridge !== bridge) return;
+			const now = Date.now();
+			// Host sleep/wake jumps wall-clock time past the slice; treat wake as fresh activity.
+			if (now - sliceStartedAt > delay + HOST_SLEEP_TOLERANCE_MS) {
+				bridge.watchdogElapsedMs = 0;
+				scheduleWatchdogSlice(bridge);
+				return;
+			}
 			if (isWatchdogPaused(bridge)) {
-				armWatchdog(bridge);
+				bridge.watchdogElapsedMs = 0;
+				scheduleWatchdogSlice(bridge);
+				return;
+			}
+			bridge.watchdogElapsedMs += delay;
+			if (bridge.watchdogElapsedMs < effectiveMs) {
+				scheduleWatchdogSlice(bridge);
 				return;
 			}
 			const seconds = Math.max(1, Math.round(effectiveMs / 1_000));
 			failBridgeRateLimit(bridge, `Antigravity stalled (timed out with no output for ${seconds}s).`);
-		}, effectiveMs);
+		}, delay);
 		bridge.watchdogTimer.unref();
+	};
+
+	const armWatchdog = (bridge: ActiveBridge): void => {
+		bridge.watchdogElapsedMs = 0;
+		scheduleWatchdogSlice(bridge);
 	};
 
 	const clearBridge = (
@@ -520,6 +604,9 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 			bridge.parkBatchTimer = null;
 		}
 		clearWatchdog(bridge);
+		clearSilenceStatus(bridge);
+		bridge.showingSilenceStatus = false;
+		bridge.retryStatus = null;
 		bridge.logMonitor?.stop();
 		bridge.logMonitor = null;
 		bridge.detachSignal?.();
@@ -592,7 +679,9 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 			return;
 		}
 		if (update.type === "tool_call" || update.type === "tool_call_update") {
+			bridge.retryStatus = null;
 			bridge.logMonitor?.noteProgress();
+			armSilenceStatus(bridge, true);
 			const tool = mergeToolUpdate(bridge.tools.get(update.toolCallId), update);
 			bridge.tools.set(update.toolCallId, tool);
 			if (isRecord(tool.rawInput)) {
@@ -622,7 +711,9 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 			return;
 		}
 		if (update.type !== "agent_message_chunk" && update.type !== "agent_thought_chunk") return;
+		bridge.retryStatus = null;
 		bridge.logMonitor?.noteProgress();
+		armSilenceStatus(bridge, true);
 		if (update.messageId) bridge.messageId = update.messageId;
 		if (!bridge.writer || bridge.writer.isSettled) {
 			bridge.bufferedUpdates.push(update);
@@ -703,11 +794,20 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 		const generation = ++bridge.promptGeneration;
 		const guardedPrompt = guardPromptBlockSize(prompt);
 		armWatchdog(bridge);
+		armSilenceStatus(bridge);
 		const logFile = bridge.transport.logFile?.();
 		if (logFile && retryStormLimitMs > 0) {
 			bridge.logMonitor ??= new AgyLogMonitor({
 				logFile,
 				retryStormLimitMs,
+				onRetry: (event) => {
+					if (bridge.aborted || activeBridge !== bridge) return;
+					bridge.retryStatus = event;
+					if (!isWatchdogPaused(bridge) && bridge.writer && !bridge.writer.isSettled) {
+						bridge.showingSilenceStatus = true;
+						options.onWorkingStatus?.(`Antigravity: retrying (attempt ${event.attempts})…`);
+					}
+				},
 				onStorm: (event) => {
 					if (bridge.aborted || activeBridge !== bridge) return;
 					const seconds = Math.max(1, Math.round(event.elapsedMs / 1_000));
@@ -756,6 +856,7 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 		if (bridge.appliedThoughtLevel) message.providerThinkingLevel = bridge.appliedThoughtLevel;
 
 		if (phase.kind === "parked") {
+			clearSilenceStatus(bridge, true);
 			bridge.warningFilter.flush((kind, text) => writer.append(kind, text));
 			bridge.stepCount += 1;
 			for (const park of phase.hooks) {
@@ -943,6 +1044,7 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 		}
 		flushBufferedUpdates(bridge);
 		armWatchdog(bridge);
+		armSilenceStatus(bridge);
 		const phase = await awaitBridgePhase(bridge);
 		settlePhase(bridge, phase, writer, message, context);
 		return true;
@@ -979,7 +1081,12 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 			detachedMcpCalls: new Map(),
 			parkBatchTimer: null,
 			watchdogTimer: null,
+			watchdogElapsedMs: 0,
 			watchdogStretchMs: 0,
+			silenceStatusTimer: null,
+			silenceElapsedMs: 0,
+			showingSilenceStatus: false,
+			retryStatus: null,
 			logMonitor: null,
 			activePermissions: 0,
 			activeElicitations: 0,

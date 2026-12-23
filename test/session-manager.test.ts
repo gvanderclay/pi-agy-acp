@@ -287,6 +287,69 @@ test("idle stall watchdog cancels silent turns, resets on updates, and pauses wh
 	assert.match(message.errorMessage ?? "", /stalled/i);
 });
 
+test("idle stall watchdog pauses on open foreground tools, runs in 60s slices, and updates working status during silence", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const statuses: Array<string | undefined> = [];
+	const { sessions, emit } = setup(t);
+	const bridge = createTurnBridge(
+		{
+			parkBatchMs: 0,
+			watchdogIdleMs: 120_000,
+			silenceStatusMs: 15_000,
+			onWorkingStatus: (label) => statuses.push(label),
+		},
+		sessions,
+	);
+	t.after(async () => {
+		bridge.abandonParkedTurn();
+		await bridge.dispose();
+	});
+	const transport = await sessions.getTransport();
+	let aborted = false;
+	transport.prompt = async ({ signal }) => {
+		await new Promise<void>((resolve) => {
+			signal?.addEventListener("abort", () => {
+				aborted = true;
+				resolve();
+			}, { once: true });
+		});
+		return { stopReason: "cancelled", usage: undefined };
+	};
+	const { sessionId } = await sessions.acquireSession(noServers, [], model);
+	const message = newAssistantMessage(model);
+	const writer = createMessageWriter(createAssistantMessageEventStream(), message);
+	const pending = bridge.startTurn(
+		{ model, message, writer, context: normalizeContext({ messages: [] }) },
+		transport,
+		sessionId,
+		[{ type: "text", text: "edit big file" }],
+	);
+
+	// Silence updates the working spinner every 15s without firing the 120s watchdog.
+	t.mock.timers.tick(15_000);
+	assert.equal(statuses.at(-1), "Antigravity: waiting for response (15s)…");
+	t.mock.timers.tick(15_000);
+	assert.equal(statuses.at(-1), "Antigravity: waiting for response (30s)…");
+	assert.equal(aborted, false);
+
+	// An open foreground tool clears the silence label, shows its title, and pauses the watchdog past 120s.
+	emit({ type: "tool_call", toolCallId: "tc-1", name: "run_command", title: "cargo check", status: "in_progress", rawOutput: undefined, content: undefined });
+	assert.equal(statuses.at(-1), "Antigravity: cargo check");
+	t.mock.timers.tick(180_000);
+	assert.equal(aborted, false);
+
+	// Completing the foreground tool resumes the 120s sliced watchdog.
+	emit({ type: "tool_call_update", toolCallId: "tc-1", title: undefined, status: "completed", rawOutput: undefined, content: undefined });
+	assert.equal(statuses.at(-1), undefined);
+	t.mock.timers.tick(60_000);
+	assert.equal(aborted, false);
+	t.mock.timers.tick(60_000);
+	await pending;
+	assert.equal(aborted, true);
+	assert.equal(message.stopReason, "error");
+	assert.match(message.errorMessage ?? "", /stalled.*120s/i);
+});
+
 test("session-only mode changes reset on clearSessionMode while persisted changes update defaultMode", async (t) => {
 	const { sessions } = setup(t, { agyMode: "default" });
 	const transport = await sessions.getTransport();

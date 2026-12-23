@@ -99,7 +99,7 @@ with Pi permission gating and no MCP server.
 | `sideRequestModel` | `"<provider>/<modelId>"` | unset | Opt-in non-Agy model for stateless Pi side requests (titles, summaries, handoffs). Rejects `agy-native/*` and Pi virtual/router models. |
 | `processPerSession` | `boolean` | `true` | Passes `--process-per-session` to `agy acp`. |
 | `idleReleaseMinutes` | `number` (integer `>= 0`) | `30` | Releases idle `agy acp` workers after this many quiet minutes (`0` disables). Deferred during active turns, temporary probes, or observed activity; the next turn transparently resumes via `session/resume`. |
-| `watchdogIdleMs` | `number` | `180000` | Idle stall timeout for an active turn with no ACP updates (`0` disables; positive values clamp to `10000`–`3600000` ms). Paused while waiting on Pi approvals, MCP calls, permission/elicitation dialogs, or active Agy subagents/tasks. |
+| `watchdogIdleMs` | `number` | `900000` | Idle stall timeout for an active turn with no ACP updates (`0` disables; positive values clamp to `10000`–`3600000` ms). Runs in 60s sleep-safe slices and pauses while waiting on Pi approvals, MCP calls, open foreground tools, permission/elicitation dialogs, or active Agy subagents/tasks. |
 | `mcpPreDetachMs` | `number` | `0` | Optional early-detach timer before Agy's ~180s MCP timeout. `0` disables; positive values clamp to `5000`–`175000` ms. |
 | `mcpProgressIntervalMs` | `number` | `15000` | Interval for SSE progress/keepalive frames on open MCP calls. Clamped to `1000`–`60000` ms. |
 | `contextWindow` | `number` | unset | Optional context window override, clamped to `65537`–`1048576`. Defaults are `512000` (Gemini), `200000` (Claude), and `128000` (GPT). |

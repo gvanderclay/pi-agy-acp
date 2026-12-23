@@ -248,11 +248,17 @@ export interface LogStormEvent {
 	elapsedMs: number;
 }
 
+export interface LogRetryEvent {
+	attempts: number;
+	detail: string;
+}
+
 export interface AgyLogMonitorOptions {
 	logFile: string;
 	retryStormLimitMs: number;
 	pollIntervalMs?: number;
 	onStorm: (event: LogStormEvent) => void;
+	onRetry?: (event: LogRetryEvent) => void;
 }
 
 /**
@@ -266,6 +272,7 @@ export class AgyLogMonitor {
 	private readonly retryStormLimitMs: number;
 	private readonly pollIntervalMs: number;
 	private readonly onStorm: (event: LogStormEvent) => void;
+	private readonly onRetry?: (event: LogRetryEvent) => void;
 	private readonly tails = new Map<string, TailState>();
 	private timer: NodeJS.Timeout | undefined;
 	private firstRetryAt: number | undefined;
@@ -279,6 +286,7 @@ export class AgyLogMonitor {
 		this.retryStormLimitMs = options.retryStormLimitMs;
 		this.pollIntervalMs = options.pollIntervalMs ?? 2_000;
 		this.onStorm = options.onStorm;
+		this.onRetry = options.onRetry;
 	}
 
 	private discoverLogFiles(): string[] {
@@ -402,6 +410,7 @@ export class AgyLogMonitor {
 				this.firstRetryAt ??= Date.now();
 				this.attempts = Math.max(this.attempts + 1, Number.isFinite(attemptNum) ? attemptNum : 1);
 				this.lastDetail = detail;
+				this.onRetry?.({ attempts: this.attempts, detail });
 			}
 			return;
 		}
