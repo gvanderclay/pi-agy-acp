@@ -1074,3 +1074,52 @@ test("configured Pi tools are projected over MCP, auto-approved in PreToolUse, a
 		await handle.dispose();
 	}
 });
+
+test("mid-turn retry after a post-tool stall continues the warm ACP session instead of failing with no prompt content", async () => {
+	const { transport, send, handle } = setup({ watchdogIdleMs: 100 });
+	let promptCalls = 0;
+	transport.promptImpl = async (req) => {
+		promptCalls += 1;
+		if (promptCalls === 1) {
+			const decision = await transport.hook(
+				{ id: "tc-edit-1", name: "edit_file", args: { Path: "/tmp/watch.rs", Target: "a", Replacement: "b" } },
+				req.sessionId,
+			);
+			assert.equal(decision.decision, "auto_approve");
+			// Stall after tool execution until the watchdog aborts the in-flight prompt.
+			await new Promise<void>((resolve) => {
+				req.signal?.addEventListener("abort", () => resolve(), { once: true });
+			});
+			return { stopReason: "cancelled", usage: USAGE };
+		}
+		transport.text(req.sessionId, "Finished watch.rs conversion.");
+		return { stopReason: "end_turn", usage: USAGE };
+	};
+	try {
+		const first = user("convert watch.rs", 1);
+		const parked = await send([first]);
+		assert.equal(parked.stopReason, "toolUse");
+
+		// Step 2: Pi returns the tool result and resumes the parked turn, which then stalls on the watchdog.
+		const result = toolResult(parked, "Edited /tmp/watch.rs", false, 3);
+		const stalled = await send([first, parked, result]);
+		assert.equal(stalled.stopReason, "error");
+		assert.match(stalled.errorMessage ?? "", /Antigravity stalled/);
+
+		// Step 3: Pi auto-retries by omitting the failed assistant message and re-invoking with the same tail.
+		const recovered = await send([first, parked, result]);
+		assert.equal(recovered.stopReason, "stop", recovered.errorMessage);
+		assert.equal(textOf(recovered), "Finished watch.rs conversion.");
+		assert.equal(transport.createdSessions.length, 1);
+		assert.equal(transport.prompts.length, 2);
+		assert.equal(transport.prompts[1]!.sessionId, transport.prompts[0]!.sessionId);
+		assert.deepEqual(transport.prompts[1]!.prompt, [{ type: "text", text: "Continue from where you left off." }]);
+
+		// A turn with no new user message after a completed reply still fails with no prompt content.
+		const empty = await send([first, parked, result, recovered]);
+		assert.equal(empty.stopReason, "error");
+		assert.equal(empty.errorMessage, "No prompt content found to send to Antigravity.");
+	} finally {
+		await handle.dispose();
+	}
+});

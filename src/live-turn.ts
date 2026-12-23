@@ -1,13 +1,30 @@
 /** A positively identified foreground generation. Each host owns its own request classifier. */
-import type { Api, AssistantMessage, Model, SimpleStreamOptions, TranscriptContext } from "@earendil-works/pi-ai";
+import type { Api, AssistantMessage, Message, Model, SimpleStreamOptions, TranscriptContext } from "@earendil-works/pi-ai";
 import type { AcpPromptBlock } from "./acp-wire.ts";
 import { forwardable } from "./approval.ts";
 import type { TurnBridge } from "./bridge-turn.ts";
 import { buildCrossProviderHandoff } from "./handoff.ts";
+import { AGY_PROVIDER_ID } from "./models.ts";
 import { userMessagesToPromptBlocks } from "./prompt.ts";
 import type { SessionAcquisition, SessionManager, SessionView } from "./session-manager.ts";
 import { errorMessage, type MessageWriter } from "./stream-writer.ts";
 import { latestAgyTurnMark, validateTurnContinuity } from "./tos-policy.ts";
+
+const INTERRUPTED_TOOL_ROUND_CONTINUATION = "Continue from where you left off.";
+
+function isInterruptedToolRoundRetry(messages: readonly Message[]): boolean {
+	const lastAssistantIdx = messages.findLastIndex((m) => m.role === "assistant");
+	if (lastAssistantIdx < 0) return false;
+	const lastAssistant = messages[lastAssistantIdx]!;
+	if (
+		lastAssistant.role !== "assistant" ||
+		lastAssistant.provider !== AGY_PROVIDER_ID ||
+		lastAssistant.stopReason !== "toolUse"
+	) {
+		return false;
+	}
+	return messages.slice(lastAssistantIdx + 1).some((m) => m.role === "toolResult");
+}
 
 export async function runLiveTurn(
 	sessions: SessionManager,
@@ -58,10 +75,17 @@ export async function runLiveTurn(
 			writer.fail("error", "This Antigravity tool call is no longer active. Start a new conversation.");
 			return;
 		}
-		const userBlocks = userMessagesToPromptBlocks(continuity.unseenUsers, options);
+		let userBlocks = userMessagesToPromptBlocks(continuity.unseenUsers, options);
 		if (userBlocks.length === 0) {
-			writer.fail("error", "No prompt content found to send to Antigravity.");
-			return;
+			// Pi auto-retries mid-turn errors (e.g. watchdog stall, 503/429) by omitting the failed
+			// step and re-invoking with the transcript ending at toolUse + toolResult. The warm ACP
+			// session (or handoff after overflow) already has those tool results; nudge it to continue.
+			if ((mark !== undefined || continuity.handoff !== undefined) && isInterruptedToolRoundRetry(context.messages)) {
+				userBlocks = [{ type: "text", text: INTERRUPTED_TOOL_ROUND_CONTINUATION }];
+			} else {
+				writer.fail("error", "No prompt content found to send to Antigravity.");
+				return;
+			}
 		}
 		const handoffText = continuity.handoff
 			? buildCrossProviderHandoff({
