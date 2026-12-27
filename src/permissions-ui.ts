@@ -525,12 +525,19 @@ export function registerAgyEntryRenderers(pi: Pick<ExtensionAPI, "registerEntryR
 		(entry: CustomEntry<CompactedEntryData>, options: EntryRenderOptions, theme: Theme) => {
 			const data = entry.data;
 			if (!data) return undefined;
+			// Guard against legacy entries where `agy acp` emitted the CHECKPOINT summarizer call's
+			// total usage (>= tokensBefore) instead of the post-compaction context window.
+			const hasValidAfter =
+				data.contextAfter !== undefined &&
+				(data.tokensBefore === undefined || data.contextAfter.used < data.tokensBefore);
 			const meta: string[] = [];
-			if (data.tokensBefore !== undefined && data.contextAfter) {
-				meta.push(`context ${formatCompactTokens(data.tokensBefore)} → ${formatCompactTokens(data.contextAfter.used)}`);
-			} else if (data.contextAfter) {
+			if (data.tokensBefore !== undefined && hasValidAfter) {
+				meta.push(`context ${formatCompactTokens(data.tokensBefore)} → ${formatCompactTokens(data.contextAfter!.used)}`);
+			} else if (data.tokensBefore !== undefined) {
+				meta.push(`from ${formatCompactTokens(data.tokensBefore)}`);
+			} else if (hasValidAfter) {
 				meta.push(
-					`context ${formatCompactTokens(data.contextAfter.used)} / ${formatCompactTokens(data.contextAfter.size)}`,
+					`context ${formatCompactTokens(data.contextAfter!.used)} / ${formatCompactTokens(data.contextAfter!.size)}`,
 				);
 			}
 			if (data.durationMs !== undefined) {
@@ -544,14 +551,23 @@ export function registerAgyEntryRenderers(pi: Pick<ExtensionAPI, "registerEntryR
 			const summaryLines = data.summary?.trim() ? visibleText(data.summary.trim()).split("\n") : [];
 			if (options.expanded) {
 				lines.push(theme.fg("muted", `  session: ${visibleText(data.acpSessionId)}`));
-				if (data.contextAfter && data.contextAfter.size > 0) {
-					const pct = Math.round((data.contextAfter.used / data.contextAfter.size) * 100);
+				if (hasValidAfter && data.contextAfter!.size > 0) {
+					const pct = Math.round((data.contextAfter!.used / data.contextAfter!.size) * 100);
 					lines.push(
 						theme.fg(
 							"muted",
-							`  context: ${formatCompactTokens(data.contextAfter.used)} / ${formatCompactTokens(data.contextAfter.size)} (${pct}%)`,
+							`  context: ${formatCompactTokens(data.contextAfter!.used)} / ${formatCompactTokens(data.contextAfter!.size)} (${pct}%)`,
 						),
 					);
+				} else if (data.tokensBefore !== undefined) {
+					lines.push(
+						theme.fg(
+							"muted",
+							`  before: ${formatCompactTokens(data.tokensBefore)} (new context size reports on next turn)`,
+						),
+					);
+				} else {
+					lines.push(theme.fg("muted", "  context: updates on next turn"));
 				}
 				for (const line of summaryLines) {
 					lines.push(`  ${line}`);

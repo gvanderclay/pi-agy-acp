@@ -1031,29 +1031,35 @@ async function runCompact(ctx: ExtensionCommandContext, deps: AgyCommandDeps, re
 		notify(ctx, `Antigravity compaction failed: ${result.message}`, "error");
 		return;
 	}
+	const validContextAfter =
+		result.contextUsage && (tokensBefore === undefined || result.contextUsage.used < tokensBefore)
+			? result.contextUsage
+			: undefined;
 	const entryData: CompactedEntryData = {
 		acpSessionId: result.sessionId,
 		durationMs: result.durationMs,
 		...(tokensBefore !== undefined ? { tokensBefore } : {}),
-		...(result.contextUsage ? { contextAfter: result.contextUsage } : {}),
+		...(validContextAfter ? { contextAfter: validContextAfter } : {}),
 		...(result.summary ? { summary: result.summary } : {}),
 		timestamp: Date.now(),
 	};
 	deps.appendEntry(COMPACTED_SESSION_ENTRY_TYPE, entryData);
 	deps.onCompacted?.({
 		sessionId: result.sessionId,
-		...(result.contextUsage ? { contextUsage: result.contextUsage } : {}),
+		...(validContextAfter ? { contextUsage: validContextAfter } : {}),
 		durationMs: result.durationMs,
 	});
 	// In Pi TUI with entry renderers active, `appendEntry` immediately renders the durable card.
 	// Emit a status/text notification in RPC, print/JSON, or when no entry renderer is active.
 	if (!deps.rendersCompactionCard || ctx.mode !== "tui" || !ctx.hasUI) {
 		const details: string[] = [];
-		if (tokensBefore !== undefined && result.contextUsage) {
-			details.push(`context ${formatCompactTokens(tokensBefore)} → ${formatCompactTokens(result.contextUsage.used)}`);
-		} else if (result.contextUsage) {
+		if (tokensBefore !== undefined && validContextAfter) {
+			details.push(`context ${formatCompactTokens(tokensBefore)} → ${formatCompactTokens(validContextAfter.used)}`);
+		} else if (tokensBefore !== undefined) {
+			details.push(`from ${formatCompactTokens(tokensBefore)}`);
+		} else if (validContextAfter) {
 			details.push(
-				`context ${formatCompactTokens(result.contextUsage.used)} / ${formatCompactTokens(result.contextUsage.size)}`,
+				`context ${formatCompactTokens(validContextAfter.used)} / ${formatCompactTokens(validContextAfter.size)}`,
 			);
 		}
 		details.push(`took ${formatCompactDuration(result.durationMs)}`);

@@ -418,7 +418,7 @@ test("compactSession always sends bare ACP /compact when advertised and skips ot
 	assert.deepEqual(prompts.at(-1), { sessionId: "parent", text: "/compact" });
 });
 
-test("compactSession treats silent CHECKPOINT end_turn as compacted, forwards usage_update, and handles cancel/error", async (t) => {
+test("compactSession treats silent CHECKPOINT end_turn as compacted, ignores summarizer usage_update, and handles cancel/error", async (t) => {
 	const contextUpdates: Array<{ used: number; size: number; sessionId: string }> = [];
 	const { sessions, turn, emit } = setup(t, {
 		getSessionView: () => ({ branchMark: mark, retired: new Set(), latestTimestamp: () => 10 }),
@@ -431,10 +431,11 @@ test("compactSession treats silent CHECKPOINT end_turn as compacted, forwards us
 	];
 
 	// Bare ACP /compact on an idle-released session resumes first, creates a CHECKPOINT step,
+	// emits a usage_update for the summarizer call itself (e.g. 316k for a 312k session),
 	// and returns end_turn with zero agent_message_chunk frames.
 	const coldPhases: string[] = [];
 	transport.prompt = async () => {
-		emit({ type: "usage_update", used: 14_200, size: 1_048_576 });
+		emit({ type: "usage_update", used: 316_394, size: 1_048_576 });
 		return { stopReason: "end_turn", usage: undefined };
 	};
 	const silent = await sessions.compactSession({ onPhase: (phase) => coldPhases.push(phase) });
@@ -442,25 +443,32 @@ test("compactSession treats silent CHECKPOINT end_turn as compacted, forwards us
 	assert.equal(silent.status, "compacted");
 	assert.equal(silent.sessionId, "parent");
 	assert.equal(silent.summary, undefined);
-	assert.deepEqual(silent.contextUsage, { used: 14_200, size: 1_048_576 });
-	assert.deepEqual(contextUpdates, [{ used: 14_200, size: 1_048_576, sessionId: "parent" }]);
+	assert.equal(silent.contextUsage, undefined);
+	assert.deepEqual(contextUpdates, [], "bare /compact summarizer usage_update must not clobber context usage");
 	await turn();
 
-	// Clean silent end_turn even without usage_update still reports compacted (not skipped).
+	// Clean silent end_turn without usage_update still reports compacted (not skipped).
 	transport.prompt = async () => ({ stopReason: "end_turn", usage: undefined });
 	const bare = await sessions.compactSession();
 	assert.equal(bare.status, "compacted");
 	assert.equal(bare.summary, undefined);
 	assert.equal(bare.contextUsage, undefined);
 
-	// /agy run /compact (runSlashCommand) also forwards usage_update.
+	// Bare `/agy run /compact` also ignores summarizer usage_update, while `/compact <text>` and other commands forward it.
 	contextUpdates.length = 0;
 	transport.prompt = async () => {
-		emit({ type: "usage_update", used: 9_500, size: 1_048_576 });
+		emit({ type: "usage_update", used: 316_394, size: 1_048_576 });
 		return { stopReason: "end_turn", usage: undefined };
 	};
 	await sessions.runSlashCommand("/compact");
-	assert.deepEqual(contextUpdates, [{ used: 9_500, size: 1_048_576, sessionId: "parent" }]);
+	assert.deepEqual(contextUpdates, []);
+
+	transport.prompt = async () => {
+		emit({ type: "usage_update", used: 25_200, size: 1_048_576 });
+		return { stopReason: "end_turn", usage: undefined };
+	};
+	await sessions.runSlashCommand("/compact continue working");
+	assert.deepEqual(contextUpdates, [{ used: 25_200, size: 1_048_576, sessionId: "parent" }]);
 
 	// Abort returns cancelled cleanly.
 	const controller = new AbortController();

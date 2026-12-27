@@ -492,13 +492,14 @@ export class SessionManager {
 				const advertised = commands?.map((cmd) => `/${cmd.name}`).join(", ") || "none";
 				throw new Error(`Antigravity did not advertise '/${name}'. Available: ${advertised}.`);
 			}
+			const isBareCompact = normalized === "/compact";
 			const chunks: string[] = [];
 			await this.withInternalCommand(
 				sessionId,
 				async () => {
 					transport.setUpdateListener(sessionId, (update) => {
 						if (update.type === "agent_message_chunk") chunks.push(update.text);
-						else if (update.type === "usage_update" && update.size > 0) {
+						else if (!isBareCompact && update.type === "usage_update" && update.size > 0) {
 							this.options.onContextUsage?.({ used: Math.max(0, update.used), size: update.size, sessionId });
 						}
 					});
@@ -884,22 +885,19 @@ export class SessionManager {
 			const chunks: string[] = [];
 			const warningFilter = new WarningLineFilter();
 			let filterError: string | undefined;
-			let contextUsage: CompactContextUsage | undefined;
 			let promptResult: AcpPromptResult | undefined;
 			await this.withInternalCommand(
 				targetSessionId,
 				async () => {
+					// Verified on live `agy acp`: during bare `/compact`, the server emits `usage_update`
+					// for the CHECKPOINT summarizer LLM call itself (`input + cache_read + output`, which
+					// exceeds pre-compaction context), not the post-compaction context window (which only
+					// reports on the next prompt turn). Ignore `usage_update` here so we neither clobber
+					// the statusline nor display `312k → 316k` on the checkpoint card.
 					transport.setUpdateListener(targetSessionId, (update) => {
 						if (update.type === "agent_message_chunk") {
 							const err = warningFilter.push("text", update.text, (_kind, value) => chunks.push(value));
 							if (err) filterError ??= err;
-						} else if (update.type === "usage_update" && update.size > 0) {
-							contextUsage = { used: Math.max(0, update.used), size: update.size };
-							this.options.onContextUsage?.({
-								used: contextUsage.used,
-								size: contextUsage.size,
-								sessionId: targetSessionId,
-							});
 						}
 					});
 					try {
@@ -952,7 +950,6 @@ export class SessionManager {
 				status: "compacted",
 				sessionId: targetSessionId,
 				...(summary ? { summary } : {}),
-				...(contextUsage ? { contextUsage } : {}),
 				...(turnUsage ? { turnUsage } : {}),
 				durationMs: Math.max(0, Date.now() - startedAt),
 			};

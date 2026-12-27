@@ -396,4 +396,36 @@ test("agy-native-compacted entry renderer displays checkpoint stats, summary pre
 
 	const narrow = renderer!(entry, { expanded: false }, theme).render(24);
 	assert.ok(narrow.every((line: string) => stripVTControlCharacters(line).length <= 24));
+
+	// Bare /compact (no post-compaction usage yet) and legacy entries with summarizer usage (>= tokensBefore)
+	// render `from 312k` instead of misleading `312k → 316k`.
+	const bareEntry = {
+		type: "custom",
+		customType: COMPACTED_SESSION_ENTRY_TYPE,
+		data: {
+			acpSessionId: "acp-bare-1",
+			durationMs: 26_811,
+			tokensBefore: 312_022,
+			contextAfter: { used: 316_394, size: 1_048_576 },
+			timestamp: 2_000,
+		},
+	};
+	const bareCollapsed = renderer!(bareEntry, { expanded: false }, theme).render(100);
+	assert.match(bareCollapsed[0]!, /Compacted Antigravity checkpoint \(from 312k · took 27s\) · ctrl\+o for details/);
+	assert.doesNotMatch(bareCollapsed.join("\n"), /316k/);
+	const bareExpanded = renderer!(bareEntry, { expanded: true }, theme).render(100);
+	assert.match(bareExpanded.join("\n"), /before: 312k \(new context size reports on next turn\)/);
+	assert.doesNotMatch(bareExpanded.join("\n"), /316k/);
+
+	// Cold-resume checkpoint with no prior usage measurement.
+	const coldEntry = {
+		type: "custom",
+		customType: COMPACTED_SESSION_ENTRY_TYPE,
+		data: { acpSessionId: "acp-cold-1", durationMs: 4_000, timestamp: 3_000 },
+	};
+	assert.match(
+		renderer!(coldEntry, { expanded: false }, theme).render(100)[0]!,
+		/Compacted Antigravity checkpoint \(took 4\.0s\) · ctrl\+o for details/,
+	);
+	assert.match(renderer!(coldEntry, { expanded: true }, theme).render(100).join("\n"), /context: updates on next turn/);
 });

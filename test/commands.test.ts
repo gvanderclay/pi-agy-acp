@@ -1284,12 +1284,23 @@ test("/agy compact mounts TUI loader with phase updates, Esc cancel, silent CHEC
 	assert.equal(argsHarness.notifications.at(-1)?.type, "error");
 	assert.match(argsHarness.notifications.at(-1)?.message ?? "", /takes no arguments/i);
 
-	// 4) RPC mode sets and clears transient setStatus and emits progress + completion notifications.
+	// 4) RPC mode sets and clears transient setStatus, emits progress + completion notices (`from 312k`),
+	// and strips non-decreasing contextUsage (summarizer call total >= tokensBefore).
 	const statuses: Array<{ key: string; text: string | undefined }> = [];
+	const rpcEntries: Array<{ customType: string; data: unknown }> = [];
+	const rpcCompacted: unknown[] = [];
 	const { deps: rpcDeps } = stubDeps(t, {
 		rendersCompactionCard: true,
+		getLastContextUsed: () => 312_022,
+		appendEntry: (customType, data) => rpcEntries.push({ customType, data }),
+		onCompacted: (event) => rpcCompacted.push(event),
 		handle: stubHandle({
-			compactSession: async () => ({ status: "compacted", sessionId: "s-rpc", durationMs: 800 }),
+			compactSession: async () => ({
+				status: "compacted",
+				sessionId: "s-rpc",
+				contextUsage: { used: 316_394, size: 1_048_576 },
+				durationMs: 26_800,
+			}),
 		}),
 	});
 	const rpcHarness = makeCtx();
@@ -1302,7 +1313,9 @@ test("/agy compact mounts TUI loader with phase updates, Esc cancel, silent CHEC
 		{ key: "agy-compact", text: undefined },
 	]);
 	assert.match(rpcHarness.notifications[0]?.message ?? "", /Compacting Antigravity session/);
-	assert.match(rpcHarness.notifications.at(-1)?.message ?? "", /Antigravity session compacted \(took 800ms\)\./);
+	assert.match(rpcHarness.notifications.at(-1)?.message ?? "", /Antigravity session compacted \(from 312k · took 27s\)\./);
+	assert.equal((rpcEntries[0]?.data as { contextAfter?: unknown }).contextAfter, undefined);
+	assert.deepEqual(rpcCompacted, [{ sessionId: "s-rpc", durationMs: 26_800 }]);
 
 	// 5) /agy run and /agy btw support Esc cancel via TUI loader, and registerAgyCommands advertises compact.
 	let runSignal: AbortSignal | undefined;
