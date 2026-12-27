@@ -10,6 +10,7 @@ import {
 	type AcpSessionSummary,
 	type AcpSessionUpdate,
 	type AcpTierInfo,
+	type AcpUsage,
 } from "./acp-wire.ts";
 import type { AgyMode } from "./config.ts";
 import { terminalAcpError, WarningLineFilter } from "./errors.ts";
@@ -25,6 +26,35 @@ export const LOADED_SESSION_ENTRY_TYPE = "agy-native-loaded";
 export const LOADED_SESSION_MARK_TIMESTAMP = -1;
 /** Custom entry recording Agy sessions a forked Pi session must not continue. */
 export const RETIRED_SESSION_ENTRY_TYPE = "agy-native-retired";
+/** Custom entry recording an explicit Antigravity checkpoint compaction for durable TUI display. */
+export const COMPACTED_SESSION_ENTRY_TYPE = "agy-native-compacted";
+
+export type CompactSkipReason =
+	| "turn_active"
+	| "no_session"
+	| "incompatible"
+	| "rewound"
+	| "retired"
+	| "unrecoverable"
+	| "unsupported";
+
+export interface CompactContextUsage {
+	used: number;
+	size: number;
+}
+
+export type CompactSessionResult =
+	| {
+			status: "compacted";
+			sessionId: string;
+			summary?: string;
+			contextUsage?: CompactContextUsage;
+			turnUsage?: AcpUsage;
+			durationMs: number;
+	  }
+	| { status: "skipped"; reason: CompactSkipReason; detail: string }
+	| { status: "cancelled" }
+	| { status: "error"; message: string };
 
 /** An Agy reply on the Pi branch and its optional ACP fork point. */
 export interface AgyTurnMark {
@@ -166,6 +196,8 @@ export interface SessionManagerOptions {
 	getSessionView?: () => SessionView | undefined;
 	/** Text appended to Agy's own system prompt for the conversation's session. */
 	getSystemPromptAppend?: () => string | undefined;
+	/** Receives Agy's server-side context window occupancy from ACP `usage_update` during internal commands. */
+	onContextUsage?: (usage: { used: number; size: number; sessionId: string }) => void;
 	log?: (message: string) => void;
 }
 
@@ -466,6 +498,9 @@ export class SessionManager {
 				async () => {
 					transport.setUpdateListener(sessionId, (update) => {
 						if (update.type === "agent_message_chunk") chunks.push(update.text);
+						else if (update.type === "usage_update" && update.size > 0) {
+							this.options.onContextUsage?.({ used: Math.max(0, update.used), size: update.size, sessionId });
+						}
 					});
 					try {
 						await transport.prompt({ sessionId, prompt: [{ type: "text", text: normalized }], signal: options.signal });
@@ -721,30 +756,67 @@ export class SessionManager {
 			model?: Model<Api>;
 			reasoning?: SimpleStreamOptions["reasoning"];
 			signal?: AbortSignal;
+			onPhase?: (phase: "resuming" | "compacting") => void;
 		} = {},
-	): Promise<string | undefined> {
-		if (options.signal?.aborted) return undefined;
+	): Promise<CompactSessionResult> {
+		if (options.signal?.aborted) return { status: "cancelled" };
 		const view = this.options.getSessionView?.();
-		if (view?.incompatibleReason) return undefined;
+		if (view?.incompatibleReason) {
+			return { status: "skipped", reason: "incompatible", detail: view.incompatibleReason };
+		}
 
 		let targetSessionId: string | undefined;
 		if (view) {
 			const mark = view.branchMark;
-			if (!mark) return undefined;
+			if (!mark) {
+				return {
+					status: "skipped",
+					reason: "no_session",
+					detail: "Nothing to compact yet (no Antigravity response on this branch).",
+				};
+			}
+			if (view.unrecoverable?.has(mark.acpSessionId)) {
+				return {
+					status: "skipped",
+					reason: "unrecoverable",
+					detail: "The previous Antigravity session can no longer be resumed; your next prompt will start a fresh session with a handoff.",
+				};
+			}
+			if (view.retired.has(mark.acpSessionId)) {
+				return {
+					status: "skipped",
+					reason: "retired",
+					detail: "This branch was forked from an earlier Antigravity session; send a message first to open the forked session.",
+				};
+			}
 			const atTip = view.latestTimestamp(mark.acpSessionId) === mark.timestamp;
-			if (!atTip || view.retired.has(mark.acpSessionId)) return undefined;
+			if (!atTip) {
+				return {
+					status: "skipped",
+					reason: "rewound",
+					detail: "Cannot compact a rewound branch; send a message first to fork from this point.",
+				};
+			}
 			targetSessionId = mark.acpSessionId;
 		} else {
 			targetSessionId = this.boundSession?.acpSessionId;
 		}
-		if (!targetSessionId) return undefined;
+		if (!targetSessionId) {
+			return {
+				status: "skipped",
+				reason: "no_session",
+				detail: "Nothing to compact yet (no active Antigravity session).",
+			};
+		}
 
+		const startedAt = Date.now();
 		this.clearIdleTimer();
 		this.ensureBoundSessionAlive();
 		try {
 			const transport = await this.getTransport();
 			let resumed = false;
 			if (this.boundSession?.acpSessionId !== targetSessionId) {
+				options.onPhase?.("resuming");
 				const previousModel = this.boundSession?.lastModel;
 				const previousReasoning = this.boundSession?.lastReasoning;
 				const mcpServers = await options.ensureMcpServers?.();
@@ -791,19 +863,28 @@ export class SessionManager {
 			const commands = await this.waitForAvailableCommands(
 				transport,
 				targetSessionId,
-				resumed ? 1_500 : 0,
+				resumed ? 1_500 : 250,
 				options.signal,
 			);
-			if (options.signal?.aborted || !commands?.some((command) => command.name === "compact")) return undefined;
+			if (options.signal?.aborted) return { status: "cancelled" };
+			if (commands) this.noteAvailableCommands(commands);
+			if (!commands?.some((command) => command.name === "compact")) {
+				return {
+					status: "skipped",
+					reason: "unsupported",
+					detail: "Antigravity server did not advertise /compact for this session.",
+				};
+			}
 
 			// Official Antigravity docs (https://antigravity.google/docs/cli/commands/compact.md):
-			// bare `/compact` compacts and stops without running tools, while `/compact <text>`
-			// triggers "compact and continue" and immediately runs an agent turn answering `<text>`.
-			// Always send bare `/compact` inside Pi's `session_before_compact` hook.
+			// bare `/compact` compacts and stops without running tools (creating a CHECKPOINT step
+			// without streaming a planner response), while `/compact <text>` triggers compact-and-continue.
+			options.onPhase?.("compacting");
 			const text = "/compact";
 			const chunks: string[] = [];
 			const warningFilter = new WarningLineFilter();
 			let filterError: string | undefined;
+			let contextUsage: CompactContextUsage | undefined;
 			let promptResult: AcpPromptResult | undefined;
 			await this.withInternalCommand(
 				targetSessionId,
@@ -812,6 +893,13 @@ export class SessionManager {
 						if (update.type === "agent_message_chunk") {
 							const err = warningFilter.push("text", update.text, (_kind, value) => chunks.push(value));
 							if (err) filterError ??= err;
+						} else if (update.type === "usage_update" && update.size > 0) {
+							contextUsage = { used: Math.max(0, update.used), size: update.size };
+							this.options.onContextUsage?.({
+								used: contextUsage.used,
+								size: contextUsage.size,
+								sessionId: targetSessionId,
+							});
 						}
 					});
 					try {
@@ -827,28 +915,50 @@ export class SessionManager {
 				options.signal,
 			);
 			const resolvedResult = promptResult as AcpPromptResult | undefined;
-			if (!resolvedResult || resolvedResult.stopReason === "cancelled" || resolvedResult.stopReason === "refusal" || options.signal?.aborted) {
-				return undefined;
+			if (options.signal?.aborted || resolvedResult?.stopReason === "cancelled") {
+				return { status: "cancelled" };
+			}
+			if (!resolvedResult) {
+				return { status: "error", message: "Antigravity compaction did not return a result." };
+			}
+			if (resolvedResult.stopReason === "refusal") {
+				return { status: "error", message: "Antigravity refused the /compact request." };
 			}
 			const tailError = warningFilter.finish((_kind, value) => chunks.push(value));
-			if (filterError || tailError) return undefined;
+			const filteredErr = filterError ?? tailError;
+			if (filteredErr) {
+				return { status: "error", message: filteredErr };
+			}
 			const summary = chunks.join("").trim();
-			if (!summary) return undefined;
-			const probeMessage = newAssistantMessage({
-				id: "compact",
-				name: "compact",
-				api: "agy-native",
-				provider: AGY_PROVIDER_ID,
-				baseUrl: "acp://agy-native",
-				reasoning: false,
-				input: ["text"],
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-				contextWindow: 512_000,
-				maxTokens: 65_536,
-			});
-			probeMessage.content.push({ type: "text", text: summary });
-			if (terminalAcpError(probeMessage, resolvedResult)) return undefined;
-			return summary;
+			if (summary) {
+				const probeMessage = newAssistantMessage({
+					id: "compact",
+					name: "compact",
+					api: "agy-native",
+					provider: AGY_PROVIDER_ID,
+					baseUrl: "acp://agy-native",
+					reasoning: false,
+					input: ["text"],
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					contextWindow: 512_000,
+					maxTokens: 65_536,
+				});
+				probeMessage.content.push({ type: "text", text: summary });
+				const terminalErr = terminalAcpError(probeMessage, resolvedResult);
+				if (terminalErr) return { status: "error", message: terminalErr };
+			}
+			const turnUsage = resolvedResult.turnUsage ?? resolvedResult.usage;
+			return {
+				status: "compacted",
+				sessionId: targetSessionId,
+				...(summary ? { summary } : {}),
+				...(contextUsage ? { contextUsage } : {}),
+				...(turnUsage ? { turnUsage } : {}),
+				durationMs: Math.max(0, Date.now() - startedAt),
+			};
+		} catch (error) {
+			if (options.signal?.aborted) return { status: "cancelled" };
+			throw error;
 		} finally {
 			this.scheduleIdleRelease();
 		}

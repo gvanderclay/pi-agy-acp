@@ -15,10 +15,20 @@ import {
 } from "./acp-wire.ts";
 import { isReservedPiTool, type AgyMode, type AgyNativeConfig } from "./config.ts";
 import { detectWorkspaceAgyConfig, inspectAgyCreditsSetting } from "./log-monitor.ts";
-import { replayUpdatesToPiMessages } from "./permissions-ui.ts";
 import {
+	formatCompactDuration,
+	formatCompactTokens,
+	replayUpdatesToPiMessages,
+	truncateAnsiLine,
+	visibleText,
+	type CompactedEntryData,
+} from "./permissions-ui.ts";
+import {
+	COMPACTED_SESSION_ENTRY_TYPE,
 	LOADED_SESSION_ENTRY_TYPE,
 	LOADED_SESSION_MARK_TIMESTAMP,
+	type CompactContextUsage,
+	type CompactSessionResult,
 	type LoadedSessionReplay,
 } from "./session-manager.ts";
 
@@ -44,7 +54,10 @@ export interface AgyCommandHandle {
 	getCachedAvailableCommands?(): readonly AcpAvailableCommand[];
 	runAgyCommand?(commandText: string, signal?: AbortSignal): Promise<{ text: string; sessionId: string }>;
 	askBtw?(question: string, signal?: AbortSignal): Promise<{ text: string; sourceSessionId: string }>;
-	compactSession?(options?: { signal?: AbortSignal }): Promise<string | undefined>;
+	compactSession?(options?: {
+		signal?: AbortSignal;
+		onPhase?: (phase: "resuming" | "compacting") => void;
+	}): Promise<CompactSessionResult>;
 	reconcileBoundSession?(): void;
 	logout?(signal?: AbortSignal): Promise<void>;
 	probeMcpServers(): Promise<{ configured: boolean; tools: string[]; ok: boolean; detail?: string }>;
@@ -57,6 +70,12 @@ export interface AgyUsageEvent {
 	sessionId?: string;
 	report?: ParsedUsageReport;
 	updatedAt: number;
+}
+
+export interface AgyCompactedEvent {
+	sessionId: string;
+	contextUsage?: CompactContextUsage;
+	durationMs: number;
 }
 
 export interface AgyCommandDeps {
@@ -72,6 +91,10 @@ export interface AgyCommandDeps {
 	getProjectedMcpTools: () => string[];
 	appendEntry: (customType: string, data?: unknown) => void;
 	onUsageReport?: (event: AgyUsageEvent) => void;
+	onCompacted?: (event: AgyCompactedEvent) => void;
+	getLastContextUsed?: () => number | undefined;
+	/** True when `registerAgyEntryRenderers` registered a TUI renderer for compaction cards. */
+	rendersCompactionCard?: boolean;
 	onCommandContext?: (ctx: ExtensionCommandContext) => void;
 	isDebugEnabled?: () => boolean;
 }
@@ -714,6 +737,165 @@ async function runCommands(ctx: ExtensionCommandContext, deps: AgyCommandDeps): 
 	}
 }
 
+const LOADER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"] as const;
+const LOADER_TICK_MS = 100;
+
+type LoaderOutcome<T> =
+	| { ok: true; value: T }
+	| { ok: false; cancelled: true }
+	| { ok: false; cancelled: false; error: unknown };
+
+function cancelKeyLabel(keybindings: unknown): string {
+	const getter = (keybindings as { getKeys?: (id: string) => readonly string[] } | undefined)?.getKeys;
+	if (typeof getter === "function") {
+		try {
+			const keys = getter.call(keybindings, "tui.select.cancel");
+			if (Array.isArray(keys) && keys.length > 0 && typeof keys[0] === "string" && keys[0].trim()) {
+				return keys[0].trim();
+			}
+		} catch {
+			// Fall back to standard Esc hint.
+		}
+	}
+	return "esc";
+}
+
+function matchesCancelKey(keybindings: unknown, data: string): boolean {
+	const matcher = (keybindings as { matches?: (input: string, id: string) => boolean } | undefined)?.matches;
+	if (typeof matcher === "function") {
+		try {
+			return matcher.call(keybindings, data, "tui.select.cancel");
+		} catch {
+			// Fall back to direct Escape/Ctrl+C detection.
+		}
+	}
+	return data === "\x1b" || data === "\x03";
+}
+
+/**
+ * Runs an async ACP operation with live UI feedback:
+ * - In Pi TUI (`ctx.mode === "tui"`), mounts a non-blocking bordered spinner via `ctx.ui.custom()`
+ *   with live phase text, elapsed seconds, and Esc-to-cancel wired through injected `keybindings`.
+ * - In RPC / non-TUI interactive mode, sets a transient `setStatus` entry and emits a progress notice.
+ * - In headless print/JSON mode (`!ctx.hasUI`), runs quietly without extra stderr noise.
+ */
+async function runWithLoader<T>(
+	ctx: ExtensionCommandContext,
+	statusKey: string,
+	initialMessage: string,
+	run: (signal: AbortSignal | undefined, setLabel: (label: string) => void) => Promise<T>,
+): Promise<LoaderOutcome<T>> {
+	if (ctx.hasUI && ctx.mode === "tui" && typeof ctx.ui.custom === "function") {
+		const outcome = await ctx.ui.custom<LoaderOutcome<T>>((tui, theme, keybindings, done) => {
+			const controller = new AbortController();
+			const parentSignal = ctx.signal;
+			const signal = parentSignal ? AbortSignal.any([parentSignal, controller.signal]) : controller.signal;
+			const startedAt = Date.now();
+			const cancelHint = `${cancelKeyLabel(keybindings)} to cancel`;
+			let label = initialMessage;
+			let frameIndex = 0;
+			let finished = false;
+			let timer: ReturnType<typeof setInterval> | undefined;
+
+			const cleanup = (): void => {
+				if (timer !== undefined) {
+					clearInterval(timer);
+					timer = undefined;
+				}
+				parentSignal?.removeEventListener("abort", onParentAbort);
+			};
+
+			const finish = (result: LoaderOutcome<T>): void => {
+				if (finished) return;
+				finished = true;
+				cleanup();
+				done(result);
+			};
+
+			const onParentAbort = (): void => {
+				controller.abort();
+				finish({ ok: false, cancelled: true });
+			};
+			if (parentSignal) {
+				if (parentSignal.aborted) {
+					controller.abort();
+				} else {
+					parentSignal.addEventListener("abort", onParentAbort, { once: true });
+				}
+			}
+
+			const setLabel = (next: string): void => {
+				if (finished || next === label) return;
+				label = next;
+				tui.requestRender();
+			};
+
+			timer = setInterval(() => {
+				if (finished) return;
+				frameIndex = (frameIndex + 1) % LOADER_FRAMES.length;
+				tui.requestRender();
+			}, LOADER_TICK_MS);
+			timer.unref?.();
+
+			// Defer starting until after `showExtensionCustom` attaches the component so `done()` never
+			// races ahead of mount/dispose.
+			void Promise.resolve()
+				.then(async () => {
+					if (signal.aborted) return finish({ ok: false, cancelled: true });
+					const value = await run(signal, setLabel);
+					if (signal.aborted) finish({ ok: false, cancelled: true });
+					else finish({ ok: true, value });
+				})
+				.catch((error) => {
+					if (signal.aborted) finish({ ok: false, cancelled: true });
+					else finish({ ok: false, cancelled: false, error });
+				});
+
+			return {
+				render(width: number): string[] {
+					if (width <= 0) return [];
+					const border = theme.fg("border", "─".repeat(width));
+					const elapsedSec = Math.floor((Date.now() - startedAt) / 1_000);
+					const elapsed = elapsedSec >= 1 ? ` (${elapsedSec}s)` : "";
+					const frame = LOADER_FRAMES[frameIndex]!;
+					const statusLine = ` ${theme.fg("accent", frame)} ${theme.fg("muted", visibleText(label))}${elapsed ? theme.fg("dim", elapsed) : ""}`;
+					const hintLine = ` ${theme.fg("dim", cancelHint)}`;
+					return [border, statusLine, "", hintLine, border].map((line) => truncateAnsiLine(line, width));
+				},
+				handleInput(data: string): void {
+					if (matchesCancelKey(keybindings, data)) {
+						controller.abort();
+						finish({ ok: false, cancelled: true });
+					}
+				},
+				invalidate(): void {},
+				dispose(): void {
+					cleanup();
+				},
+			};
+		});
+		return outcome ?? { ok: false, cancelled: true };
+	}
+
+	const setStatus = typeof ctx.ui?.setStatus === "function" ? ctx.ui.setStatus.bind(ctx.ui) : undefined;
+	if (ctx.hasUI) {
+		setStatus?.(statusKey, initialMessage);
+		notify(ctx, initialMessage);
+	}
+	try {
+		const value = await run(ctx.signal, (next) => {
+			if (ctx.hasUI) setStatus?.(statusKey, next);
+		});
+		if (ctx.signal?.aborted) return { ok: false, cancelled: true };
+		return { ok: true, value };
+	} catch (error) {
+		if (ctx.signal?.aborted) return { ok: false, cancelled: true };
+		return { ok: false, cancelled: false, error };
+	} finally {
+		if (ctx.hasUI) setStatus?.(statusKey, undefined);
+	}
+}
+
 async function runAgySlashCommand(ctx: ExtensionCommandContext, deps: AgyCommandDeps, rest: string[]): Promise<void> {
 	const raw = rest.join(" ").trim();
 	if (!raw) {
@@ -728,12 +910,19 @@ async function runAgySlashCommand(ctx: ExtensionCommandContext, deps: AgyCommand
 		notify(ctx, "Running Antigravity slash commands is unavailable.", "error");
 		return;
 	}
-	try {
-		const result = await deps.handle.runAgyCommand(raw, ctx.signal);
-		notify(ctx, result.text || `Executed ${raw.startsWith("/") ? raw : `/${raw}`} on session ${result.sessionId}.`);
-	} catch (error) {
-		notify(ctx, `Antigravity command failed: ${errorText(error)}`, "error");
+	const displayCmd = raw.startsWith("/") ? raw : `/${raw}`;
+	const outcome = await runWithLoader(
+		ctx,
+		"agy-run",
+		`Running ${displayCmd} in Antigravity…`,
+		(signal) => deps.handle.runAgyCommand!(raw, signal),
+	);
+	if (!outcome.ok) {
+		if (outcome.cancelled) notify(ctx, `Cancelled ${displayCmd}.`, "warning");
+		else notify(ctx, `Antigravity command failed: ${errorText(outcome.error)}`, "error");
+		return;
 	}
+	notify(ctx, outcome.value.text || `Executed ${displayCmd} on session ${outcome.value.sessionId}.`);
 }
 
 async function runBtw(ctx: ExtensionCommandContext, deps: AgyCommandDeps, rest: string[]): Promise<void> {
@@ -746,12 +935,18 @@ async function runBtw(ctx: ExtensionCommandContext, deps: AgyCommandDeps, rest: 
 		notify(ctx, "/agy btw is unavailable.", "error");
 		return;
 	}
-	try {
-		const answer = await deps.handle.askBtw(question, ctx.signal);
-		notify(ctx, `Antigravity (side fork of ${answer.sourceSessionId}):\n${answer.text}`);
-	} catch (error) {
-		notify(ctx, `/agy btw failed: ${errorText(error)}`, "error");
+	const outcome = await runWithLoader(
+		ctx,
+		"agy-btw",
+		"Asking Antigravity side question…",
+		(signal) => deps.handle.askBtw!(question, signal),
+	);
+	if (!outcome.ok) {
+		if (outcome.cancelled) notify(ctx, "/agy btw was cancelled.", "warning");
+		else notify(ctx, `/agy btw failed: ${errorText(outcome.error)}`, "error");
+		return;
 	}
+	notify(ctx, `Antigravity (side fork of ${outcome.value.sourceSessionId}):\n${outcome.value.text}`);
 }
 
 function runCredits(ctx: ExtensionCommandContext, deps: AgyCommandDeps): void {
@@ -786,7 +981,15 @@ async function runLogout(ctx: ExtensionCommandContext, deps: AgyCommandDeps): Pr
 	}
 }
 
-async function runCompact(ctx: ExtensionCommandContext, deps: AgyCommandDeps): Promise<void> {
+async function runCompact(ctx: ExtensionCommandContext, deps: AgyCommandDeps, rest: string[]): Promise<void> {
+	if (rest.length > 0) {
+		notify(
+			ctx,
+			"Usage: /agy compact (takes no arguments — bare ACP /compact compacts and stops without running tools).",
+			"error",
+		);
+		return;
+	}
 	if (!canMutate(ctx, deps)) {
 		notify(ctx, "Cannot compact Antigravity while a turn is active or messages are pending.", "error");
 		return;
@@ -795,19 +998,67 @@ async function runCompact(ctx: ExtensionCommandContext, deps: AgyCommandDeps): P
 		notify(ctx, "Antigravity compaction is unavailable.", "error");
 		return;
 	}
-	try {
-		const summary = await deps.handle.compactSession({ signal: ctx.signal });
-		if (ctx.signal?.aborted) {
-			notify(ctx, "Antigravity compaction was cancelled.", "warning");
-			return;
+	const tokensBefore = deps.getLastContextUsed?.();
+	const outcome = await runWithLoader(
+		ctx,
+		"agy-compact",
+		"Compacting Antigravity session…",
+		(signal, setLabel) =>
+			deps.handle.compactSession!({
+				signal,
+				onPhase: (phase) =>
+					setLabel(phase === "resuming" ? "Resuming Antigravity session…" : "Compacting Antigravity session…"),
+			}),
+	);
+	if (!outcome.ok) {
+		if (outcome.cancelled) {
+			notify(ctx, "Compaction cancelled. Conversation was not compacted.", "warning");
+		} else {
+			notify(ctx, `Antigravity compaction failed: ${errorText(outcome.error)}`, "error");
 		}
-		if (!summary) {
-			notify(ctx, "Nothing to compact (no active Antigravity tip session or server did not advertise /compact).", "warning");
-			return;
+		return;
+	}
+	const result = outcome.value;
+	if (result.status === "cancelled") {
+		notify(ctx, "Compaction cancelled. Conversation was not compacted.", "warning");
+		return;
+	}
+	if (result.status === "skipped") {
+		notify(ctx, result.detail, "warning");
+		return;
+	}
+	if (result.status === "error") {
+		notify(ctx, `Antigravity compaction failed: ${result.message}`, "error");
+		return;
+	}
+	const entryData: CompactedEntryData = {
+		acpSessionId: result.sessionId,
+		durationMs: result.durationMs,
+		...(tokensBefore !== undefined ? { tokensBefore } : {}),
+		...(result.contextUsage ? { contextAfter: result.contextUsage } : {}),
+		...(result.summary ? { summary: result.summary } : {}),
+		timestamp: Date.now(),
+	};
+	deps.appendEntry(COMPACTED_SESSION_ENTRY_TYPE, entryData);
+	deps.onCompacted?.({
+		sessionId: result.sessionId,
+		...(result.contextUsage ? { contextUsage: result.contextUsage } : {}),
+		durationMs: result.durationMs,
+	});
+	// In Pi TUI with entry renderers active, `appendEntry` immediately renders the durable card.
+	// Emit a status/text notification in RPC, print/JSON, or when no entry renderer is active.
+	if (!deps.rendersCompactionCard || ctx.mode !== "tui" || !ctx.hasUI) {
+		const details: string[] = [];
+		if (tokensBefore !== undefined && result.contextUsage) {
+			details.push(`context ${formatCompactTokens(tokensBefore)} → ${formatCompactTokens(result.contextUsage.used)}`);
+		} else if (result.contextUsage) {
+			details.push(
+				`context ${formatCompactTokens(result.contextUsage.used)} / ${formatCompactTokens(result.contextUsage.size)}`,
+			);
 		}
-		notify(ctx, `Antigravity session compacted:\n${summary}`);
-	} catch (error) {
-		notify(ctx, `Antigravity compaction failed: ${errorText(error)}`, "error");
+		details.push(`took ${formatCompactDuration(result.durationMs)}`);
+		const header = `Antigravity session compacted (${details.join(" · ")})`;
+		notify(ctx, result.summary ? `${header}:\n${result.summary}` : `${header}.`);
 	}
 }
 
@@ -938,7 +1189,7 @@ export async function handleAgyCommand(
 			await runAgySlashCommand(ctx, deps, rest);
 			return;
 		case "compact":
-			await runCompact(ctx, deps);
+			await runCompact(ctx, deps, rest);
 			return;
 		case "btw":
 			await runBtw(ctx, deps, rest);
@@ -965,7 +1216,7 @@ export function registerAgyCommands(
 	deps: AgyCommandDeps,
 ): void {
 	pi.registerCommand("agy", {
-		description: "Antigravity: status, doctor, usage, mode, sessions, commands, run, btw, credits, restart, login, logout",
+		description: "Antigravity: status, doctor, usage, mode, sessions, commands, run, compact, btw, credits, restart, login, logout",
 		getArgumentCompletions: (prefix) =>
 			getAgyArgumentCompletions(prefix, () => deps.handle.getCachedAvailableCommands?.() ?? []),
 		handler: async (args, ctx) => {

@@ -382,24 +382,108 @@ test("compactSession always sends bare ACP /compact when advertised and skips ot
 		return { stopReason: "end_turn", usage: undefined };
 	};
 
-	// Without advertisement, never sends /compact (even if resuming branchMark).
-	assert.equal(await sessions.compactSession({ customInstructions: "keep decisions" }), undefined);
+	// Without advertisement, resumes branchMark to check availableCommands and never sends /compact.
+	const resumeOnlyPhases: string[] = [];
+	const skipped = await sessions.compactSession({
+		customInstructions: "keep decisions",
+		onPhase: (phase) => resumeOnlyPhases.push(phase),
+	});
+	assert.equal(skipped.status, "skipped");
+	assert.equal(skipped.reason, "unsupported");
+	assert.deepEqual(resumeOnlyPhases, ["resuming"]);
 	assert.deepEqual(prompts, []);
 
-	// With advertisement on an idle-released session, resumes branchMark and sends bare /compact
-	// so Antigravity compacts and stops instead of triggering compact-and-continue.
+	// With advertisement, sends bare /compact so Antigravity compacts and stops instead of compact-and-continue.
 	advertised = true;
-	const summary = await sessions.compactSession({ customInstructions: "keep decisions" });
-	assert.equal(summary, "Compacted summary.");
+	const phases: string[] = [];
+	const compacted = await sessions.compactSession({
+		customInstructions: "keep decisions",
+		onPhase: (phase) => phases.push(phase),
+	});
+	assert.equal(compacted.status, "compacted");
+	assert.equal(compacted.sessionId, "parent");
+	assert.equal(compacted.summary, "Compacted summary.");
+	assert.deepEqual(phases, ["compacting"]);
 	assert.deepEqual(resumed, ["parent"]);
 	assert.deepEqual(prompts, [{ sessionId: "parent", text: "/compact" }]);
 
 	// Already bound session compacts directly without extra resume.
 	prompts.length = 0;
+	phases.length = 0;
 	await turn();
-	const bareSummary = await sessions.compactSession();
-	assert.equal(bareSummary, "Compacted summary.");
+	const bareCompacted = await sessions.compactSession({ onPhase: (phase) => phases.push(phase) });
+	assert.equal(bareCompacted.status, "compacted");
+	assert.equal(bareCompacted.summary, "Compacted summary.");
+	assert.deepEqual(phases, ["compacting"]);
 	assert.deepEqual(prompts.at(-1), { sessionId: "parent", text: "/compact" });
+});
+
+test("compactSession treats silent CHECKPOINT end_turn as compacted, forwards usage_update, and handles cancel/error", async (t) => {
+	const contextUpdates: Array<{ used: number; size: number; sessionId: string }> = [];
+	const { sessions, turn, emit } = setup(t, {
+		getSessionView: () => ({ branchMark: mark, retired: new Set(), latestTimestamp: () => 10 }),
+		onContextUsage: (usage) => contextUpdates.push(usage),
+	});
+	const transport = await sessions.getTransport();
+	transport.availableCommands = () => [
+		{ name: "compact", description: "Compact" },
+		{ name: "usage", description: "Usage" },
+	];
+
+	// Bare ACP /compact on an idle-released session resumes first, creates a CHECKPOINT step,
+	// and returns end_turn with zero agent_message_chunk frames.
+	const coldPhases: string[] = [];
+	transport.prompt = async () => {
+		emit({ type: "usage_update", used: 14_200, size: 1_048_576 });
+		return { stopReason: "end_turn", usage: undefined };
+	};
+	const silent = await sessions.compactSession({ onPhase: (phase) => coldPhases.push(phase) });
+	assert.deepEqual(coldPhases, ["resuming", "compacting"]);
+	assert.equal(silent.status, "compacted");
+	assert.equal(silent.sessionId, "parent");
+	assert.equal(silent.summary, undefined);
+	assert.deepEqual(silent.contextUsage, { used: 14_200, size: 1_048_576 });
+	assert.deepEqual(contextUpdates, [{ used: 14_200, size: 1_048_576, sessionId: "parent" }]);
+	await turn();
+
+	// Clean silent end_turn even without usage_update still reports compacted (not skipped).
+	transport.prompt = async () => ({ stopReason: "end_turn", usage: undefined });
+	const bare = await sessions.compactSession();
+	assert.equal(bare.status, "compacted");
+	assert.equal(bare.summary, undefined);
+	assert.equal(bare.contextUsage, undefined);
+
+	// /agy run /compact (runSlashCommand) also forwards usage_update.
+	contextUpdates.length = 0;
+	transport.prompt = async () => {
+		emit({ type: "usage_update", used: 9_500, size: 1_048_576 });
+		return { stopReason: "end_turn", usage: undefined };
+	};
+	await sessions.runSlashCommand("/compact");
+	assert.deepEqual(contextUpdates, [{ used: 9_500, size: 1_048_576, sessionId: "parent" }]);
+
+	// Abort returns cancelled cleanly.
+	const controller = new AbortController();
+	transport.prompt = async ({ signal }) => {
+		controller.abort();
+		assert.equal(signal?.aborted, true);
+		return { stopReason: "cancelled", usage: undefined };
+	};
+	assert.deepEqual(await sessions.compactSession({ signal: controller.signal }), { status: "cancelled" });
+
+	// Refusal and quota warnings surface as structured errors instead of silent skips.
+	transport.prompt = async () => ({ stopReason: "refusal", usage: undefined });
+	const refused = await sessions.compactSession();
+	assert.equal(refused.status, "error");
+	assert.match(refused.message, /refused/i);
+
+	transport.prompt = async () => {
+		emit({ type: "agent_message_chunk", text: "⚠ RESOURCE_EXHAUSTED (code 429): resets in 2h" });
+		return { stopReason: "end_turn", usage: { inputTokens: 0, outputTokens: 0, cachedReadTokens: 0, cachedWriteTokens: 0, thoughtTokens: 0, totalTokens: 0 } };
+	};
+	const quotaErr = await sessions.compactSession();
+	assert.equal(quotaErr.status, "error");
+	assert.match(quotaErr.message, /quota|rate/i);
 });
 
 test("queryBoundUsage runs ACP /usage only on an already-bound session without spawning temporary sessions", async (t) => {
@@ -427,8 +511,13 @@ test("queryBoundUsage runs ACP /usage only on an already-bound session without s
 	assert.deepEqual(prompts, ["/usage"]);
 });
 
-test("compactSession skips empty, retired, and rewound branches without touching the parent session", async (t) => {
-	let view: { branchMark: typeof mark | undefined; retired: Set<string>; latestTimestamp: () => number } = {
+test("compactSession skips empty, retired, unrecoverable, and rewound branches with specific reasons", async (t) => {
+	let view: {
+		branchMark: typeof mark | undefined;
+		retired: Set<string>;
+		unrecoverable?: Set<string>;
+		latestTimestamp: () => number;
+	} = {
 		branchMark: undefined,
 		retired: new Set(),
 		latestTimestamp: () => 10,
@@ -442,11 +531,25 @@ test("compactSession skips empty, retired, and rewound branches without touching
 		return { stopReason: "end_turn", usage: undefined };
 	};
 
-	assert.equal(await sessions.compactSession(), undefined);
+	const empty = await sessions.compactSession();
+	assert.equal(empty.status, "skipped");
+	assert.equal(empty.reason, "no_session");
+
 	view = { branchMark: mark, retired: new Set(["parent"]), latestTimestamp: () => 10 };
-	assert.equal(await sessions.compactSession(), undefined);
+	const retired = await sessions.compactSession();
+	assert.equal(retired.status, "skipped");
+	assert.equal(retired.reason, "retired");
+
+	view = { branchMark: mark, retired: new Set(["parent"]), unrecoverable: new Set(["parent"]), latestTimestamp: () => 10 };
+	const dead = await sessions.compactSession();
+	assert.equal(dead.status, "skipped");
+	assert.equal(dead.reason, "unrecoverable");
+
 	view = { branchMark: mark, retired: new Set(), latestTimestamp: () => 20 };
-	assert.equal(await sessions.compactSession(), undefined);
+	const rewound = await sessions.compactSession();
+	assert.equal(rewound.status, "skipped");
+	assert.equal(rewound.reason, "rewound");
+
 	assert.deepEqual(resumed, []);
 	assert.deepEqual(prompts, []);
 });
@@ -695,6 +798,7 @@ test("concurrent internal commands serialize in FIFO order without clobbering ea
 	releaseFirst();
 	const [r1, r2] = await Promise.all([p1, p2]);
 	assert.equal(r1?.text, "USAGE_OUT");
-	assert.equal(r2, "COMPACT_OUT");
+	assert.equal(r2.status, "compacted");
+	assert.equal(r2.summary, "COMPACT_OUT");
 	assert.deepEqual(order, ["start:/usage", "end:/usage", "start:/compact", "end:/compact"]);
 });

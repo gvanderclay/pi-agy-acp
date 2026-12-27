@@ -251,15 +251,19 @@ the provider starts an ephemeral loopback Streamable HTTP MCP server named
 - **Compaction & session titles:** use `/agy compact` (or `/agy run /compact`)
   to explicitly run bare ACP `/compact` (compact-and-stop, without appending
   instructions that would trigger Antigravity's compact-and-continue turn).
-  Pi's automatic threshold/non-retry overflow compactions are cancelled cleanly
-  so Pi does not wipe its local copy while Antigravity manages its own
-  checkpoints, and Pi's `/compact` stays local to Pi so programmatic
-  `ctx.compact()` calls from memory extensions cannot reset Antigravity's
-  session or prompt prefix cache behind your back.
-  `compactionSummary` and `branchSummary` entries are filtered out before Agy
-  sees them (post-mark `/tree` branch summaries are forwarded once). When Agy
-  emits `session_info_update.title` for the bound session, unnamed Pi sessions
-  are auto-named via `pi.setSessionName()`.
+  In TUI mode, `/agy compact` (along with `/agy run` and `/agy btw`) displays a
+  live progress spinner with elapsed time and `Esc` cancellation, records a
+  durable `agy-native-compacted` checkpoint card in the Pi transcript, forwards
+  any ACP `usage_update` to `agy-native:context`, and emits
+  `agy-native:compacted` so statuslines stay in sync. Pi's automatic
+  threshold/non-retry overflow compactions are cancelled cleanly so Pi does not
+  wipe its local copy while Antigravity manages its own checkpoints, and Pi's
+  `/compact` stays local to Pi so programmatic `ctx.compact()` calls from memory
+  extensions cannot reset Antigravity's session or prompt prefix cache behind
+  your back. `compactionSummary` and `branchSummary` entries are filtered out
+  before Agy sees them (post-mark `/tree` branch summaries are forwarded once).
+  When Agy emits `session_info_update.title` for the bound session, unnamed Pi
+  sessions are auto-named via `pi.setSessionName()`.
 - **Turn control:** `Esc` cancels the active ACP turn; typing while Agy works
   sends a steering prompt.
 

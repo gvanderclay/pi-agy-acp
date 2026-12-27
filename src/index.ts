@@ -331,6 +331,7 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 	};
 
 	const onAgy = (ctx: ExtensionContext): boolean => ctx.model?.provider === AGY_PROVIDER_ID;
+	let lastAgyContextUsed: number | undefined;
 
 	const handle = createAgyNativeProvider({
 		cacheDir,
@@ -355,6 +356,7 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 			}
 		},
 		onContextUsage: (usage) => {
+			lastAgyContextUsed = usage.used;
 			pi.events.emit("agy-native:context", usage);
 		},
 		onAutonomousUpdate: (sessionId, update) => {
@@ -504,6 +506,12 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 		getProjectedMcpTools: () => selectMcpTools(getAvailableTools(), config.mcpTools).map((tool) => tool.name),
 		appendEntry: (customType, data) => pi.appendEntry(customType, data),
 		onUsageReport: (event) => pi.events.emit("agy-native:usage", event),
+		onCompacted: (event) => {
+			lastAgyContextUsed = event.contextUsage?.used;
+			pi.events.emit("agy-native:compacted", event);
+		},
+		getLastContextUsed: () => lastAgyContextUsed,
+		rendersCompactionCard: typeof pi.registerEntryRenderer === "function",
 		onCommandContext: (ctx) => {
 			const getter = (ctx as { getSystemPromptOptions?: () => BuildSystemPromptOptions }).getSystemPromptOptions;
 			if (typeof getter === "function") {
@@ -745,6 +753,7 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 		session = ctx;
 		promptOptions = undefined;
 		commandPromptOptions = undefined;
+		lastAgyContextUsed = undefined;
 		activity.attach(ctx);
 		planWidget.attach(ctx);
 		const piSessionId = ctx.sessionManager.getSessionId();
@@ -828,6 +837,7 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("session_tree", (_event, ctx) => {
+		lastAgyContextUsed = undefined;
 		activity.clear();
 		planWidget.clear();
 		handle.syncSession({ piSessionId: ctx.sessionManager.getSessionId(), cwd: ctx.cwd });
@@ -837,10 +847,14 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 		const isAgy = event.model.provider === AGY_PROVIDER_ID;
 		syncTools(isAgy);
 		if (!isAgy) {
+			lastAgyContextUsed = undefined;
 			planWidget.clear();
 			return;
 		}
-		if (event.previousModel?.provider === AGY_PROVIDER_ID) return;
+		if (event.previousModel?.provider === AGY_PROVIDER_ID) {
+			if (event.model.id !== event.previousModel.id) lastAgyContextUsed = undefined;
+			return;
+		}
 		warnAgySafetyNotices(ctx);
 		const handoff = describeAgyHandoff(branchConversationMessages(ctx.sessionManager.getBranch()));
 		if (handoff) ctx.ui.notify(handoff.notice, "info");

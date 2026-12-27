@@ -40,6 +40,7 @@ import {
 } from "./approval.ts";
 import { AGY_API, AGY_PROVIDER_ID } from "./models.ts";
 import {
+	COMPACTED_SESSION_ENTRY_TYPE,
 	LOADED_SESSION_ENTRY_TYPE,
 	RETIRED_SESSION_ENTRY_TYPE,
 	SESSION_RESPONSE_PREFIX,
@@ -362,6 +363,34 @@ export interface AutonomousCardData {
 	timestamp: number;
 }
 
+export interface CompactedEntryData {
+	acpSessionId: string;
+	durationMs?: number;
+	tokensBefore?: number;
+	contextAfter?: { used: number; size: number };
+	summary?: string;
+	timestamp: number;
+}
+
+export function formatCompactTokens(tokens: number): string {
+	const value = Math.max(0, tokens);
+	if (value < 1_000) return String(Math.round(value));
+	if (value < 100_000) return `${(value / 1_000).toFixed(1)}k`;
+	if (value < 999_500) return `${Math.round(value / 1_000)}k`;
+	return `${(value / 1_000_000).toFixed(1)}M`;
+}
+
+export function formatCompactDuration(durationMs: number): string {
+	const ms = Math.max(0, durationMs);
+	if (ms < 1_000) return `${Math.round(ms)}ms`;
+	const seconds = ms / 1_000;
+	if (seconds < 10) return `${seconds.toFixed(1)}s`;
+	if (seconds < 60) return `${Math.round(seconds)}s`;
+	const mins = Math.floor(seconds / 60);
+	const rem = Math.round(seconds % 60);
+	return rem > 0 ? `${mins}m ${rem}s` : `${mins}m`;
+}
+
 /**
  * Buffers pure-ACP out-of-turn bursts (e.g. scheduled timers, background tasks)
  * and emits them as `"Antigravity · on its own"` entries once quiet. Holds
@@ -488,6 +517,55 @@ export function registerAgyEntryRenderers(pi: Pick<ExtensionAPI, "registerEntryR
 			return textComponent([
 				theme.fg("muted", `↳ Detached ${count} prior Antigravity session${count === 1 ? "" : "s"} (fork/retire)`),
 			]);
+		},
+	);
+
+	pi.registerEntryRenderer<CompactedEntryData>(
+		COMPACTED_SESSION_ENTRY_TYPE,
+		(entry: CustomEntry<CompactedEntryData>, options: EntryRenderOptions, theme: Theme) => {
+			const data = entry.data;
+			if (!data) return undefined;
+			const meta: string[] = [];
+			if (data.tokensBefore !== undefined && data.contextAfter) {
+				meta.push(`context ${formatCompactTokens(data.tokensBefore)} → ${formatCompactTokens(data.contextAfter.used)}`);
+			} else if (data.contextAfter) {
+				meta.push(
+					`context ${formatCompactTokens(data.contextAfter.used)} / ${formatCompactTokens(data.contextAfter.size)}`,
+				);
+			}
+			if (data.durationMs !== undefined) {
+				meta.push(`took ${formatCompactDuration(data.durationMs)}`);
+			}
+			const suffix = meta.length > 0 ? ` (${meta.join(" · ")})` : "";
+			const hint = !options.expanded ? theme.fg("dim", " · ctrl+o for details") : "";
+			const lines: string[] = [
+				`${theme.fg("accent", "↳ Compacted Antigravity checkpoint")}${suffix ? theme.fg("muted", suffix) : ""}${hint}`,
+			];
+			const summaryLines = data.summary?.trim() ? visibleText(data.summary.trim()).split("\n") : [];
+			if (options.expanded) {
+				lines.push(theme.fg("muted", `  session: ${visibleText(data.acpSessionId)}`));
+				if (data.contextAfter && data.contextAfter.size > 0) {
+					const pct = Math.round((data.contextAfter.used / data.contextAfter.size) * 100);
+					lines.push(
+						theme.fg(
+							"muted",
+							`  context: ${formatCompactTokens(data.contextAfter.used)} / ${formatCompactTokens(data.contextAfter.size)} (${pct}%)`,
+						),
+					);
+				}
+				for (const line of summaryLines) {
+					lines.push(`  ${line}`);
+				}
+			} else if (summaryLines.length > 0) {
+				const limit = 4;
+				for (const line of summaryLines.slice(0, limit)) {
+					lines.push(`  ${line}`);
+				}
+				if (summaryLines.length > limit) {
+					lines.push(theme.fg("muted", `  … (+${summaryLines.length - limit} more lines)`));
+				}
+			}
+			return textComponent(lines);
 		},
 	);
 

@@ -41,6 +41,7 @@ import { GATE_URL_ENV } from "../src/hook-gate.ts";
 import { createAgyNativeProvider } from "../src/provider.ts";
 import {
 	agyEntryMarks,
+	COMPACTED_SESSION_ENTRY_TYPE,
 	LOADED_SESSION_ENTRY_TYPE,
 	LOADED_SESSION_MARK_TIMESTAMP,
 	retiredAgySessions,
@@ -1117,14 +1118,25 @@ test("/agy compact runs explicit ACP compaction and cancelled /agy sessions reco
 	let compacted = 0;
 	let reconciled = 0;
 	let sawCommandCtx = false;
+	const appended: Array<{ customType: string; data: unknown }> = [];
+	const compactedEvents: unknown[] = [];
 	const { deps } = stubDeps(t, {
+		appendEntry: (customType, data) => appended.push({ customType, data }),
+		onCompacted: (event) => compactedEvents.push(event),
+		getLastContextUsed: () => 134_000,
 		onCommandContext: () => {
 			sawCommandCtx = true;
 		},
 		handle: stubHandle({
 			compactSession: async () => {
 				compacted += 1;
-				return "Checkpoint created.";
+				return {
+					status: "compacted",
+					sessionId: "s-compact",
+					summary: "Checkpoint created.",
+					contextUsage: { used: 14_200, size: 1_048_576 },
+					durationMs: 2_300,
+				};
 			},
 			reconcileBoundSession: () => {
 				reconciled += 1;
@@ -1140,10 +1152,214 @@ test("/agy compact runs explicit ACP compaction and cancelled /agy sessions reco
 	await handleAgyCommand("compact", harness.ctx, deps);
 	assert.equal(sawCommandCtx, true);
 	assert.equal(compacted, 1);
-	assert.match(harness.notifications.at(-1)?.message ?? "", /Antigravity session compacted:\nCheckpoint created\./);
+	assert.match(
+		harness.notifications.at(-1)?.message ?? "",
+		/Antigravity session compacted \(context 134k → 14\.2k · took 2\.3s\):\nCheckpoint created\./,
+	);
+	assert.equal(appended.at(-1)?.customType, COMPACTED_SESSION_ENTRY_TYPE);
+	assert.deepEqual(compactedEvents, [
+		{ sessionId: "s-compact", contextUsage: { used: 14_200, size: 1_048_576 }, durationMs: 2_300 },
+	]);
 
 	(harness.ctx as unknown as Record<string, unknown>).newSession = async () => ({ cancelled: true });
 	await handleAgyCommand("sessions", harness.ctx, deps);
 	assert.equal(reconciled, 1);
 	assert.match(harness.notifications.at(-1)?.message ?? "", /cancelled/i);
+});
+
+test("/agy compact mounts TUI loader with phase updates, Esc cancel, silent CHECKPOINT success, and RPC status fallback", async (t) => {
+	// 1) TUI loader with phase updates, durable card rendering (no duplicate notify), and silent CHECKPOINT success.
+	const renderedFrames: string[][] = [];
+	const appended: Array<{ customType: string; data: unknown }> = [];
+	const compactedEvents: unknown[] = [];
+	let releaseCompact!: () => void;
+	let sawBlockedOption: unknown;
+	const { deps } = stubDeps(t, {
+		appendEntry: (customType, data) => appended.push({ customType, data }),
+		onCompacted: (event) => compactedEvents.push(event),
+		rendersCompactionCard: true,
+		handle: stubHandle({
+			compactSession: async (options) => {
+				options?.onPhase?.("resuming");
+				await setImmediate();
+				options?.onPhase?.("compacting");
+				await new Promise<void>((resolve) => {
+					releaseCompact = resolve;
+				});
+				return { status: "compacted", sessionId: "s-silent", durationMs: 4_500 };
+			},
+		}),
+	});
+	const harness = makeCtx();
+	let activeComponent: { render(w: number): string[]; handleInput?(d: string): void; dispose?(): void } | undefined;
+	(harness.ctx.ui as unknown as Record<string, unknown>).custom = async (
+		factory: (tui: any, theme: any, kb: any, done: (v: unknown) => void) => any,
+		options?: { blocked?: unknown },
+	) => {
+		sawBlockedOption = options?.blocked;
+		return await new Promise((resolve) => {
+			const tui = {
+				requestRender: () => {
+					if (activeComponent) renderedFrames.push(activeComponent.render(70));
+				},
+			};
+			const theme = { fg: (_c: string, s: string) => s };
+			const keybindings = {
+				getKeys: () => ["esc"],
+				matches: (data: string, id: string) => id === "tui.select.cancel" && data === "\x1b",
+			};
+			activeComponent = factory(tui, theme, keybindings, (value) => {
+				activeComponent?.dispose?.();
+				activeComponent = undefined;
+				resolve(value);
+			});
+			renderedFrames.push(activeComponent!.render(70));
+		});
+	};
+
+	const pending = handleAgyCommand("compact", harness.ctx, deps);
+	while (!releaseCompact) await setImmediate();
+	assert.equal(sawBlockedOption, undefined, "loader must not set blocked program status");
+	assert.ok(renderedFrames.some((frame) => frame.join("\n").includes("Resuming Antigravity session")));
+	assert.ok(renderedFrames.some((frame) => frame.join("\n").includes("Compacting Antigravity session")));
+	assert.ok(renderedFrames.some((frame) => frame.join("\n").includes("esc to cancel")));
+	releaseCompact();
+	await pending;
+	assert.equal(appended.length, 1);
+	assert.equal(appended[0]?.customType, COMPACTED_SESSION_ENTRY_TYPE);
+	assert.equal(compactedEvents.length, 1);
+	assert.deepEqual(harness.notifications, [], "TUI with compaction card renderer should not emit duplicate status notice");
+
+	// 2) Esc inside TUI loader aborts compactSession signal and skips entry/event.
+	let abortedSignal: AbortSignal | undefined;
+	const { deps: cancelDeps } = stubDeps(t, {
+		appendEntry: (customType, data) => appended.push({ customType, data }),
+		onCompacted: (event) => compactedEvents.push(event),
+		handle: stubHandle({
+			compactSession: async (options) => {
+				abortedSignal = options?.signal;
+				return await new Promise((resolve) => {
+					options?.signal?.addEventListener("abort", () => resolve({ status: "cancelled" }), { once: true });
+				});
+			},
+		}),
+	});
+	const cancelHarness = makeCtx();
+	let cancelComp: { handleInput?(d: string): void; dispose?(): void } | undefined;
+	(cancelHarness.ctx.ui as unknown as Record<string, unknown>).custom = async (
+		factory: (tui: any, theme: any, kb: any, done: (v: unknown) => void) => any,
+	) =>
+		await new Promise((resolve) => {
+			const keybindings = {
+				getKeys: () => ["esc"],
+				matches: (data: string, id: string) => id === "tui.select.cancel" && data === "\x1b",
+			};
+			cancelComp = factory({ requestRender() {} }, { fg: (_c: string, s: string) => s }, keybindings, (value) => {
+				cancelComp?.dispose?.();
+				resolve(value);
+			});
+		});
+	const cancelPromise = handleAgyCommand("compact", cancelHarness.ctx, cancelDeps);
+	while (!abortedSignal) await setImmediate();
+	cancelComp!.handleInput!("\x1b");
+	await cancelPromise;
+	assert.equal(abortedSignal.aborted, true);
+	assert.equal(appended.length, 1);
+	assert.equal(compactedEvents.length, 1);
+	assert.match(cancelHarness.notifications.at(-1)?.message ?? "", /Compaction cancelled\. Conversation was not compacted\./);
+
+	// 3) Reject extra args on /agy compact instead of silently dropping them.
+	let compactCalled = false;
+	const { deps: argsDeps } = stubDeps(t, {
+		handle: stubHandle({
+			compactSession: async () => {
+				compactCalled = true;
+				return { status: "compacted", sessionId: "s", durationMs: 1 };
+			},
+		}),
+	});
+	const argsHarness = makeCtx();
+	await handleAgyCommand("compact keep GPU notes", argsHarness.ctx, argsDeps);
+	assert.equal(compactCalled, false);
+	assert.equal(argsHarness.notifications.at(-1)?.type, "error");
+	assert.match(argsHarness.notifications.at(-1)?.message ?? "", /takes no arguments/i);
+
+	// 4) RPC mode sets and clears transient setStatus and emits progress + completion notifications.
+	const statuses: Array<{ key: string; text: string | undefined }> = [];
+	const { deps: rpcDeps } = stubDeps(t, {
+		rendersCompactionCard: true,
+		handle: stubHandle({
+			compactSession: async () => ({ status: "compacted", sessionId: "s-rpc", durationMs: 800 }),
+		}),
+	});
+	const rpcHarness = makeCtx();
+	(rpcHarness.ctx as unknown as Record<string, unknown>).mode = "rpc";
+	(rpcHarness.ctx.ui as unknown as Record<string, unknown>).setStatus = (key: string, text: string | undefined) =>
+		statuses.push({ key, text });
+	await handleAgyCommand("compact", rpcHarness.ctx, rpcDeps);
+	assert.deepEqual(statuses, [
+		{ key: "agy-compact", text: "Compacting Antigravity session…" },
+		{ key: "agy-compact", text: undefined },
+	]);
+	assert.match(rpcHarness.notifications[0]?.message ?? "", /Compacting Antigravity session/);
+	assert.match(rpcHarness.notifications.at(-1)?.message ?? "", /Antigravity session compacted \(took 800ms\)\./);
+
+	// 5) /agy run and /agy btw support Esc cancel via TUI loader, and registerAgyCommands advertises compact.
+	let runSignal: AbortSignal | undefined;
+	let btwSignal: AbortSignal | undefined;
+	const { deps: loaderDeps } = stubDeps(t, {
+		handle: stubHandle({
+			runAgyCommand: async (_cmd, signal) => {
+				runSignal = signal;
+				return await new Promise((_resolve, reject) => {
+					signal?.addEventListener("abort", () => reject(new Error("Request was aborted")), { once: true });
+				});
+			},
+			askBtw: async (_q, signal) => {
+				btwSignal = signal;
+				return await new Promise((_resolve, reject) => {
+					signal?.addEventListener("abort", () => reject(new Error("Request was aborted")), { once: true });
+				});
+			},
+		}),
+	});
+	const loaderHarness = makeCtx();
+	let loaderComp: { handleInput?(d: string): void; dispose?(): void } | undefined;
+	(loaderHarness.ctx.ui as unknown as Record<string, unknown>).custom = async (
+		factory: (tui: any, theme: any, kb: any, done: (v: unknown) => void) => any,
+	) =>
+		await new Promise((resolve) => {
+			const keybindings = {
+				getKeys: () => ["esc"],
+				matches: (data: string, id: string) => id === "tui.select.cancel" && data === "\x1b",
+			};
+			loaderComp = factory({ requestRender() {} }, { fg: (_c: string, s: string) => s }, keybindings, (value) => {
+				loaderComp?.dispose?.();
+				resolve(value);
+			});
+		});
+	const runPending = handleAgyCommand("run /usage", loaderHarness.ctx, loaderDeps);
+	while (!runSignal) await setImmediate();
+	loaderComp!.handleInput!("\x1b");
+	await runPending;
+	assert.equal(runSignal.aborted, true);
+	assert.match(loaderHarness.notifications.at(-1)?.message ?? "", /Cancelled \/usage/);
+
+	const btwPending = handleAgyCommand("btw quick check", loaderHarness.ctx, loaderDeps);
+	while (!btwSignal) await setImmediate();
+	loaderComp!.handleInput!("\x1b");
+	await btwPending;
+	assert.equal(btwSignal.aborted, true);
+	assert.match(loaderHarness.notifications.at(-1)?.message ?? "", /\/agy btw was cancelled/);
+
+	let registeredDescription = "";
+	registerAgyCommands(
+		{
+			registerCommand: (_name, opts) => {
+				registeredDescription = opts.description ?? "";
+			},
+		},
+		loaderDeps,
+	);
+	assert.match(registeredDescription, /\bcompact\b/);
 });

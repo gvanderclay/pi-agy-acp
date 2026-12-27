@@ -359,3 +359,41 @@ test("ACP search, path, command and patch data survive alongside output and fail
 	assert.match(capped.text, /FOOTER/);
 	assert.match(capped.text, /bytes omitted/);
 });
+
+test("agy-native-compacted entry renderer displays checkpoint stats, summary preview, and width-safe lines", async () => {
+	const { registerAgyEntryRenderers } = await import("../src/permissions-ui.ts");
+	const { COMPACTED_SESSION_ENTRY_TYPE } = await import("../src/session-manager.ts");
+	const renderers = new Map<string, (entry: any, options: any, theme: any) => any>();
+	registerAgyEntryRenderers({
+		registerEntryRenderer: (type: string, fn: any) => renderers.set(type, fn),
+	} as never);
+	const renderer = renderers.get(COMPACTED_SESSION_ENTRY_TYPE);
+	assert.ok(renderer, "must register compacted checkpoint entry renderer");
+	const theme = { fg: (_c: string, t: string) => t, bold: (t: string) => t };
+	const entry = {
+		type: "custom",
+		customType: COMPACTED_SESSION_ENTRY_TYPE,
+		data: {
+			acpSessionId: "acp-ckpt-1",
+			durationMs: 12_400,
+			tokensBefore: 134_000,
+			contextAfter: { used: 14_200, size: 1_048_576 },
+			summary: "Line 1\nLine 2\nLine 3\nLine 4\nLine 5",
+			timestamp: 1_000,
+		},
+	};
+
+	const collapsed = renderer!(entry, { expanded: false }, theme).render(100);
+	assert.match(collapsed[0]!, /Compacted Antigravity checkpoint \(context 134k → 14\.2k · took 12s\) · ctrl\+o for details/);
+	assert.match(collapsed.join("\n"), /\+1 more lines/);
+	assert.doesNotMatch(collapsed.join("\n"), /Line 5/);
+	assert.doesNotMatch(collapsed.join("\n"), /acp-ckpt-1/);
+
+	const expanded = renderer!(entry, { expanded: true }, theme).render(100);
+	assert.match(expanded.join("\n"), /session: acp-ckpt-1/);
+	assert.match(expanded.join("\n"), /context: 14\.2k \/ 1\.0M \(1%\)/);
+	assert.match(expanded.join("\n"), /Line 5/);
+
+	const narrow = renderer!(entry, { expanded: false }, theme).render(24);
+	assert.ok(narrow.every((line: string) => stripVTControlCharacters(line).length <= 24));
+});

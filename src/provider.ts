@@ -37,7 +37,12 @@ import { runLiveTurn } from "./live-turn.ts";
 import { GATE_URL_ENV, installHook, type GateServer } from "./hook-gate.ts";
 import { pruneDeadAgyLogFiles } from "./log-monitor.ts";
 import { AGY_API, AGY_PROVIDER_ID, createModelCatalog } from "./models.ts";
-import { SessionManager, type LoadedSessionReplay, type SessionManagerOptions } from "./session-manager.ts";
+import {
+	SessionManager,
+	type CompactSessionResult,
+	type LoadedSessionReplay,
+	type SessionManagerOptions,
+} from "./session-manager.ts";
 import { isSideRequestReentry, runSideRequest, type SideRequestOptions } from "./side-requests.ts";
 import { createMessageWriter, errorMessage, newAssistantMessage } from "./stream-writer.ts";
 
@@ -48,7 +53,15 @@ export {
 export {
 	AGY_API, AGY_PROVIDER_ID, BASELINE_MODELS, modelsFromSessionConfig, normalizeTurnUsage, resolveAgyModelValue,
 } from "./models.ts";
-export { agyTurnMark, type AgyTurnMark, type SessionView } from "./session-manager.ts";
+export {
+	agyTurnMark,
+	COMPACTED_SESSION_ENTRY_TYPE,
+	type AgyTurnMark,
+	type CompactContextUsage,
+	type CompactSessionResult,
+	type CompactSkipReason,
+	type SessionView,
+} from "./session-manager.ts";
 
 export interface SessionSyncContext {
 	piSessionId: string;
@@ -139,7 +152,8 @@ export interface AgyNativeProviderHandle {
 		model?: Model<Api>;
 		reasoning?: SimpleStreamOptions["reasoning"];
 		signal?: AbortSignal;
-	}): Promise<string | undefined>;
+		onPhase?: (phase: "resuming" | "compacting") => void;
+	}): Promise<CompactSessionResult>;
 	probeMcpServers(): Promise<{ configured: boolean; tools: string[]; ok: boolean; detail?: string }>;
 	dispose(): Promise<void>;
 }
@@ -448,9 +462,16 @@ export function createAgyNativeProvider(options: AgyNativeProviderOptions): AgyN
 				model?: Model<Api>;
 				reasoning?: SimpleStreamOptions["reasoning"];
 				signal?: AbortSignal;
+				onPhase?: (phase: "resuming" | "compacting") => void;
 			} = {},
-		): Promise<string | undefined> {
-			if (isTurnActive()) return undefined;
+		): Promise<CompactSessionResult> {
+			if (isTurnActive()) {
+				return {
+					status: "skipped",
+					reason: "turn_active",
+					detail: "Cannot compact Antigravity while a turn is active.",
+				};
+			}
 			try {
 				return await sessions.compactSession({ ...compactOptions, ensureMcpServers: bridge.ensureMcpServers });
 			} finally {
