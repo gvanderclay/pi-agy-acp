@@ -1,4 +1,5 @@
 import type { Message, ToolResultMessage } from "@earendil-works/pi-ai";
+import { generateDiffString } from "@earendil-works/pi-coding-agent";
 import { isRecord, type AcpSessionUpdate } from "./acp-wire.ts";
 import type { HookToolCall } from "./hook-gate.ts";
 import { AGY_PROVIDER_ID } from "./models.ts";
@@ -43,6 +44,8 @@ function isNonTextMediaRead(path: string, args: Record<string, unknown>): boolea
 }
 const MAX_PREVIEW_CHARS = 2000;
 const MAX_MIRROR_OUTPUT_BYTES = 20_480;
+const MAX_DIFF_INPUT_BYTES = 512 * 1024;
+const OVERSIZED_DIFF_NOTE = "[... diff omitted: file too large ...]";
 
 function sliceUtf8Head(text: string, maxBytes: number): string {
 	let bytes = 0;
@@ -90,6 +93,7 @@ export interface ApprovedToolDetails {
 	cwd?: string;
 	output?: string;
 	exitCode?: number;
+	shellExit?: boolean;
 	path?: string;
 	query?: string;
 	diffs?: Array<{ path: string; oldText?: string; newText?: string; diff?: string }>;
@@ -291,15 +295,49 @@ export function toolResultText(result: ToolResultMessage): string {
 	return result.content.map((part) => (part.type === "text" ? part.text : "")).join("\n").trim();
 }
 
-export function renderToolUpdate(update: ToolUpdate | undefined): ApprovedToolResult {
+function emptyCompletionText(name: string | undefined, args: Record<string, unknown>): string {
+	switch (name) {
+		case "update_steps": {
+			const counts = { done: 0, pending: 0, in_progress: 0 };
+			for (const step of Array.isArray(args.steps) ? args.steps : []) {
+				if (!isRecord(step)) continue;
+				const status = step.status;
+				if (status === "done" || status === "pending" || status === "in_progress") counts[status]++;
+			}
+			return counts.done || counts.pending || counts.in_progress
+				? `Plan update completed (submitted steps: ${counts.done} done, ${counts.pending} pending, ${counts.in_progress} in progress).`
+				: "Plan update completed.";
+		}
+		case "ask_question":
+			return "Question request completed; Agy did not report an answer to Pi.";
+		case "search_web":
+			return "Web search completed; Agy did not report results to Pi.";
+		case "manage_task":
+			return stringArg(args, "Action", "action")?.trim().toLowerCase() === "status"
+				? "Task status request completed; Agy did not report the status to Pi."
+				: "Task management call completed without output.";
+		case "invoke_subagent":
+			return "Subagent invocation completed without output.";
+		case "send_message":
+			return "Send-message call completed without output.";
+		default:
+			return "Agy completed the tool call without output.";
+	}
+}
+
+export function renderToolUpdate(update: ToolUpdate | undefined, call?: Pick<HookToolCall, "toolName" | "args">): ApprovedToolResult {
 	if (!update) return { text: "Agy reported no output for this tool call.", isError: false };
-	const isError = update.status === "failed";
+	const status = update.status?.trim().toLowerCase();
+	const cancelled = status === "cancelled" || status === "canceled";
 	const raw = update.rawOutput;
 	const input = isRecord(update.rawInput) ? update.rawInput : {};
 	const output = isRecord(raw) ? raw : {};
 	const details: ApprovedToolDetails = {};
 	const code = output.exit_code ?? output.exitCode;
 	if (typeof code === "number" && Number.isInteger(code)) details.exitCode = code;
+	const shellExit = status === "completed" && details.exitCode !== undefined && details.exitCode !== 0;
+	if (shellExit) details.shellExit = true;
+	const isError = status === "failed" || shellExit;
 	const command = stringArg(input, "CommandLine", "command") ?? stringArg(output, "command") ??
 		(update.kind === "execute" || details.exitCode !== undefined ? update.title : undefined);
 	const cwd = stringArg(input, "Cwd", "cwd");
@@ -332,20 +370,39 @@ export function renderToolUpdate(update: ToolUpdate | undefined): ApprovedToolRe
 			texts.push(item.content.text);
 		} else if (item.type === "diff" && typeof item.path === "string") {
 			details.path ??= item.path;
-			const diff = stringArg(item, "diff", "unifiedDiff", "patch");
-			(details.diffs ??= []).push({
-				path: item.path,
-				...(typeof item.oldText === "string" ? { oldText: capMirrorOutput(item.oldText) } : {}),
-				...(typeof item.newText === "string" ? { newText: capMirrorOutput(item.newText) } : {}),
-				...(diff ? { diff: capMirrorOutput(diff) } : {}),
-			});
+			const patch = stringArg(item, "diff", "unifiedDiff", "patch");
+			if (typeof item.newText === "string") {
+				const oldText = typeof item.oldText === "string" ? item.oldText : "";
+				const inputBytes = Buffer.byteLength(oldText, "utf8") + Buffer.byteLength(item.newText, "utf8");
+				const computedDiff = inputBytes > MAX_DIFF_INPUT_BYTES
+					? OVERSIZED_DIFF_NOTE
+					: generateDiffString(oldText, item.newText).diff;
+				const diff = computedDiff || patch;
+				(details.diffs ??= []).push({
+					path: item.path,
+					...(diff ? { diff: capMirrorOutput(diff) } : {}),
+				});
+			} else {
+				(details.diffs ??= []).push({
+					path: item.path,
+					...(patch ? { diff: capMirrorOutput(patch) } : {}),
+				});
+			}
 		}
+	}
+	if (cancelled) {
+		return {
+			text: "Antigravity cancelled this tool call.",
+			isError: true,
+			...(details.diffs?.length ? { details } : {}),
+		};
 	}
 	const patch = stringArg(output, "diff", "patch");
 	if (patch && !details.diffs) details.diffs = [{ path: path ?? "", diff: capMirrorOutput(patch) }];
-	if (typeof output.output === "string") details.output = capMirrorOutput(output.output);
-	else if (texts.length) details.output = capMirrorOutput(texts.join("\n"));
-	else if (typeof raw === "string") details.output = capMirrorOutput(raw);
+	const reportedText = [output.output, texts.join("\n"), raw].find(
+		(value): value is string => typeof value === "string" && value.trim().length > 0,
+	);
+	if (reportedText !== undefined) details.output = capMirrorOutput(reportedText);
 
 	const lines: string[] = [];
 	if (details.output) lines.push(details.output);
@@ -353,10 +410,16 @@ export function renderToolUpdate(update: ToolUpdate | undefined): ApprovedToolRe
 	if (!lines.length && details.diffs) {
 		for (const diff of details.diffs) lines.push(`${isError ? "Edit failed:" : "Edited"} ${diff.path}`);
 	}
-	if (!lines.length && raw != null && details.output === undefined && details.exitCode === undefined) {
-		lines.push(JSON.stringify(raw));
+	if (!lines.length && raw != null && typeof raw !== "string" && details.exitCode === undefined) {
+		const hasStructuredOutput = !isRecord(raw) || Object.keys(raw).some((key) => key !== "output") ||
+			(raw.output != null && typeof raw.output !== "string");
+		if (hasStructuredOutput) lines.push(JSON.stringify(raw));
 	}
-	const text = capMirrorOutput(lines.join("\n")) || (isError ? "Agy reported that the tool call failed." : "Done.");
+	const text = capMirrorOutput(lines.join("\n")) || (isError
+		? "Agy reported that the tool call failed."
+		: status === "completed"
+			? emptyCompletionText(call?.toolName || update.name, call?.args ?? input)
+			: "Waiting for tool output.");
 	return { text, isError, details };
 }
 

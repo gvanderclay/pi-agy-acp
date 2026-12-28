@@ -370,6 +370,8 @@ test("/agy status reports the configured controls and actual bound session witho
 	assert.match(output, /Permissions: agy/);
 	assert.match(output, /ACP mode: plan \(default: accept-edits\)/);
 	assert.match(output, /ACP session: acp-live/);
+	assert.match(output, /Antigravity: (?:unknown|unavailable|--)/i);
+	assert.match(output, /Pi transcript: (?:unknown|unavailable|--)/i);
 	assert.match(output, /Sandbox: on/);
 	assert.match(output, /Projected MCP tools: delegate, session_mail_send/);
 	assert.match(output, /sideRequestModel: openai\/gpt-5/);
@@ -531,6 +533,37 @@ test("/agy doctor reports actual checks and honest failures", async (t) => {
 	assert.match(failOutput, /fail\s+MCP self-test: HTTP 500/);
 });
 
+test("/agy doctor skips session probes while a live ACP prompt is running", async (t) => {
+	const { transport, handle, send } = setupProvider(t);
+	const { deps } = stubDeps(t, { config: { ...defaultConfig(), mcpTools: ["delegate"] }, handle });
+	const harness = makeCtx({ idle: false });
+	let started!: () => void;
+	let release!: () => void;
+	const promptStarted = new Promise<void>((resolve) => { started = resolve; });
+	const gate = new Promise<void>((resolve) => { release = resolve; });
+	transport.promptImpl = async (call) => {
+		started();
+		await gate;
+		transport.emit(call.sessionId, { type: "agent_message_chunk", text: "done", messageId: "m1" });
+		return { stopReason: "end_turn", usage: USAGE, messageId: "m1" };
+	};
+	const pending = send([user("wait", 1)]);
+	try {
+		assert.equal(await Promise.race([promptStarted.then(() => "started"), pending.then((reply) => reply.errorMessage ?? reply.stopReason)]), "started");
+		await handleAgyCommand("doctor", harness.ctx, deps);
+		const output = harness.notifications.at(-1)?.message ?? "";
+		assert.match(output, /skip\s+Auth:.*turn is active/);
+		assert.match(output, /skip\s+MCP self-test:.*turn is active/);
+		assert.equal(transport.createdSessions.length, 1);
+		assert.equal(transport.prompts.length, 1);
+		assert.deepEqual(transport.closedSessions, []);
+	} finally {
+		release();
+		await pending;
+	}
+	assert.equal((await pending).stopReason, "stop");
+});
+
 test("/agy mode is session-only by default and persists only with --save without losing config keys", async (t) => {
 	const dir = mkdtempSync(join(tmpdir(), "pi-agy-mode-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -633,6 +666,10 @@ if (process.argv[2] === "--version") {
 		let result;
 		if (method === "initialize") {
 			result = { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { list: {} } } };
+		} else if (method === "session/new") {
+			result = { sessionId: "probe", configOptions: [] };
+		} else if (method === "session/close") {
+			result = {};
 		} else if (method === "session/list" && params.cwd === process.cwd()) {
 			result = { sessions: [
 				{ sessionId: "s-1", cwd: process.cwd(), title: "First" },
@@ -662,6 +699,56 @@ if (process.argv[2] === "--version") {
 	});
 	return { run, root, agentDir, modelCalls };
 }
+
+test("/agy doctor checks the active Pi registry without sending a model request", async (t) => {
+	const { run, agentDir, modelCalls } = setupCommandCli(t);
+	const probe = join(agentDir, "router.mjs");
+	writeFileSync(probe, `export default function (pi) {
+		const stream = () => { throw new Error("Doctor must not stream a prompt"); };
+		pi.registerProvider({ id: "offline", name: "Missing auth", baseUrl: "fake://",
+			auth: { apiKey: { name: "test", check: async () => undefined, resolve: async () => undefined } },
+			getModels: () => [{ id: "direct", name: "Direct", api: "offline", provider: "offline", baseUrl: "fake://",
+				reasoning: false, input: ["text"], maxTokens: 100, contextWindow: 10000,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }], stream, streamSimple: stream });
+		pi.registerVirtualModel({ provider: "side", id: "router", name: "Router", thinkingLevels: ["off"],
+			route: () => { throw new Error("Doctor must not route a prompt"); } });
+	}`);
+	for (const [sideRequestModel, expected] of [
+		[undefined, /info\s+.*side.*not configured/i],
+		["fake/model", /ok\s+.*fake\/model/i],
+		["fake/absent", /fail\s+.*fake\/absent.*(?:registry|not found|unknown)/i],
+		["side/router", /fail\s+.*side\/router.*virtual/i],
+		["offline/direct", /(?:fail|warn)\s+.*offline\/direct.*(?:auth|credentials)/i],
+	] as const) {
+		writeFileSync(join(agentDir, "agy-native.json"), JSON.stringify({ sideRequestModel }));
+		const pending = run("-e", probe, "-p", "/agy doctor");
+		pending.child.stdin?.end();
+		const { stderr } = await pending;
+		assert.match(stderr, /ok\s+.*Pi session.*(?:initialized|ready|bound)/i);
+		assert.match(stderr, expected);
+		assert.equal(existsSync(modelCalls), false);
+	}
+});
+
+test("headless /agy doctor reports permission readiness for the bound session and rejects an Agy side target", async (t) => {
+	const { run, agentDir, modelCalls } = setupCommandCli(t);
+	const ready = join(agentDir, "permission-ready.mjs");
+	writeFileSync(ready, `export default function (pi) {
+		pi.on("session_start", (_, ctx) => pi.events.emit("permissions:ready", { sessionId: ctx.sessionManager.getSessionId() }));
+	}`);
+	writeFileSync(join(agentDir, "agy-native.json"), JSON.stringify({ sideRequestModel: "agy-native/gemini-4-neon" }));
+	for (const args of [[], ["-e", ready]]) {
+		const pending = run(...args, "-p", "/agy doctor");
+		pending.child.stdin?.end();
+		const { stderr } = await pending;
+		assert.match(stderr, args.length
+			? /ok\s+.*Permissions:.*headless.*ready/i
+			: /(?:fail|warn)\s+.*Permissions:.*headless.*not ready/i);
+		assert.match(stderr, /fail\s+.*sideRequestModel.*agy-native/i);
+		assert.doesNotMatch(stderr, /info\s+.*sideRequestModel.*not configured/i);
+	}
+	assert.equal(existsSync(modelCalls), false);
+});
 
 test("pi -p '/agy sessions' displays cwd sessions without a model call", async (t) => {
 	const { run, modelCalls } = setupCommandCli(t);

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -145,11 +145,80 @@ process.stdin.on("data", (chunk) => {
 });
 `;
 
+for (const delayed of [false, true]) {
+	for (const sideRequestModel of [undefined, "fake/model"]) {
+		test(`Pi sends the first delegate task to ACP (${delayed ? "delayed" : "normal"} startup, sideRequestModel: ${sideRequestModel ?? "unset"})`, (t) =>
+			checkDelegateStartup(t, delayed, sideRequestModel));
+	}
+}
+
+async function checkDelegateStartup(t: TestContext, delayed: boolean, sideRequestModel: string | undefined) {
+	const dir = mkdtempSync(join(tmpdir(), "pi-agy-delegate-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const task = "[delegate] Inspect the project layout.";
+	const sideLog = join(dir, "side.jsonl");
+	const probe = join(dir, "delegate.mjs");
+	writeFileSync(join(dir, "agy-native.json"), JSON.stringify({ sideRequestModel }));
+	// pi-session-mail 0.8.0 (src/index.ts) scans on setImmediate. Squire 0.41.1
+	// (src/task-replies.ts) can then send the task while its next session_start
+	// handler awaits currentWindow() (src/index.ts). A second immediate models that I/O.
+	writeFileSync(probe, `export default function (pi) {
+	pi.on("session_start", () => {
+		setImmediate(() => pi.sendUserMessage(${JSON.stringify(task)}, { deliverAs: "steer" }));
+	});
+	if (${delayed}) pi.on("session_start", () => new Promise((resolve) => setImmediate(resolve)));
+	pi.on("context_with_system", (_, ctx) => {
+		if (!ctx.modelRegistry.find("fake", "model")) throw new Error("Missing fake/model");
+	});
+	pi.on("agent_settled", (_, ctx) => ctx.shutdown());
+}`);
+	const agy = join(dir, "agy");
+	writeFileSync(agy, `#!/usr/bin/env node
+import { createInterface } from "node:readline";
+import { appendFileSync } from "node:fs";
+const send = (message) => console.log(JSON.stringify({ jsonrpc: "2.0", ...message }));
+for await (const line of createInterface({ input: process.stdin })) {
+	const { method, id, params } = JSON.parse(line);
+	if (method === "initialize") send({ id, result: { protocolVersion: 1, agentCapabilities: {}, authMethods: [] } });
+	else if (method === "session/new") send({ id, result: { sessionId: "delegate-session" } });
+	else if (method === "session/prompt") {
+		appendFileSync("prompts.jsonl", JSON.stringify(params.prompt) + "\\n");
+		send({ method: "session/update", params: { sessionId: params.sessionId, update: {
+			sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Task received" },
+		} } });
+		send({ id, result: { stopReason: "end_turn" } });
+	} else if (method === "session/close") send({ id, result: {} });
+}
+`, { mode: 0o755 });
+	const { stdout } = await promisify(execFile)(piCli, [
+		"--mode", "rpc", "--session-id", "delegate", "--no-extensions", "--no-skills", "--no-context-files",
+		"-e", join(root, "test/fixtures/fake-model.ts"), "-e", probe, "-e", join(root, "src/index.ts"),
+		"--model", "agy-native/gemini-helium",
+	], {
+		cwd: dir,
+		env: { PATH: process.env.PATH, HOME: dir, PI_CODING_AGENT_DIR: dir, PI_AGY_ACP_BIN: agy,
+			FAKE_MODEL_TOOLS_OUT: sideLog, PI_OFFLINE: "1" },
+		timeout: 15_000,
+		signal: t.signal,
+	});
+	const events = stdout.trim().split("\n").map((line) => JSON.parse(line));
+	assert.deepEqual(events.filter((event) => event.type === "extension_error"), []);
+	const reply = events.find((event) => event.type === "message_end" && event.message.role === "assistant")?.message;
+	assert.equal(reply?.stopReason, "stop", reply?.errorMessage);
+	assert.equal(existsSync(sideLog), false, "the delegate task leaked to the side model");
+	assert.deepEqual(reply.content, [{ type: "text", text: "Task received" }]);
+	const prompts = readFileSync(join(dir, "prompts.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+	assert.deepEqual(prompts, [[{ type: "text", text: task }]]);
+}
+
 for (const target of ["side/direct", "side/router"]) {
 	test(`Pi delegates with target auth only to physical side models: ${target}`, (t) => checkSideModel(t, target));
 }
 
-async function checkSideModel(t: TestContext, target: string) {
+test("a stateless call before adapter startup reports an unbound session, not a missing model", (t) =>
+	checkSideModel(t, "side/direct", true));
+
+async function checkSideModel(t: TestContext, target: string, beforeStartup = false) {
 	const dir = mkdtempSync(join(tmpdir(), "pi-agy-side-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const out = join(dir, "side.json");
@@ -185,14 +254,19 @@ export default function (pi) {
 }`);
 	const run = promisify(execFile)(piCli, [
 		"-p", "--no-session", "--no-extensions", "--no-skills", "--no-context-files",
-		"-e", join(root, "src/index.ts"), "-e", join(root, "test/fixtures/fake-model.ts"),
-		"-e", probe, "--model", "fake/model", "hello",
+		"-e", join(root, "test/fixtures/fake-model.ts"),
+		"-e", beforeStartup ? probe : join(root, "src/index.ts"),
+		"-e", beforeStartup ? join(root, "src/index.ts") : probe, "--model", "fake/model", "hello",
 	], { cwd: dir, env: { PATH: process.env.PATH, HOME: dir, PI_CODING_AGENT_DIR: dir, PI_AGY_ACP_BIN: process.execPath,
 		FAKE_MODEL_TOOLS_OUT: join(dir, "tools"), PI_OFFLINE: "1" } });
 	run.child.stdin?.end();
 	await run;
 	const { reply, received } = JSON.parse(readFileSync(out, "utf8"));
-	if (target === "side/router") {
+	if (beforeStartup) {
+		assert.match(reply.errorMessage, /session.*(?:initializ|not ready|not bound|unavailable)|no active Pi session/i);
+		assert.doesNotMatch(reply.errorMessage, /not configured/i);
+		assert.equal(received, undefined);
+	} else if (target === "side/router") {
 		assert.match(reply.errorMessage, /virtual model/i);
 		assert.equal(received, undefined);
 	} else {
@@ -389,6 +463,7 @@ test("session_info_update names unnamed Pi sessions; Pi /compact stays local whi
 	const fakeAgy = join(dir, "agy");
 	writeFileSync(fakeAgy, `#!/usr/bin/env node
 import { writeFileSync } from "node:fs";
+if (process.argv.includes("--version")) { console.log("1.6.1"); process.exit(0); }
 let buffer = "";
 const prompts = [];
 const send = (m) => process.stdout.write(JSON.stringify(m) + "\\n");
@@ -410,6 +485,7 @@ process.stdin.on("data", (chunk) => {
 				send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-ux", update: { sessionUpdate: "session_info_update", title: "Should Not Overwrite" } } });
 				send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-ux", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Agy compacted: " + text } } } });
 			} else {
+				send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-ux", update: { sessionUpdate: "usage_update", used: 120000, size: 200000 } } });
 				send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-ux", update: { sessionUpdate: "session_info_update", title: "Agy Auto Title" } } });
 				send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-ux", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Hello " + "x".repeat(400) } } } });
 			}
@@ -457,8 +533,13 @@ export default function (pi) {
 			"-e", join(root, "src/index.ts"), "-e", probeExt,
 			"--model", "agy-native/gemini-4-neon",
 			"remember token 99 " + "y".repeat(400),
+			"/agy status",
 			"/test-compact",
+			"/agy status",
 			"/agy compact",
+			"/agy status",
+			"/agy restart",
+			"/agy status",
 		],
 		{
 			cwd: dir,
@@ -468,7 +549,16 @@ export default function (pi) {
 		},
 	);
 	run.child.stdin?.end();
-	await run;
+	const { stderr } = await run;
+	const [, before, local, native, unbound] = stderr.split("Antigravity CLI:");
+	assert.match(before ?? "", /Antigravity: 120k \/ 200k \(60%\)/i);
+	assert.match(before ?? "", /Pi transcript: \d[\d.k]* \(local estimate\)/i);
+	assert.match(local ?? "", /Antigravity: 120k \/ 200k \(60%\)/i);
+	assert.match(native ?? "", /Antigravity: compacted.*awaiting/i);
+	assert.doesNotMatch(native ?? "", /120k/);
+	assert.match(unbound ?? "", /ACP session: none/);
+	assert.match(unbound ?? "", /Antigravity: (?:unknown|unavailable|--)/i);
+	assert.doesNotMatch(unbound ?? "", /compacted|120k/i);
 
 	const report = JSON.parse(readFileSync(reportOut, "utf8")) as { autoName?: string; afterCompactName?: string; sawCompaction?: string };
 	const prompts = JSON.parse(readFileSync(promptsOut, "utf8")) as string[];
@@ -477,6 +567,7 @@ export default function (pi) {
 	// Programmatic/Pi ctx.compact() must stay local so memory extensions never silently reset Agy's cache.
 	assert.match(report.sawCompaction ?? "", /use \/agy compact to compact Antigravity explicitly/i);
 	// Explicit `/agy compact` forwards bare `/compact` to ACP.
+	assert.equal(prompts.length, 2);
 	assert.equal(prompts.at(-1), "/compact");
 });
 

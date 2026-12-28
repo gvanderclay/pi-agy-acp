@@ -47,6 +47,35 @@ for await (const line of createInterface({ input: process.stdin })) {
 			finish(id, JSON.stringify(params.prompt));
 			continue;
 		}
+		if (text === "native actions" || text === "native result states") {
+			const actions = text === "native actions" ? [
+				["update_steps", { steps: [
+					{ title: "private step", status: "done" }, { title: "two", status: "pending" }, { title: "three", status: "in_progress" },
+				] }],
+				["ask_question", { questions: [{ title: "private question" }] }],
+				["search_web", { query: "adapter docs" }],
+				["manage_task", { Action: "status", TaskId: "task-1" }],
+				["invoke_subagent", { Prompt: "private instructions" }],
+				["send_message", { Message: "private message" }],
+			] : [
+				["search_web", { query: "adapter docs" }, { status: "completed", rawOutput: { output: " " }, content: [
+					{ type: "content", content: { type: "text", text: "Result: adapter reference" } },
+				] }],
+				["ask_question", {}, { status: "failed" }],
+				["unknown_native", {}],
+			];
+			for (const [name, args, terminal = { status: "completed" }] of actions) {
+				update("tool_call", { toolCallId: name, status: "pending" });
+				const gate = await fetch(process.env.PI_AGY_GATE_URL, { method: "POST", body: JSON.stringify({
+					conversationId: sessionId, toolCall: { id: name, name, args },
+				}) });
+				if ((await gate.json()).decision !== "auto_approve") throw new Error("unexpected denial");
+				update("tool_call_update", { toolCallId: name, status: "in_progress" });
+				update("tool_call_update", { toolCallId: name, ...terminal });
+			}
+			finish(id, "All actions returned");
+			continue;
+		}
 		if (text === "scope forms") {
 			promptId = id;
 			form(9002, "Unrelated form", "other");
@@ -92,7 +121,7 @@ for await (const line of createInterface({ input: process.stdin })) {
 			send({ id: promptId, result: { stopReason: "cancelled" } });
 			continue;
 		}
-		update("tool_call_update", { toolCallId: "check", status: "failed", rawOutput: { exit_code: 7, output: "check failed" } });
+		update("tool_call_update", { toolCallId: "check", status: "completed", rawOutput: { exit_code: 7, output: "check failed" } });
 		update("agent_message_chunk", { content: { type: "text", text: JSON.stringify({ result, decision, command }) } });
 		send({ id: promptId, result: { stopReason: "end_turn" } });
 	} else if (id === 9002 || id === 9003) {
@@ -177,7 +206,7 @@ test("Pi routes forms and approved edits through ACP, preserves highlighted diff
 		m.content.flatMap((part) => part.type === "thinking" ? [part.thinking] : []) : []), ["Only reasoning."]);
 	const [result, command] = session.messages.filter((m) => m.role === "toolResult");
 	assert.ok(command?.isError);
-	assert.deepEqual(command.details, { command: "check", cwd: "/work", exitCode: 7, output: "check failed" });
+	assert.partialDeepStrictEqual(command.details, { command: "check", cwd: "/work", exitCode: 7, output: "check failed" });
 	assert.ok(result && result.toolName === "agy_edit" && !result.isError);
 	const render = session.getToolDefinition(result.toolName)?.renderResult;
 	assert.ok(render);
@@ -185,6 +214,63 @@ test("Pi routes forms and approved edits through ACP, preserves highlighted diff
 	assert.match(plain(lines), /a\.ts[\s\S]*-1 const x = 1;[\s\S]*\+1 const x = 2;/);
 	assert.ok(lines.some((line) => line.includes(theme.getFgAnsi("toolDiffAdded"))));
 	assert.ok(lines.some((line) => line.includes(theme.getFgAnsi("toolDiffRemoved"))));
+});
+
+test("empty native completions describe the approved action without echoing private arguments", async (t) => {
+	const { session } = await setup(t);
+	await session.prompt("native actions");
+	assert.equal(session.getLastAssistantText(), "All actions returned");
+	const results = session.messages.filter(m => m.role === "toolResult").map(m =>
+		m.content.flatMap(part => part.type === "text" ? [part.text] : []).join("\n"));
+	assert.equal(results.length, 6);
+	assert.match(results[0], /plan|steps/i);
+	assert.match(results[0], /1 (?:completed|done)/i);
+	assert.match(results[0], /1 pending/i);
+	assert.match(results[0], /1 in progress/i);
+	assert.match(results[1], /question/i);
+	assert.match(results[2], /web search/i);
+	assert.match(results[3], /task.*status/i);
+	assert.doesNotMatch(results[3], /started|killed/i);
+	assert.match(results[4], /subagent/i);
+	assert.match(results[5], /message/i);
+	assert.doesNotMatch(results.join("\n"), /private|adapter docs|task-1|\bDone\./i);
+});
+
+test("native output takes precedence and partial or failed calls do not report completion", async (t) => {
+	const { session } = await setup(t);
+	const progress: string[] = [];
+	const unsubscribe = session.subscribe((event) => {
+		if (event.type === "tool_execution_update") progress.push(JSON.stringify(event.partialResult));
+	});
+	await session.prompt("native result states");
+	unsubscribe();
+	assert.ok(progress.length > 0);
+	assert.doesNotMatch(progress.join("\n"), /\b(?:done|completed)\b/i);
+	const [search, failed, unknown] = session.messages.filter(m => m.role === "toolResult");
+	assert.deepEqual(search?.content, [{ type: "text", text: "Result: adapter reference" }]);
+	assert.equal(failed?.isError, true);
+	assert.match(JSON.stringify(failed?.content), /failed/i);
+	assert.doesNotMatch(JSON.stringify(failed?.content), /\b(?:done|completed)\b/i);
+	assert.equal(unknown?.isError, false);
+	assert.match(JSON.stringify(unknown?.content), /without output/i);
+});
+
+test("native completion uses ACP names and supported step counts when rendering ACP-only metadata", () => {
+	const update = {
+		type: "tool_call_update" as const, toolCallId: "plan", name: "update_steps", status: "completed",
+		title: undefined, rawOutput: "", content: undefined,
+	};
+	const result = renderToolUpdate({ ...update, rawInput: {
+		steps: [{ title: "private step", status: "in_progress" }, { status: "unsupported" }, null],
+	} });
+	assert.match(result.text, /plan|steps/i);
+	assert.match(result.text, /1 in progress/i);
+	assert.doesNotMatch(result.text, /private|unsupported/i);
+	const absent = renderToolUpdate({ ...update, rawInput: { steps: "not a list" }, rawOutput: { output: " " } });
+	assert.match(absent.text, /plan|steps/i);
+	assert.doesNotMatch(absent.text, /\d/);
+	const supplied = renderToolUpdate({ ...update, name: "ask_question", rawOutput: { answer: "blue" } });
+	assert.deepEqual(JSON.parse(supplied.text), { answer: "blue" });
 });
 
 for (const duringCommand of [false, true]) {
@@ -336,6 +422,34 @@ test("all registered approval cards render partial, failed and expandable output
 	}
 });
 
+test("shell exits are not ACP failures or permission denials", async (t) => {
+	const { session, theme } = await setup(t);
+	const render = session.getToolDefinition("agy_command")?.renderResult;
+	assert.ok(render);
+	const args = { command: "rg missing" };
+	const outcome = (status: string, exitCode?: number) => renderToolUpdate({
+		type: "tool_call_update", toolCallId: "rg", title: args.command, kind: "execute", status,
+		rawOutput: { exitCode, output: "" }, content: undefined,
+	});
+	const card = (result: ReturnType<typeof outcome>) => plain(render({
+		content: [{ type: "text", text: result.text }], details: result.details,
+	}, { expanded: false, isPartial: false }, theme, row(args, false, result.isError)).render(80));
+	const noMatch = outcome("completed", 1);
+	assert.equal(noMatch.isError, true);
+	assert.match(card(noMatch), /exit 1/);
+	assert.doesNotMatch(card(noMatch), /failed|denied/i);
+	assert.equal(outcome("completed", 0).isError, false);
+	assert.equal(outcome("in_progress", 1).isError, false);
+	const failed = outcome("failed", 1);
+	assert.equal(failed.isError, true);
+	assert.match(card(failed), /failed/i);
+	for (const status of ["cancelled", "canceled"]) {
+		const cancelled = outcome(status);
+		assert.equal(cancelled.isError, true);
+		assert.match(card(cancelled), /cancel+ed/i);
+	}
+});
+
 test("ACP search, path, command and patch data survive alongside output and failure status", () => {
 	const result = renderToolUpdate({
 		type: "tool_call_update", toolCallId: "1", title: "Apply", status: "failed",
@@ -343,7 +457,7 @@ test("ACP search, path, command and patch data survive alongside output and fail
 		rawOutput: { output: "conflict", exit_code: 1 }, content: [{ type: "diff", path: "a.ts", diff: "-one\n+two" }],
 	});
 	assert.equal(result.isError, true);
-	assert.deepEqual(result.details, {
+	assert.partialDeepStrictEqual(result.details, {
 		command: "apply", cwd: home, path: "a.ts", query: "term", output: "conflict", exitCode: 1,
 		diffs: [{ path: "a.ts", diff: "-one\n+two" }],
 	});
@@ -358,6 +472,37 @@ test("ACP search, path, command and patch data survive alongside output and fail
 	assert.match(capped.text, /HEADER/);
 	assert.match(capped.text, /FOOTER/);
 	assert.match(capped.text, /bytes omitted/);
+});
+
+test("truncated command cards keep the full output reference out of the collapsed preview", async (t) => {
+	const { session, theme } = await setup(t);
+	const render = session.getToolDefinition("agy_command")?.renderResult;
+	assert.ok(render);
+	const ref = "file:///tmp/build%20logs/.system_generated/steps/42/output.txt";
+	const args = { command: "pnpm test" };
+	function command(exitCode: number, reference: string) {
+		const output = `The tool's output was truncated due to being too long. You can find the full output in a file at ${reference}.\n\n` +
+			"Here is a preview with the middle of the output truncated:\n" + (exitCode ? "Duration: 1m10s\n" : "") +
+			`Command exited with code ${exitCode}.\n\nCommand output:\n` +
+			"first diagnostic 天気\n" + "more lines\n".repeat(50) + "last result";
+		return renderToolUpdate({ type: "tool_call_update", toolCallId: "cmd", title: args.command, kind: "execute",
+			status: "completed", rawOutput: { exit_code: exitCode, output }, content: undefined });
+	}
+	const card = (result: ReturnType<typeof command>, expanded: boolean, width = 100) => plain(render({
+		content: [{ type: "text", text: result.text }], details: result.details,
+	}, { expanded, isPartial: false }, theme, row(args, expanded, result.isError)).render(width));
+	for (const code of [0, 7]) {
+		const result = command(code, ref);
+		const compact = card(result, false);
+		assert.match(compact, /truncated/i);
+		assert.match(compact, /ctrl\+o/);
+		assert.match(compact, code ? /first diagnostic 天気/ : /last result/);
+		assert.doesNotMatch(compact, /file:\/\/|\.system_generated|Here is a preview/);
+		assert.ok(card(result, true).includes(ref));
+		assert.ok(result.text.includes(ref));
+		assert.ok(card(result, false, 20).split("\n").every(line => line.length <= 20));
+	}
+	assert.doesNotMatch(card(command(0, "https://example.org/output.txt"), false), /full output available|expand for path/i);
 });
 
 test("agy-native-compacted entry renderer displays checkpoint stats, summary preview, and width-safe lines", async () => {

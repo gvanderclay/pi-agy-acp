@@ -421,7 +421,9 @@ test("tracks scheduled timers and ACP background terminals with runtime updates"
 function setupProvider(t: TestContext, createTransport: () => AcpTransport, idleReleaseMs?: number) {
 	const { host, widget, lastWidget, lastStatus } = setup();
 	widget.attach(host);
+	let working: string | undefined;
 	const handle = createAgyNativeProvider({
+		onWorkingStatus: (label) => { working = label; },
 		cacheDir: "/tmp/pi-agy-activity-test",
 		geminiDir: "/tmp/pi-agy-activity-test/gemini",
 		parkBatchMs: 0,
@@ -449,7 +451,7 @@ function setupProvider(t: TestContext, createTransport: () => AcpTransport, idle
 			onProviderStreamEvent: () => {},
 		}).result();
 	};
-	return { handle, widget, lastWidget, lastStatus, send };
+	return { handle, widget, lastWidget, lastStatus, lastWorking: () => working, send };
 }
 
 const runningSubagent = {
@@ -459,6 +461,41 @@ const runningSubagent = {
 	title: "Explore",
 	status: "in_progress",
 };
+
+test("the spinner reports observed retries and silence, then yields to native subagent activity", async (t) => {
+	enableClock(t);
+	const dir = mkdtempSync(join(tmpdir(), "pi-agy-activity-retry-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const logFile = join(dir, "agy.log");
+	const transport = new ActivityTransport();
+	const { lastWorking, lastWidget, send } = setupProvider(t, () => Object.assign(transport, { logFile: () => logFile }));
+	const started = deferred<string>();
+	const finish = deferred<void>();
+	transport.promptImpl = async ({ sessionId }) => {
+		started.resolve(sessionId);
+		await finish.promise;
+		return { stopReason: "end_turn", usage: undefined };
+	};
+	const turn = send(new AbortController().signal);
+	const sessionId = await started.promise;
+	writeFileSync(logFile, "I1222 10:00:00.000000 123 run.go:308] Run: attempt 3 failed (503 private detail), retrying in 4s\n");
+	t.mock.timers.tick(2_000);
+	assert.equal(lastWorking(), "Antigravity: retrying (attempt 3)…");
+	t.mock.timers.tick(13_000);
+	assert.equal(lastWorking(), "Antigravity: retrying (attempt 3, 15s)…");
+	transport.emit(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "hello" } });
+	assert.equal(lastWorking(), undefined);
+	t.mock.timers.tick(15_000);
+	assert.equal(lastWorking(), "Antigravity: waiting for response (15s)…");
+	transport.emit(sessionId, { sessionUpdate: "subagent_update", sessionId: "child", state: "running", title: "Explore" });
+	assert.equal(lastWorking(), undefined);
+	t.mock.timers.tick(15_000);
+	assert.equal(lastWorking(), undefined);
+	assert.deepEqual(lastWidget(), ["Agy activity (1)", "  subagent: Explore · running · 15s"]);
+	finish.resolve();
+	assert.equal((await turn).stopReason, "stop");
+	assert.equal(lastWorking(), undefined);
+});
 
 test("provider forwards active and post-turn updates through an additive observer without replacing the turn listener", async (t) => {
 	const transport = new ActivityTransport();

@@ -20,6 +20,8 @@ export interface ResolvedSideModel {
 export interface SideRequestOptions {
 	/** Configured `"<provider>/<modelId>"` from `agy-native.json` (`sideRequestModel`). */
 	sideRequestModel?: string;
+	/** Whether the adapter has bound its Pi session and can use its registry. */
+	isSessionInitialized?: () => boolean;
 	/** Resolves `"<provider>/<modelId>"` against Pi's model registry. */
 	resolveModel?: (provider: string, modelId: string) => ResolvedSideModel | undefined;
 	/** Executes the delegated request through Pi's own model/provider stack (preserving that provider's auth/OAuth/API key). */
@@ -32,6 +34,7 @@ export interface SideRequestOptions {
 
 const REFUSAL_MESSAGE =
 	'Antigravity does not serve stateless side requests (summaries, titles, handoffs). Configure "sideRequestModel": "<provider>/<modelId>" in ~/.pi/agent/agy-native.json to delegate them to a non-Antigravity model.';
+const SESSION_NOT_INITIALIZED = "The Antigravity adapter's Pi session is not initialized; retry after session startup.";
 const REENTRY_MESSAGE = "Delegated side request re-entry detected: refusing a recursive side request.";
 const ABORTED = Symbol("side-request-aborted");
 
@@ -40,6 +43,49 @@ const delegationScope = new AsyncLocalStorage<true>();
 
 export function isSideRequestReentry(context: TranscriptContext): boolean {
 	return inFlightContexts.has(context) || delegationScope.getStore() === true;
+}
+
+export function resolveSideRequestModel(
+	sideRequestModel: string,
+	resolveModel: NonNullable<SideRequestOptions["resolveModel"]>,
+): { model: Model<Api> } | { reason: "agy" | "invalid" | "lookup-failed" | "unknown" | "virtual"; message: string } {
+	const slash = sideRequestModel.indexOf("/");
+	const provider = slash < 0 ? "" : sideRequestModel.slice(0, slash).trim();
+	const modelId = sideRequestModel.slice(slash + 1).trim();
+	if (!provider || !modelId) {
+		return { reason: "invalid", message: 'Invalid sideRequestModel: expected "<provider>/<modelId>".' };
+	}
+	if (provider.toLowerCase() === AGY_PROVIDER_ID) {
+		return {
+			reason: "agy",
+			message: `sideRequestModel targets Antigravity (${AGY_PROVIDER_ID}); configure a direct non-Antigravity model.`,
+		};
+	}
+
+	let resolved: ResolvedSideModel | undefined;
+	try {
+		resolved = resolveModel(provider, modelId);
+	} catch {
+		return { reason: "lookup-failed", message: `Failed to resolve sideRequestModel "${sideRequestModel}" in Pi's model registry.` };
+	}
+	if (!resolved) {
+		return { reason: "unknown", message: `sideRequestModel "${sideRequestModel}" is not configured in Pi's model registry.` };
+	}
+	const { model } = resolved;
+	// Pi 1.10 dist/core/virtual-models.js identifies virtual models by API tag.
+	if (resolved.isVirtual === true || model.api === "pi-virtual") {
+		return {
+			reason: "virtual",
+			message: `sideRequestModel "${sideRequestModel}" resolves to a virtual model that could route back into Antigravity. Configure a direct non-Antigravity model.`,
+		};
+	}
+	if (model.provider.toLowerCase() === AGY_PROVIDER_ID || String(model.api).toLowerCase() === AGY_API) {
+		return {
+			reason: "agy",
+			message: `sideRequestModel "${sideRequestModel}" resolves to Antigravity (${AGY_PROVIDER_ID}); configure a direct non-Antigravity model.`,
+		};
+	}
+	return { model };
 }
 
 type StreamFailer = (reason: "error" | "aborted", text: string, partial?: AssistantMessage) => void;
@@ -153,6 +199,10 @@ export async function runSideRequest(
 		return;
 	}
 
+	if (sideRequestOptions?.isSessionInitialized?.() === false) {
+		fail("error", SESSION_NOT_INITIALIZED);
+		return;
+	}
 	const sideRequestModel = sideRequestOptions?.sideRequestModel?.trim();
 	const resolveModel = sideRequestOptions?.resolveModel;
 	const streamDelegated = sideRequestOptions?.streamDelegated;
@@ -161,50 +211,12 @@ export async function runSideRequest(
 		return;
 	}
 
-	const slash = sideRequestModel.indexOf("/");
-	if (slash <= 0 || slash === sideRequestModel.length - 1) {
-		fail("error", `Invalid sideRequestModel "${sideRequestModel}": expected "<provider>/<modelId>".`);
-		return;
-	}
-	const provider = sideRequestModel.slice(0, slash).trim();
-	const modelId = sideRequestModel.slice(slash + 1).trim();
-	if (!provider || !modelId) {
-		fail("error", `Invalid sideRequestModel "${sideRequestModel}": expected "<provider>/<modelId>".`);
-		return;
-	}
-	if (provider.toLowerCase() === AGY_PROVIDER_ID) {
-		fail(
-			"error",
-			`sideRequestModel "${sideRequestModel}" targets Antigravity (${AGY_PROVIDER_ID}); side requests must delegate to a non-Antigravity model.`,
-		);
-		return;
-	}
-
-	let resolved: ResolvedSideModel | undefined;
-	try {
-		resolved = resolveModel(provider, modelId);
-	} catch (error) {
-		fail("error", `Failed to resolve sideRequestModel "${sideRequestModel}": ${errorMessage(error)}`);
-		return;
-	}
-	if (!resolved) {
-		fail("error", `sideRequestModel "${sideRequestModel}" is not configured in Pi's model registry.`);
+	const resolved = resolveSideRequestModel(sideRequestModel, resolveModel);
+	if ("reason" in resolved) {
+		fail("error", resolved.message);
 		return;
 	}
 	const targetModel = resolved.model;
-	if (
-		resolved.isVirtual === true ||
-		targetModel.provider.toLowerCase() === AGY_PROVIDER_ID ||
-		String(targetModel.api).toLowerCase() === AGY_API
-	) {
-		fail(
-			"error",
-			resolved.isVirtual === true
-				? `sideRequestModel "${sideRequestModel}" resolves to a virtual model that could route back into Antigravity. Configure a direct non-Antigravity model.`
-				: `sideRequestModel "${sideRequestModel}" resolves to Antigravity (${AGY_PROVIDER_ID}); side requests must delegate to a non-Antigravity model.`,
-		);
-		return;
-	}
 
 	if (signal?.aborted) {
 		fail("aborted", "Request was aborted");

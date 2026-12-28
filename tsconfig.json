@@ -20,5 +20,5 @@
 		"skipLibCheck": true
 	},
 	"include": ["**/*.ts"],
-	"exclude": ["node_modules", "roam"]
+	"exclude": ["node_modules"]
 }

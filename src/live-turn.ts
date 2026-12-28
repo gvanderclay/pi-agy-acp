@@ -6,7 +6,7 @@ import type { TurnBridge } from "./bridge-turn.ts";
 import { buildCrossProviderHandoff } from "./handoff.ts";
 import { AGY_PROVIDER_ID } from "./models.ts";
 import { userMessagesToPromptBlocks } from "./prompt.ts";
-import type { SessionAcquisition, SessionManager, SessionView } from "./session-manager.ts";
+import type { SessionManager, SessionView } from "./session-manager.ts";
 import { errorMessage, type MessageWriter } from "./stream-writer.ts";
 import { latestAgyTurnMark, validateTurnContinuity } from "./tos-policy.ts";
 
@@ -34,9 +34,6 @@ export async function runLiveTurn(
 		getSessionView?: () => SessionView | undefined;
 		forwardSlashCommands?: boolean;
 		log?: (message: string) => void;
-		requireNativeContinuity?: boolean;
-		requireParkedTurn?: boolean;
-		beforePrompt?: (session: SessionAcquisition) => Promise<void>;
 	},
 ): Promise<void> {
 	const { writer, context, model, streamOptions } = turn;
@@ -66,15 +63,7 @@ export async function runLiveTurn(
 			writer.fail("error", continuity.reason);
 			return;
 		}
-		if (options.requireNativeContinuity && continuity.handoff) {
-			writer.fail("error", "Start a new conversation to use Antigravity after another provider.");
-			return;
-		}
 		if (await bridge.resumeParkedTurn(turn)) return;
-		if (options.requireParkedTurn) {
-			writer.fail("error", "This Antigravity tool call is no longer active. Start a new conversation.");
-			return;
-		}
 		let userBlocks = userMessagesToPromptBlocks(continuity.unseenUsers, options);
 		if (userBlocks.length === 0) {
 			// Pi auto-retries mid-turn errors (e.g. watchdog stall, 503/429) by omitting the failed
@@ -105,7 +94,6 @@ export async function runLiveTurn(
 		const promptBlocks: AcpPromptBlock[] = [...contextPrefixBlocks, ...userBlocks];
 
 		session = await sessions.acquireSession(bridge.ensureMcpServers, context.messages, model, streamOptions, view ?? null);
-		if (options.beforePrompt) await options.beforePrompt(session);
 		const rewritten = (await streamOptions?.onPayload?.({ sessionId: session.sessionId, prompt: promptBlocks }, model)) as
 			| { prompt?: AcpPromptBlock[] }
 			| undefined;

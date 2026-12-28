@@ -52,8 +52,8 @@ resolved `agy` binary and profile directory; Pi never runs login for you.
 
 | Command | Behavior |
 | --- | --- |
-| `/agy status` | Shows resolved `agy` binary & version, account tier (`_meta.antigravity.tier`), permissions mode (`pi` vs `agy`), active/configured ACP execution mode, current ACP session ID, sandbox setting, additional dirs, projected MCP tools, `sideRequestModel`, and `useG1Credits` notice. |
-| `/agy doctor` | Zero-token health check (never sends a model prompt). Checks binary resolution, `agy --version`, ACP `initialize` capabilities (`resume`, `fork`, `list`, `load`, `systemPrompt.append`, auth methods), temporary `session/new` auth probe for `~/.pi/agent/agy-native` (skipped during an active turn), `pi-gate` hook & `node` binary status (skipped in `agy` permission mode), MCP `tools/list` self-test when `mcpTools` is configured, `useG1Credits`, workspace `.agents/` config warning, ToS config invariants, and debug log path. |
+| `/agy status` | Shows the current ACP session, Antigravity's reported context usage and Pi's separate local transcript estimate. Also lists the `agy` binary and version, account tier, permission and execution modes, sandbox, additional directories, projected MCP tools, `sideRequestModel` and `useG1Credits` notice. |
+| `/agy doctor` | Checks Pi session and permission readiness. For an optional side model, reports whether Pi knows the model and has authentication configured, without testing its credentials. Also checks the binary, `agy --version`, ACP capabilities, temporary `session/new` auth probe, `pi-gate` hook and Node, configured MCP tools, `useG1Credits`, workspace `.agents/`, ToS configuration and debug log path. Skips the ACP auth probe and MCP self-test during active turns. Never sends a model prompt. |
 | `/agy usage` | Queries live session context/tokens and refreshed 5-hour/weekly quota for Pi's isolated ACP profile via ACP `/usage` (zero model tokens when advertised in `available_commands_update`). Falls back to `agy usage --json` (which reports the **default CLI account**) while a turn is active or on older `agy` versions. Emits `agy-native:usage` on Pi's event bus. |
 | `/agy mode [default\|accept-edits\|auto\|plan] [--save]` | Displays or switches Antigravity's native ACP execution mode for the current session (only while idle). Pass `--save` to also persist `agyMode` in `~/.pi/agent/agy-native.json`. Mode is re-applied after `session/resume`, `session/fork`, and `session/load`. |
 | `/agy sessions` | Lists Antigravity sessions for the current `cwd` via ACP `session/list`. In interactive mode on an idle, fresh empty Pi branch (`/new`), lets you pick a session to attach via ACP `session/load` (replaying streamed history into the Pi session when emitted) so your next prompt continues it. |
@@ -270,6 +270,10 @@ the provider starts an ephemeral loopback Streamable HTTP MCP server named
 
 ## Side Requests & `sideRequestModel` Disclosure
 
+A delegate's first task is a conversation, even if it arrives during Pi startup.
+If Pi identifies an agent-loop request but the adapter cannot match it to a live
+turn, the request fails rather than sending the conversation to a side model.
+
 Stateless Pi side requests (titles, summaries, handoffs, etc.) **never** run on
 Antigravity:
 
@@ -288,11 +292,17 @@ Antigravity:
 - **Tool renderers & streaming:** `agy_command`, `agy_edit`, `agy_write`,
   `agy_search_web`, `agy_invoke_subagent`, `agy_send_message`, `agy_manage_task`,
   and `agy_tool` stream partial output via `onUpdate`, display elapsed
-  durations, use tail-truncation for successful `agy_command` previews, render
-  collapsed `agy_edit` diffs and syntax-highlighted `agy_write` previews, and
+  durations, show the tail of successful commands and the first diagnostics of
+  unsuccessful ones, render collapsed `agy_edit` diffs and syntax-highlighted
+  `agy_write` previews, and
   register defensive `ToolInputFormatter`s with `@gotgenes/pi-permission-system`
   when installed. Native Agy `ask_question` (`interaction_*`) requests route to
   interactive Pi dialogs even in `permissions: "pi"` mode.
+- **Command results:** a nonzero shell exit marks the Pi result as unsuccessful
+  and shows the exit code separately from ACP failures and permission denials.
+  If Antigravity truncates output, expand the result to see its full-output file
+  reference. Pi does not open the file automatically. Native actions without
+  output get a short description when the action is known.
 - **Interactive forms (ACP elicitation):** supports ACP form elicitation
   (`mode: "form"` or omitted) for flat object schemas with `string` (including
   `enum`, `enumNames`, `oneOf`/`anyOf` titled options, `minLength`, `maxLength`),
@@ -305,9 +315,9 @@ Antigravity:
     fail closed with `{ action: "cancel" }`.
 - **Read-only activity, plan & autonomous cards:** displays running native Agy
   subagents and background tasks (`agy-activity`), ACP `plan` (`update_steps`)
-  checklists (`agy-plan`), active tool working status, and pure-ACP out-of-turn
-  `"Antigravity · on its own"` cards — all observed solely from official ACP
-  `session/update` notifications (and `PostToolUse` hooks for subagent output).
+  checklists (`agy-plan`), and out-of-turn `"Antigravity · on its own"` cards.
+  The working indicator distinguishes running tools, permission prompts,
+  interactive questions, extension tools and waits for a response.
   Also emits `agy-native:context` (`{ used, size, sessionId }`) and
   `agy-native:usage` events on `pi.events` for statusline and usage extensions.
 
@@ -327,19 +337,6 @@ Google.
 | Extension boundaries | Uses only official ACP JSON-RPC, official `PreToolUse` hooks (`config/hooks.json`), and an opt-in token-authenticated loopback HTTP MCP server (`host`). Activity UI reads ACP updates only (no private state-file polling). |
 | Security & headless defaults | Loopback `Host`/`Origin` validation, `timingSafeEqual` token auth, and 4 MiB body limits on both HTTP servers. Config is global-only (`~/.pi/agent/agy-native.json`). Headless permissions and elicitation fail closed unless explicitly authorized. |
 
-## Pi Roam Plugin
-
-This repository also ships a native Pi Roam provider plugin (`gvanderclay.agy`)
-under `roam/` (declared via `chord.plugins` in `package.json`). It shares the
-ACP protocol, continuity, and hook-gating primitives from `src/` while keeping
-its own isolated per-session profile (`~/.config/pi/agy-roam/<session>`),
-private-session trust checks, fail-closed managed hook, and explicit owner read
-approvals.
-
-See [roam/README.md](roam/README.md) for Roam installation, manual sign-in,
-verification, and rollback instructions (disabling the Roam plugin does not
-affect the Pi CLI extension).
-
 ## Development & Testing
 
 Offline verification (zero tokens, no live Antigravity or LLM calls by default):
@@ -348,12 +345,6 @@ Offline verification (zero tokens, no live Antigravity or LLM calls by default):
 pnpm typecheck              # TypeScript check
 PI_AGY_ACP_LIVE=0 pnpm check  # typecheck + unit/policy tests (explicitly offline)
 ./test/packaged-cli.sh      # pack tarball and run extension tests without checkout node_modules
-```
-
-For the Pi Roam plugin:
-
-```bash
-cd roam && npm run typecheck && npm test && npm run test:page && pi-roam plugin check ..
 ```
 
 > **Note:** `pnpm test` runs `test/*.test.ts` and inherits `PI_AGY_ACP_LIVE`

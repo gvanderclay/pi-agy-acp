@@ -52,7 +52,7 @@ function firstStringArg(args: Record<string, unknown>, ...keys: string[]): strin
 	return undefined;
 }
 
-function summarizeToolCall(call: ToolCall, failed: boolean): string {
+function summarizeToolCall(call: ToolCall, failed: boolean, exitCode?: number): string {
 	const args = isRecord(call.arguments) ? call.arguments : {};
 	const name = call.name;
 	let label = name;
@@ -110,7 +110,10 @@ function summarizeToolCall(call: ToolCall, failed: boolean): string {
 		}
 	}
 
-	const suffix = failed ? " (failed)" : "";
+	const markers: string[] = [];
+	if (failed) markers.push("failed");
+	if (exitCode !== undefined && exitCode !== 0) markers.push(`exit ${exitCode}`);
+	const suffix = markers.length > 0 ? ` (${markers.join(", ")})` : "";
 	const prefix = `[${label}]`;
 	if (!detail) return `${prefix}${suffix}`;
 	const detailBudget = Math.max(16, MAX_TOOL_SUMMARY_CHARS - prefix.length - 1 - suffix.length);
@@ -146,8 +149,15 @@ function collectSourceModels(messages: readonly Message[]): string[] {
 
 function curateHandoffEntries(messages: readonly Message[]): string[] {
 	const failedToolCalls = new Set<string>();
+	const toolExitCodes = new Map<string, number>();
 	for (const message of messages) {
-		if (message.role === "toolResult" && message.isError) failedToolCalls.add(message.toolCallId);
+		if (message.role !== "toolResult") continue;
+		if (message.isError) failedToolCalls.add(message.toolCallId);
+		if (!isRecord(message.details)) continue;
+		const code = message.details.exitCode ?? message.details.exit_code;
+		if (typeof code === "number" && Number.isInteger(code) && code !== 0) {
+			toolExitCodes.set(message.toolCallId, code);
+		}
 	}
 
 	const entries: string[] = [];
@@ -163,7 +173,9 @@ function curateHandoffEntries(messages: readonly Message[]): string[] {
 		const toolLines: string[] = [];
 		for (const part of assistant.content) {
 			if (part.type === "text" && part.text.trim()) textParts.push(part.text.trim());
-			else if (part.type === "toolCall") toolLines.push(summarizeToolCall(part, failedToolCalls.has(part.id)));
+			else if (part.type === "toolCall") {
+				toolLines.push(summarizeToolCall(part, failedToolCalls.has(part.id), toolExitCodes.get(part.id)));
+			}
 		}
 		if (textParts.length > 0) entries.push(`[Assistant] ${textParts.join("\n")}`);
 		entries.push(...toolLines);

@@ -13,7 +13,7 @@ archive=$(npm pack --ignore-scripts --silent --pack-destination "$scratch")
 tar -xzf "$scratch/$archive" -C "$scratch"
 cp -R test "$scratch/package/test"
 cd "$scratch/package"
-for file in src/index.ts src/live-turn.ts roam/server.ts roam/worker.ts roam/web.tsx roam/plugin.json; do
+for file in src/index.ts src/live-turn.ts; do
   test -f "$file" || { echo "Missing package file: $file" >&2; exit 1; }
 done
 PI_AGY_ACP_LIVE=0 PI_AGY_TEST_CLI="$cli" node --test --test-timeout=30000 test/extension.test.ts

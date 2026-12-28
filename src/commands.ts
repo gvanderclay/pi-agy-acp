@@ -31,6 +31,7 @@ import {
 	type CompactSessionResult,
 	type LoadedSessionReplay,
 } from "./session-manager.ts";
+import { resolveSideRequestModel } from "./side-requests.ts";
 
 export const AGY_COMMAND_MODES: readonly AgyMode[] = ["default", "accept-edits", "auto", "plan"];
 
@@ -78,6 +79,13 @@ export interface AgyCompactedEvent {
 	durationMs: number;
 }
 
+export interface AgyCachedContextUsage {
+	sessionId: string;
+	used?: number;
+	size?: number;
+	compactedAwaitingUsage?: boolean;
+}
+
 export interface AgyCommandDeps {
 	configPath: string;
 	config: AgyNativeConfig;
@@ -89,10 +97,15 @@ export interface AgyCommandDeps {
 	exec: (command: string, args: string[], options?: ExecOptions) => Promise<ExecResult>;
 	handle: AgyCommandHandle;
 	getProjectedMcpTools: () => string[];
+	getPiSessionState?: (ctx: ExtensionCommandContext) => {
+		modelRegistry: Pick<ExtensionCommandContext["modelRegistry"], "find" | "hasConfiguredAuth">;
+		permission: "ui" | "handler" | "unavailable";
+	} | undefined;
 	appendEntry: (customType: string, data?: unknown) => void;
 	onUsageReport?: (event: AgyUsageEvent) => void;
 	onCompacted?: (event: AgyCompactedEvent) => void;
 	getLastContextUsed?: () => number | undefined;
+	getCachedContextUsage?: () => AgyCachedContextUsage | undefined;
 	/** True when `registerAgyEntryRenderers` registered a TUI renderer for compaction cards. */
 	rendersCompactionCard?: boolean;
 	onCommandContext?: (ctx: ExtensionCommandContext) => void;
@@ -365,6 +378,33 @@ function canMutate(ctx: ExtensionCommandContext, deps: AgyCommandDeps): boolean 
 	return ctx.isIdle() && !ctx.hasPendingMessages() && !ctx.signal && !deps.handle.isTurnActive();
 }
 
+function formatAntigravityContextLine(
+	acpSessionId: string | undefined,
+	cached: AgyCachedContextUsage | undefined,
+): string {
+	if (!acpSessionId || !cached || cached.sessionId !== acpSessionId) return "Antigravity: unknown";
+	if (
+		cached.used !== undefined &&
+		cached.size !== undefined &&
+		Number.isFinite(cached.used) &&
+		cached.used >= 0 &&
+		Number.isFinite(cached.size) &&
+		cached.size > 0
+	) {
+		const pct = Math.round((cached.used / cached.size) * 100);
+		return `Antigravity: ${formatCompactTokens(cached.used)} / ${formatCompactTokens(cached.size)} (${pct}%)`;
+	}
+	if (cached.compactedAwaitingUsage) return "Antigravity: compacted · awaiting next update";
+	return "Antigravity: unknown";
+}
+
+function formatPiTranscriptLine(ctx: ExtensionCommandContext): string {
+	const usage = typeof ctx.getContextUsage === "function" ? ctx.getContextUsage() : undefined;
+	const tokens = usage?.tokens;
+	const value = typeof tokens === "number" && Number.isFinite(tokens) ? formatCompactTokens(tokens) : "unknown";
+	return `Pi transcript: ${value} (local estimate)`;
+}
+
 async function runStatus(ctx: ExtensionCommandContext, deps: AgyCommandDeps): Promise<void> {
 	const binary = deps.resolveBinary();
 	const version = await readVersion(deps, binary);
@@ -378,6 +418,8 @@ async function runStatus(ctx: ExtensionCommandContext, deps: AgyCommandDeps): Pr
 		`Permissions: ${deps.config.permissions === "agy" ? "agy (Agy's native permission engine)" : "pi (Agy tool calls routed through Pi's pi-gate)"}`,
 		`ACP mode: ${status.mode ?? "default (not configured)"}${status.configuredMode ? ` (default: ${status.configuredMode})` : ""}`,
 		`ACP session: ${status.sessionId ?? "none"}`,
+		formatAntigravityContextLine(status.sessionId, deps.getCachedContextUsage?.()),
+		formatPiTranscriptLine(ctx),
 		`Sandbox: ${deps.config.sandbox ? "on" : "off"}`,
 		...(deps.config.additionalDirs.length > 0 ? [`Additional dirs (--add-dir): ${deps.config.additionalDirs.join(", ")}`] : []),
 		`Projected MCP tools: ${projected.length > 0 ? projected.join(", ") : "none"}`,
@@ -454,7 +496,55 @@ async function runDoctor(ctx: ExtensionCommandContext, deps: AgyCommandDeps): Pr
 
 	const projected = deps.getProjectedMcpTools();
 	const reserved = projected.filter(isReservedPiTool);
-	const sideOnAgy = deps.config.sideRequestModel?.toLowerCase().startsWith("agy-native/") ?? false;
+	const session = deps.getPiSessionState?.(ctx);
+	if (deps.getPiSessionState) {
+		add(session ? "ok" : "fail", session
+			? "Pi session: Antigravity adapter initialized for this session"
+			: "Pi session: Antigravity adapter not initialized for this session");
+		if (deps.config.permissions === "agy") {
+			add("ok", "Permissions: agy (native engine; no Pi handler needed)");
+		} else if (!session) {
+			add("skip", "Permissions: Pi readiness unavailable before session initialization");
+		} else if (session.permission === "ui") {
+			add("ok", "Permissions: Pi UI available for approvals");
+		} else if (session.permission === "handler") {
+			add("ok", "Permissions: headless Pi handler ready for this session");
+		} else {
+			add("warn", "Permissions: headless Pi handler not ready for this session; native Agy tool calls requiring Pi approval will be denied");
+		}
+	}
+
+	const sideRequestModel = deps.config.sideRequestModel?.trim();
+	// The config loader drops rejected values; its warnings distinguish them from an unset option.
+	const ignoredSideModel = sideRequestModel ? undefined : deps.configWarnings?.find((warning) => warning.startsWith("Ignoring sideRequestModel"));
+	let sideOnAgy = ignoredSideModel?.endsWith("side requests cannot use agy-native.") === true ||
+		sideRequestModel?.toLowerCase().startsWith("agy-native/") === true;
+	if (ignoredSideModel) {
+		add("fail", sideOnAgy
+			? "sideRequestModel: agy-native is prohibited; configure a direct non-Antigravity model"
+			: 'sideRequestModel: invalid configuration; expected "<provider>/<modelId>"');
+	} else if (!sideRequestModel) {
+		add("info", "sideRequestModel: not configured (optional; stateless side requests are refused)");
+	} else if (!session) {
+		add("skip", "sideRequestModel: model registry unavailable before Pi session initialization");
+	} else {
+		const registry = session.modelRegistry;
+		const resolved = resolveSideRequestModel(sideRequestModel, (provider, id) => {
+			const model = registry.find(provider, id);
+			return model && { model };
+		});
+		if ("reason" in resolved) {
+			sideOnAgy ||= resolved.reason === "agy";
+			add("fail", resolved.message);
+		} else {
+			try {
+				const configured = registry.hasConfiguredAuth(resolved.model);
+				add(configured ? "ok" : "warn", `sideRequestModel "${sideRequestModel}": ${configured ? "provider auth configured" : "provider auth unavailable"} (Pi registry snapshot; credentials not tested)`);
+			} catch {
+				add("warn", `sideRequestModel "${sideRequestModel}": could not check provider auth in the Pi registry snapshot`);
+			}
+		}
+	}
 	if (reserved.length > 0 || sideOnAgy) {
 		add("fail", `ToS policy configuration: ${reserved.length > 0 ? `reserved Pi tools projected (${reserved.join(", ")})` : "sideRequestModel points at agy-native"}`);
 	} else {
@@ -1077,8 +1167,8 @@ function runLogin(ctx: ExtensionCommandContext, deps: AgyCommandDeps): void {
 }
 
 const AGY_SUBCOMMANDS = [
-	{ name: "status", description: "Show binary, tier, permissions, mode, session, sandbox, MCP tools, sideRequestModel" },
-	{ name: "doctor", description: "Zero-token health check (binary, ACP initialize, auth, hook, MCP, credits, config)" },
+	{ name: "status", description: "Show session, context usage, Pi transcript estimate and configuration" },
+	{ name: "doctor", description: "Check ACP, Pi session, permissions, MCP and side model without a model prompt" },
 	{ name: "usage", description: "Show session usage and quota for Pi's ACP profile" },
 	{ name: "mode", description: `Switch Agy mode [${AGY_COMMAND_MODES.join("|")}] [--save]` },
 	{ name: "sessions", description: "List and load Agy sessions for this cwd (with visual replay)" },
@@ -1095,8 +1185,8 @@ const AGY_SUBCOMMANDS = [
 
 const COMMAND_HELP = [
 	"Usage: /agy <command>",
-	"  status                         Show binary, tier, permissions, mode, session, sandbox, MCP tools, sideRequestModel",
-	"  doctor                         Zero-token health check (binary, ACP initialize, auth, hook, MCP, credits, ToS config)",
+	"  status                         Show session, context usage, Pi transcript estimate and configuration",
+	"  doctor                         Check ACP, Pi session, permissions, MCP and side model without a model prompt",
 	"  usage                          Show session usage and quota for Pi's ACP profile (falls back to default CLI account)",
 	`  mode [${AGY_COMMAND_MODES.join("|")}] [--save]  Switch Agy mode for this session (or --save as default)`,
 	"  sessions                       List Agy sessions for this cwd; load one interactively into an empty Pi branch",

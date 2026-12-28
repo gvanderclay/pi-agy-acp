@@ -90,6 +90,22 @@ test("buildCrossProviderHandoff strips thinking and raw tool outputs, keeping co
 	assert.ok(shellLine.endsWith("... (failed)"), shellLine);
 });
 
+test("handoff preserves shell exit codes including older non-error results without forwarding output", () => {
+	const summary = buildCrossProviderHandoff({ kind: "initial", messages: [
+		user("Check the build"),
+		assistant([
+			{ type: "toolCall", id: "rg", name: "agy_command", arguments: { command: "rg missing" } },
+			{ type: "toolCall", id: "build", name: "agy_command", arguments: { command: "pnpm build" } },
+		]),
+		{ ...toolResult("rg", "agy_command", "raw output"), details: { exitCode: 1 } },
+		{ ...toolResult("build", "agy_command", "raw output", true), details: { exitCode: 7 } },
+	] });
+	assert.ok(summary);
+	assert.match(summary, /rg missing .*exit 1/);
+	assert.match(summary, /pnpm build .*exit 7/);
+	assert.doesNotMatch(summary, /raw output|denied/);
+});
+
 test("buildCrossProviderHandoff enforces tail item limit (80) and char budget with omission markers", () => {
 	const many: Message[] = [];
 	for (let i = 1; i <= HANDOFF_TAIL_LIMIT + 10; i++) {

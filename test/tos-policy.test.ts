@@ -30,7 +30,7 @@ test("runtime sources don't inject history, exclude defaults, access OAuth files
 		if (!entry.isDirectory()) return /\.tsx?$/.test(file) ? [file] : [];
 		return ["node_modules", "test"].includes(entry.name) ? [] : files(file);
 	});
-	for (const file of [...files("src"), ...files("roam")]) {
+	for (const file of files("src")) {
 		const source = readFileSync(join(src, file), "utf8");
 		assert.doesNotMatch(source, /conversation_(history|context)|excludeDefaultComponents|SSH_CONNECTION|\bsqlite3?\b/i, file);
 		assert.doesNotMatch(source, /oauth[_-]?(creds?|credentials?|tokens?)|(?:access[_-]?|refresh[_-]?)?tokens?\.json|credentials\.json/i, file);

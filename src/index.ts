@@ -15,12 +15,13 @@ import {
 	type ProviderConfig,
 	type ProviderModelConfig,
 	type SessionEntry,
+	type SessionStartEvent,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { resolveAgyBinary } from "./acp-client.ts";
 import { isRecord, type AcpPermissionRequest } from "./acp-wire.ts";
 import { ActivityWidget } from "./activity-widget.ts";
-import { registerAgyCommands } from "./commands.ts";
+import { registerAgyCommands, type AgyCachedContextUsage } from "./commands.ts";
 import { loadAgyNativeConfig, selectMcpTools } from "./config.ts";
 import { elicit } from "./elicitation.ts";
 import {
@@ -241,6 +242,8 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 	let session: ExtensionContext | undefined;
 	// The permission extension may announce during its session_start before ours runs.
 	const readySessions = new Set<string>();
+	const piPermissionReadiness = (ctx: ExtensionContext) =>
+		ctx.hasUI ? "ui" : readySessions.has(ctx.sessionManager.getSessionId()) ? "handler" : "unavailable";
 	const formatterDisposers: Array<() => void> = [];
 	let formattersSessionId: string | undefined;
 
@@ -332,6 +335,17 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 
 	const onAgy = (ctx: ExtensionContext): boolean => ctx.model?.provider === AGY_PROVIDER_ID;
 	let lastAgyContextUsed: number | undefined;
+	let cachedAgyContext: AgyCachedContextUsage | undefined;
+	const resetAgyContext = (): void => {
+		lastAgyContextUsed = undefined;
+		cachedAgyContext = undefined;
+	};
+	const isValidContextUsage = (usage: { used: number; size: number } | undefined): usage is { used: number; size: number } =>
+		usage !== undefined &&
+		Number.isFinite(usage.used) &&
+		usage.used >= 0 &&
+		Number.isFinite(usage.size) &&
+		usage.size > 0;
 
 	const handle = createAgyNativeProvider({
 		cacheDir,
@@ -356,7 +370,10 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 			}
 		},
 		onContextUsage: (usage) => {
-			lastAgyContextUsed = usage.used;
+			if (isValidContextUsage(usage)) {
+				lastAgyContextUsed = usage.used;
+				cachedAgyContext = { sessionId: usage.sessionId, used: usage.used, size: usage.size };
+			}
 			pi.events.emit("agy-native:context", usage);
 		},
 		onAutonomousUpdate: (sessionId, update) => {
@@ -380,16 +397,16 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 		captureSubagentToolOutput: config.captureSubagentToolOutput,
 		forwardSlashCommands: config.forwardSlashCommands,
 		sideRequestModel: config.sideRequestModel,
+		isSessionInitialized: () => session !== undefined,
 		resolveModel: (provider, id) => {
 			const model = session?.modelRegistry.find(provider, id);
-			// Pi 1.10 dist/core/virtual-models.js uses this API tag; isVirtualModel isn't exported.
-			return model && { model, isVirtual: model.api === "pi-virtual" };
+			return model && { model };
 		},
 		streamDelegated: (model, context, options) => {
 			if (!session) throw new Error("No active Pi session for side request.");
 			return session.modelRegistry.streamSimple(model, context, options);
 		},
-		canRequestPiApproval: () => !!session && (session.hasUI || readySessions.has(session.sessionManager.getSessionId())),
+		canRequestPiApproval: () => !!session && piPermissionReadiness(session) !== "unavailable",
 		mcpPreDetachMs: config.mcpPreDetachMs,
 		mcpProgressIntervalMs: config.mcpProgressIntervalMs,
 		watchdogIdleMs: config.watchdogIdleMs,
@@ -504,13 +521,21 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 		exec: (command, args, options) => pi.exec(command, args, options),
 		handle,
 		getProjectedMcpTools: () => selectMcpTools(getAvailableTools(), config.mcpTools).map((tool) => tool.name),
+		getPiSessionState: (ctx) => {
+			if (!session || session.sessionManager.getSessionId() !== ctx.sessionManager.getSessionId()) return undefined;
+			return { modelRegistry: session.modelRegistry, permission: piPermissionReadiness(session) };
+		},
 		appendEntry: (customType, data) => pi.appendEntry(customType, data),
 		onUsageReport: (event) => pi.events.emit("agy-native:usage", event),
 		onCompacted: (event) => {
 			lastAgyContextUsed = event.contextUsage?.used;
+			cachedAgyContext = isValidContextUsage(event.contextUsage)
+				? { sessionId: event.sessionId, used: event.contextUsage.used, size: event.contextUsage.size }
+				: { sessionId: event.sessionId, compactedAwaitingUsage: true };
 			pi.events.emit("agy-native:compacted", event);
 		},
 		getLastContextUsed: () => lastAgyContextUsed,
+		getCachedContextUsage: () => cachedAgyContext,
 		rendersCompactionCard: typeof pi.registerEntryRenderer === "function",
 		onCommandContext: (ctx) => {
 			const getter = (ctx as { getSystemPromptOptions?: () => BuildSystemPromptOptions }).getSystemPromptOptions;
@@ -749,26 +774,38 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 		}
 	};
 
-	pi.on("session_start", (event, ctx) => {
-		session = ctx;
-		promptOptions = undefined;
-		commandPromptOptions = undefined;
-		lastAgyContextUsed = undefined;
-		activity.attach(ctx);
-		planWidget.attach(ctx);
+	// Another extension can send a user message while Pi is still dispatching session_start.
+	// Rebinding the same session would abandon a live turn and discard its prompt options.
+	const bindSession = (ctx: ExtensionContext, start?: SessionStartEvent): void => {
 		const piSessionId = ctx.sessionManager.getSessionId();
-		autonomousCards.setActivePiSession(piSessionId);
-		if (readySessions.has(piSessionId)) registerPermissionFormatters(piSessionId);
-
-		if (event.reason === "fork") {
+		if (session?.sessionManager.getSessionId() === piSessionId) return;
+		if (start?.reason === "fork") {
 			const ids = [...new Set(agyEntryMarks(ctx.sessionManager.getEntries()).map((mark) => mark.acpSessionId))];
 			if (ids.length > 0) pi.appendEntry(RETIRED_SESSION_ENTRY_TYPE, { acpSessionIds: ids });
+		} else if (!start && agyEntryMarks(ctx.sessionManager.getEntries()).length > 0) {
+			// Only session_start can distinguish inherited marks from a resumed child.
+			// Pi's SessionManager.createBranchedSession omits parentSession for in-memory forks.
+			const header = ctx.sessionManager.getHeader();
+			if (!header || header.parentSession || !ctx.sessionManager.getSessionFile()) return;
 		}
+		if (session) {
+			promptOptions = undefined;
+			commandPromptOptions = undefined;
+		}
+		session = ctx;
+		resetAgyContext();
+		activity.attach(ctx);
+		planWidget.attach(ctx);
+		autonomousCards.setActivePiSession(piSessionId);
+		if (readySessions.has(piSessionId)) registerPermissionFormatters(piSessionId);
 		consideredDeferredTools.clear();
 		handle.syncSession({ piSessionId, cwd: ctx.cwd });
-		syncTools(onAgy(ctx));
-
 		if (onAgy(ctx)) warnAgySafetyNotices(ctx);
+	};
+
+	pi.on("session_start", (event, ctx) => {
+		bindSession(ctx, event);
+		syncTools(onAgy(ctx));
 	});
 
 	pi.on("session_before_switch", (_event, ctx) => {
@@ -837,7 +874,7 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("session_tree", (_event, ctx) => {
-		lastAgyContextUsed = undefined;
+		resetAgyContext();
 		activity.clear();
 		planWidget.clear();
 		handle.syncSession({ piSessionId: ctx.sessionManager.getSessionId(), cwd: ctx.cwd });
@@ -847,12 +884,12 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 		const isAgy = event.model.provider === AGY_PROVIDER_ID;
 		syncTools(isAgy);
 		if (!isAgy) {
-			lastAgyContextUsed = undefined;
+			resetAgyContext();
 			planWidget.clear();
 			return;
 		}
 		if (event.previousModel?.provider === AGY_PROVIDER_ID) {
-			if (event.model.id !== event.previousModel.id) lastAgyContextUsed = undefined;
+			if (event.model.id !== event.previousModel.id) resetAgyContext();
 			return;
 		}
 		warnAgySafetyNotices(ctx);
@@ -910,6 +947,7 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("before_agent_start", (event, ctx) => {
+		bindSession(ctx);
 		promptOptions = event.systemPromptOptions;
 		syncTools(onAgy(ctx));
 	});
@@ -917,6 +955,7 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 	pi.on("context_with_system", (_event, ctx) => {
 		// Arm live request for direct agy-native models and Pi 1.11 virtual models that may route to agy-native.
 		if (onAgy(ctx) || ctx.model?.api === "pi-virtual") {
+			bindSession(ctx);
 			handle.expectLiveRequest(ctx.signal);
 		}
 	});

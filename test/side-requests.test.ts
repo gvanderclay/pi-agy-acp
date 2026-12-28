@@ -198,6 +198,18 @@ test("refuses a sideRequestModel that Pi's model registry cannot resolve", async
 	assert.deepEqual(sessionCalls, []);
 });
 
+test("refuses a side request without exposing model registry errors", async () => {
+	const { result, logs, sessionCalls } = await run(makeContext(), undefined, {
+		sideRequestModel: "openai/gpt-4o-mini",
+		resolveModel: () => { throw new Error("private registry detail"); },
+		streamDelegated: () => delegatedTextStream(targetModel, "must not be called"),
+	});
+	assert.equal(result.stopReason, "error");
+	assert.match(result.errorMessage ?? "", /failed to resolve sideRequestModel.*openai\/gpt-4o-mini/i);
+	assert.doesNotMatch([result.errorMessage, ...logs].join("\n"), /private registry detail/);
+	assert.deepEqual(sessionCalls, []);
+});
+
 test("refuses a malformed sideRequestModel", async () => {
 	for (const configured of ["openai", "/gpt-4o-mini", "openai/"]) {
 		const { result, sessionCalls } = await run(makeContext(), undefined, {
@@ -209,6 +221,39 @@ test("refuses a malformed sideRequestModel", async () => {
 		assert.match(result.errorMessage ?? "", /Invalid sideRequestModel/);
 		assert.deepEqual(sessionCalls, []);
 	}
+});
+
+test("an unbound or mismatched agent-loop request never forwards conversation data to a side model", async (t) => {
+	const delegated: TranscriptContext[] = [];
+	const handle = createAgyNativeProvider({
+		cacheDir: "unused", geminiDir: "unused", installGate: () => {},
+		createTransport: () => { throw new Error("unexpected Agy transport"); },
+		sideRequestModel: "openai/gpt-4o-mini",
+		resolveModel: () => ({ model: targetModel }),
+		streamDelegated: (model, context) => {
+			delegated.push(context);
+			return delegatedTextStream(model, "summary");
+		},
+	});
+	t.after(() => handle.dispose());
+	const signal = new AbortController().signal;
+	const options = { signal, sessionId: "pi", onProviderStreamEvent: () => {} };
+	const send = (opts: SimpleStreamOptions) => handle.provider.streamSimple(BASELINE_MODELS[0], makeContext(), opts).result();
+	handle.expectLiveRequest(signal);
+	const unbound = await send(options);
+	assert.equal(unbound.stopReason, "error");
+	assert.match(unbound.errorMessage ?? "", /initializ|not ready|not bound/i);
+	handle.syncSession({ piSessionId: "pi", cwd: process.cwd() });
+	handle.expectLiveRequest(signal);
+	for (const mismatch of [{ sessionId: "elsewhere" }, { signal: new AbortController().signal }]) {
+		const result = await send({ ...options, ...mismatch });
+		assert.equal(result.stopReason, "error");
+		assert.match(result.errorMessage ?? "", /session|signal|live request/i);
+	}
+	assert.equal(delegated.length, 0);
+	// A nested, stateless call can share the agent's signal and session ID.
+	assert.equal((await send({ signal, sessionId: "pi" })).stopReason, "stop");
+	assert.equal(delegated.length, 1);
 });
 
 test("a delegated request cannot consume a pending live turn even with matching Pi options", async (t) => {

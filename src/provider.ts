@@ -238,21 +238,21 @@ export function createAgyNativeProvider(options: AgyNativeProviderOptions): AgyN
 		return transport;
 	}
 
-	const takeLiveRequest = (streamOptions: StreamOptions | undefined): boolean => {
-		// Pi 1.6 dist/core/sdk.js installs this observer on the agent loop.
-		// A nested streamSimple call can share both ctx.signal and sessionId.
-		if (
-			!pendingLiveSignal ||
-			!activePiSessionId ||
-			streamOptions?.signal !== pendingLiveSignal ||
-			streamOptions.sessionId !== activePiSessionId ||
-			!streamOptions.onProviderStreamEvent ||
-			streamOptions.disableContinuation
-		) {
-			return false;
-		}
+	const classifyRequest = (
+		context: TranscriptContext,
+		streamOptions: StreamOptions | undefined,
+	): { kind: "live" | "side" | "reject"; reason: string } => {
+		if (isSideRequestReentry(context)) return { kind: "side", reason: "recursive delegation" };
+		// Pi 1.10–1.12 dist/core/sdk.js installs this observer on the agent loop.
+		// A nested streamSimple call can share both ctx.signal and sessionId without it.
+		if (!streamOptions?.onProviderStreamEvent) return { kind: "side", reason: "no agent observer" };
+		if (!activePiSessionId) return { kind: "reject", reason: "Pi session is not initialized" };
+		if (streamOptions.sessionId !== activePiSessionId) return { kind: "reject", reason: "Pi session ID mismatch" };
+		if (!pendingLiveSignal) return { kind: "reject", reason: "missing live request confirmation" };
+		if (streamOptions.signal !== pendingLiveSignal) return { kind: "reject", reason: "Pi turn signal mismatch" };
+		if (streamOptions.disableContinuation) return { kind: "reject", reason: "session continuation is disabled" };
 		pendingLiveSignal = undefined;
-		return true;
+		return { kind: "live", reason: "confirmed Pi turn" };
 	};
 
 	const abandonParkedTurn = (reason?: string): void => {
@@ -284,9 +284,16 @@ export function createAgyNativeProvider(options: AgyNativeProviderOptions): AgyN
 		streamOptions?: SimpleStreamOptions,
 	): AssistantMessageEventStream => {
 		const events = createAssistantMessageEventStream();
-		const live = !isSideRequestReentry(context) && takeLiveRequest(streamOptions);
-		log(`stream start live=${live} model=${model.id} msgs=${context.messages.length}`);
-		const request = live
+		const { kind, reason } = classifyRequest(context, streamOptions);
+		log(`stream start kind=${kind} reason=${reason}`);
+		if (kind === "reject") {
+			createMessageWriter(events, newAssistantMessage(model)).fail(
+				"error",
+				`Antigravity refused a live request: ${reason}. Retry in the active Pi session after startup completes.`,
+			);
+			return events;
+		}
+		const request = kind === "live"
 			? runTurn(events, model, context, streamOptions)
 			: runSideRequest(sessions, log, events, model, context, streamOptions, options);
 		request.catch((error: unknown) => log(`stream crashed: ${errorMessage(error)}`));

@@ -4,7 +4,7 @@ import { setImmediate } from "node:timers/promises";
 import { createAssistantMessageEventStream, normalizeContext, type Message } from "@earendil-works/pi-ai";
 import type { AcpSessionForkOptions, AcpTransport, AcpUpdateListener } from "../src/acp-client.ts";
 import { parseSessionConfig, type AcpSessionUpdate } from "../src/acp-wire.ts";
-import { createTurnBridge, mergeToolUpdate } from "../src/bridge-turn.ts";
+import { createTurnBridge, mergeToolUpdate, type TurnBridgeOptions } from "../src/bridge-turn.ts";
 import { BASELINE_MODELS } from "../src/models.ts";
 import { agyTurnMark, AgySessionDivergedError, SessionManager, type SessionManagerOptions } from "../src/session-manager.ts";
 import { createMessageWriter, newAssistantMessage } from "../src/stream-writer.ts";
@@ -18,7 +18,7 @@ const info = {
 	supportsClose: true, supportsSystemPromptAppend: true, supportsFork: true,
 };
 
-function setup(t: TestContext, options: Partial<SessionManagerOptions> = {}) {
+function setup(t: TestContext, options: Partial<SessionManagerOptions> = {}, bridgeOptions: TurnBridgeOptions = {}) {
 	const forks: AcpSessionForkOptions[] = [];
 	const resumed: string[] = [];
 	const closed: string[] = [];
@@ -54,7 +54,7 @@ function setup(t: TestContext, options: Partial<SessionManagerOptions> = {}) {
 		workers.push(transport);
 		return transport;
 	});
-	const bridge = createTurnBridge({ parkBatchMs: 0 }, sessions);
+	const bridge = createTurnBridge({ parkBatchMs: 0, ...bridgeOptions }, sessions);
 	t.after(async () => {
 		bridge.abandonParkedTurn();
 		await sessions.dispose();
@@ -219,7 +219,8 @@ test("partial tool updates retain every omitted field and replace supplied field
 });
 
 test("approved tools retain output across partial in-progress and completion frames", async (t) => {
-	const { sessions, bridge, turn, emit } = setup(t);
+	let working: string | undefined;
+	const { sessions, bridge, turn, emit } = setup(t, {}, { onWorkingStatus: (label) => { working = label; } });
 	const url = await bridge.gate.start();
 	const transport = await sessions.getTransport();
 	transport.prompt = async ({ sessionId }) => {
@@ -234,10 +235,103 @@ test("approved tools retain output across partial in-progress and completion fra
 		return { stopReason: "end_turn", usage: undefined };
 	};
 	assert.equal((await turn()).stopReason, "toolUse");
-	assert.deepEqual(await bridge.runApprovedTool("call", undefined), {
+	assert.match(working ?? "", /Pi permission/i);
+	const output = bridge.runApprovedTool("call", undefined);
+	assert.equal(working, "Antigravity: echo");
+	assert.deepEqual(await output, {
 		text: "hi", isError: false,
 		details: { command: "echo hi", output: "hi" },
 	});
+	assert.equal(working, undefined);
+});
+
+test("a projected tool stays visible through the Pi tool round without showing its arguments", async (t) => {
+	let working: string | undefined;
+	const { sessions, bridge, turn, emit } = setup(t, {}, {
+		onWorkingStatus: (label) => { working = label; },
+		mcpToolPatterns: ["delegate"],
+		getAvailableTools: () => [{ name: "delegate", description: "Delegate", parameters: { type: "object", properties: {} } }],
+	});
+	const [server] = await bridge.ensureMcpServers();
+	const transport = await sessions.getTransport();
+	transport.prompt = async () => {
+		const response = await fetch(server.url, {
+			method: "POST",
+			headers: { "content-type": "application/json", [server.headers[0].name]: server.headers[0].value },
+			body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "delegate", arguments: { task: "private" } } }),
+		});
+		await response.json();
+		emit({ type: "agent_message_chunk", text: "done" });
+		return { stopReason: "end_turn", usage: undefined };
+	};
+	const parked = await turn();
+	const call = parked.content.find((part) => part.type === "toolCall");
+	assert.ok(call);
+	assert.match(working ?? "", /extension tool.*delegate/i);
+	assert.doesNotMatch(working ?? "", /private/i);
+	const message = newAssistantMessage(model);
+	const writer = createMessageWriter(createAssistantMessageEventStream(), message);
+	const context = normalizeContext({ messages: [parked, {
+		role: "toolResult", toolCallId: call.id, toolName: call.name, isError: false, content: [{ type: "text", text: "ok" }], timestamp: 2,
+	}] });
+	const resumed = bridge.resumeParkedTurn({ model, message, writer, context });
+	assert.equal(working, undefined);
+	assert.equal(await resumed, true);
+	assert.equal(message.stopReason, "stop");
+});
+
+test("an unavailable spinner cannot prevent a native permission decision or turn cleanup", async (t) => {
+	const { sessions, bridge, turn, emit } = setup(t, {}, {
+		onWorkingStatus: () => { throw new Error("UI unavailable"); },
+		onPermissionRequest: () => "deny-once",
+	});
+	const transport = await sessions.getTransport();
+	transport.prompt = async ({ sessionId }) => {
+		const decision = await bridge.handleAgyPermission({ sessionId, toolCallId: "call", title: "Run",
+			kind: "execute", rawInput: {}, options: [{ name: "Deny", optionId: "deny-once", kind: "reject_once" }] });
+		assert.equal(decision, "deny-once");
+		emit({ type: "agent_message_chunk", text: "done" });
+		return { stopReason: "end_turn", usage: undefined };
+	};
+	assert.equal((await turn()).stopReason, "stop");
+});
+
+test("interactive waits outrank tool updates and late answers cannot overwrite a replacement turn", async (t) => {
+	let working: string | undefined;
+	const answer = Promise.withResolvers<boolean>();
+	const { sessions, bridge, emit } = setup(t, {}, {
+		onWorkingStatus: (label) => { working = label; },
+		onPermissionRequest: () => answer.promise,
+	});
+	const { transport, sessionId } = await sessions.acquireSession(noServers, [], model);
+	transport.prompt = async ({ signal }) => {
+		await new Promise<void>((resolve) => signal?.addEventListener("abort", () => resolve(), { once: true }));
+		return { stopReason: "cancelled", usage: undefined };
+	};
+	const start = (signal?: AbortSignal) => {
+		const message = newAssistantMessage(model);
+		const writer = createMessageWriter(createAssistantMessageEventStream(), message);
+		return bridge.startTurn({ model, message, writer, context: normalizeContext({ messages: [] }), streamOptions: { signal } },
+			transport, sessionId, [{ type: "text", text: "hi" }]);
+	};
+	const controller = new AbortController();
+	const cancelled = start(controller.signal);
+	const pending = bridge.handleAgyPermission({ sessionId, toolCallId: "interaction_q1", title: "Private question",
+		kind: "other", rawInput: {}, options: [] });
+	const tool = { type: "tool_call" as const, toolCallId: "call", status: "in_progress", rawOutput: undefined, content: undefined };
+	emit({ ...tool, title: "old tool" });
+	assert.match(working ?? "", /answer|input|question/i);
+	assert.doesNotMatch(working ?? "", /private/i);
+	controller.abort();
+	assert.equal(working, undefined);
+	const replacement = start();
+	emit({ ...tool, title: "current tool" });
+	answer.resolve(false);
+	await Promise.all([cancelled, pending]);
+	assert.equal(working, "Antigravity: current tool");
+	bridge.abandonParkedTurn();
+	await replacement;
+	assert.equal(working, undefined);
 });
 
 test("idle stall watchdog cancels silent turns, resets on updates, and pauses while busy", async (t) => {
@@ -297,6 +391,8 @@ test("idle stall watchdog pauses on open foreground tools, runs in 60s slices, a
 			watchdogIdleMs: 120_000,
 			silenceStatusMs: 15_000,
 			onWorkingStatus: (label) => statuses.push(label),
+			onPermissionRequest: async () => true,
+			onElicitationRequest: async () => ({ action: "decline" }),
 		},
 		sessions,
 	);
@@ -337,6 +433,21 @@ test("idle stall watchdog pauses on open foreground tools, runs in 60s slices, a
 	assert.equal(statuses.at(-1), "Antigravity: cargo check");
 	t.mock.timers.tick(180_000);
 	assert.equal(aborted, false);
+
+	const permission = bridge.handleAgyPermission({ sessionId, toolCallId: "tc-1", title: "cargo check",
+		kind: "execute", rawInput: {}, options: [] });
+	assert.match(statuses.at(-1) ?? "", /permission/i);
+	await permission;
+	assert.match(statuses.at(-1) ?? "", /cargo check/);
+	const form = bridge.handleElicitation(transport, { sessionId, toolCallId: "tc-1", requestId: 1, mode: "form",
+		message: "Private question", requestedSchema: {}, url: undefined, elicitationId: undefined });
+	assert.match(statuses.at(-1) ?? "", /answer|input|question/i);
+	assert.doesNotMatch(statuses.at(-1) ?? "", /Private/);
+	await form;
+	assert.match(statuses.at(-1) ?? "", /cargo check/);
+	emit({ type: "tool_call", toolCallId: "tc-2", title: "cargo fmt", status: "in_progress", rawOutput: undefined, content: undefined });
+	emit({ type: "tool_call_update", toolCallId: "tc-2", title: undefined, status: "completed", rawOutput: undefined, content: undefined });
+	assert.match(statuses.at(-1) ?? "", /cargo check/);
 
 	// Completing the foreground tool resumes the 120s sliced watchdog.
 	emit({ type: "tool_call_update", toolCallId: "tc-1", title: undefined, status: "completed", rawOutput: undefined, content: undefined });

@@ -965,9 +965,34 @@ test("approvalToolCall routes run_workflow/swarm to agy_invoke_subagent, caps me
 		content: [{ type: "diff", path: "/repo/big.ts", oldText: "X".repeat(50_000), newText: "Y".repeat(50_000) }],
 	});
 	const diff = rendered.details?.diffs?.[0];
-	assert.ok(diff?.oldText && Buffer.byteLength(diff.oldText, "utf8") <= 21_000);
-	assert.ok(diff?.newText && Buffer.byteLength(diff.newText, "utf8") <= 21_000);
-	assert.match(diff?.oldText ?? "", /bytes omitted/);
+	assert.equal(diff?.oldText, undefined);
+	assert.equal(diff?.newText, undefined);
+	assert.ok(diff?.diff && Buffer.byteLength(diff.diff, "utf8") <= 21_000);
+	assert.match(diff?.diff ?? "", /bytes omitted/);
+
+	const linesBefore = Array.from({ length: 600 }, (_, i) => `const line_${i + 1} = "${"padding_text_".repeat(3)}${i + 1}";`);
+	const linesAfter = [...linesBefore];
+	linesBefore[299] = 'const target = "old_value";';
+	linesAfter[299] = 'const target = "new_value";';
+	const largeFileBefore = linesBefore.join("\n");
+	const largeFileAfter = linesAfter.join("\n");
+	assert.ok(Buffer.byteLength(largeFileBefore, "utf8") > 25_000);
+	const middleEdit = renderToolUpdate({
+		type: "tool_call_update",
+		toolCallId: "6",
+		status: "completed",
+		title: "Edit",
+		kind: "edit",
+		rawInput: { Path: "/repo/large.ts" },
+		rawOutput: undefined,
+		content: [{ type: "diff", path: "/repo/large.ts", oldText: largeFileBefore, newText: largeFileAfter }],
+	});
+	const middleDiff = middleEdit.details?.diffs?.[0];
+	assert.equal(middleDiff?.oldText, undefined);
+	assert.equal(middleDiff?.newText, undefined);
+	assert.match(middleDiff?.diff ?? "", /-300 const target = "old_value";/);
+	assert.match(middleDiff?.diff ?? "", /\+300 const target = "new_value";/);
+	assert.doesNotMatch(middleDiff?.diff ?? "", /bytes omitted/);
 });
 
 test("WarningLineFilter handles chunk-split SYSTEM_MESSAGE, chunk-split fences, and inline triple-backticks", () => {
