@@ -25,12 +25,22 @@ import { ACTIVITY_WIDGET_KEY, ActivityWidget } from "../src/activity-widget.ts";
 
 type Host = Pick<ExtensionContext, "hasUI" | "ui">;
 
+const MOCK_THEME = {
+	bold: (s: string) => s,
+	fg: (_color: string, s: string) => s,
+};
+
 function setup(hasUI = true) {
-	const widgetCalls: Array<{ key: string; lines: string[] | undefined }> = [];
+	const widgetCalls: Array<{ key: string; lines: string[] | undefined; placement?: string }> = [];
 	const statusCalls: Array<{ key: string; text: string | undefined }> = [];
 	const ui = {
-		setWidget(key: string, content: string[] | undefined) {
-			widgetCalls.push({ key, lines: content });
+		setWidget(
+			key: string,
+			content: string[] | ((tui: unknown, theme: typeof MOCK_THEME) => { render(width: number): string[] }) | undefined,
+			options?: { placement?: string },
+		) {
+			const lines = typeof content === "function" ? content({}, MOCK_THEME).render(80) : content;
+			widgetCalls.push({ key, lines, placement: options?.placement });
 		},
 		setStatus(key: string, text: string | undefined) {
 			statusCalls.push({ key, text });
@@ -146,18 +156,14 @@ test("tracks running subagent and background task through partial updates and te
 		rawInput: { Role: "explorer", Prompt: "Check tests" },
 	});
 	assert.equal(widget.isBusy(), true);
-	assert.deepEqual(lastWidget(), [
-		"⏳ Antigravity background (1) · type to chat · /agy bg",
-		"  ● subagent  0s  Invoke subagent · pending",
-	]);
+	assert.equal(widgetCalls.at(-1)?.placement, "belowEditor");
+	assert.match(lastWidget()?.[0] ?? "", /^ Background tasks\s+1 running$/);
+	assert.equal(lastWidget()?.[1], "  subagent       0s  Invoke subagent (pending)");
 	assert.equal(lastStatus(), undefined);
 
 	widget.handleUpdate("acp-1", { sessionUpdate: "tool_call_update", toolCallId: "sub-1", status: "in_progress" });
 	t.mock.timers.tick(2_000);
-	assert.deepEqual(lastWidget(), [
-		"⏳ Antigravity background (1) · type to chat · /agy bg",
-		"  ● subagent  2s  Invoke subagent",
-	]);
+	assert.equal(lastWidget()?.[1], "  subagent       2s  Invoke subagent");
 
 	widget.handleUpdate("acp-1", {
 		sessionUpdate: "tool_call",
@@ -166,26 +172,19 @@ test("tracks running subagent and background task through partial updates and te
 		title: "Wait for CI",
 		status: "in_progress",
 	});
-	assert.deepEqual(lastWidget(), [
-		"⏳ Antigravity background (2) · type to chat · /agy bg",
-		"  ● subagent  2s  Invoke subagent",
-		"  ● task  0s  Wait for CI",
-	]);
+	assert.match(lastWidget()?.[0] ?? "", /^ Background tasks\s+2 running$/);
+	assert.equal(lastWidget()?.[1], "  subagent       2s  Invoke subagent");
+	assert.equal(lastWidget()?.[2], "  task           0s  Wait for CI");
 	assert.equal(lastStatus(), undefined);
 
 	widget.handleUpdate("acp-1", { sessionUpdate: "tool_call_update", toolCallId: "task-1", status: "completed" });
 	assert.equal(widget.isBusy(), true);
-	assert.deepEqual(lastWidget(), [
-		"⏳ Antigravity background (1) · type to chat · /agy bg",
-		"  ● subagent  2s  Invoke subagent",
-	]);
+	assert.match(lastWidget()?.[0] ?? "", /^ Background tasks\s+1 running$/);
+	assert.equal(lastWidget()?.[1], "  subagent       2s  Invoke subagent");
 	assert.equal(lastStatus(), undefined);
 
 	t.mock.timers.tick(1_000);
-	assert.deepEqual(lastWidget(), [
-		"⏳ Antigravity background (1) · type to chat · /agy bg",
-		"  ● subagent  3s  Invoke subagent",
-	]);
+	assert.equal(lastWidget()?.[1], "  subagent       3s  Invoke subagent");
 
 	widget.handleUpdate("acp-1", { sessionUpdate: "tool_call_update", toolCallId: "sub-1", status: "failed" });
 	assert.equal(widget.isBusy(), false);
@@ -216,16 +215,10 @@ test("partial frames keep omitted fields, reset null status, and late terminal f
 		status: "in_progress",
 		rawInput: { CommandLine: "npm run dev", IsDaemon: true },
 	});
-	assert.deepEqual(lastWidget(), [
-		"⏳ Antigravity background (1) · type to chat · /agy bg",
-		"  ● task  0s  Start dev server",
-	]);
+	assert.equal(lastWidget()?.[1], "  task           0s  Start dev server");
 
 	widget.handleUpdate("acp-1", { sessionUpdate: "tool_call_update", toolCallId: "cmd-1", status: null });
-	assert.deepEqual(lastWidget(), [
-		"⏳ Antigravity background (1) · type to chat · /agy bg",
-		"  ● task  0s  Start dev server · pending",
-	]);
+	assert.equal(lastWidget()?.[1], "  task           0s  Start dev server (pending)");
 
 	widget.handleUpdate("acp-1", { sessionUpdate: "tool_call_update", toolCallId: "cmd-1", status: "cancelled" });
 	assert.equal(widget.isBusy(), false);
@@ -259,10 +252,7 @@ test("ignores other sessions and resets state and UI on session bind, clear, and
 		title: "Other session",
 		status: "in_progress",
 	});
-	assert.deepEqual(lastWidget(), [
-		"⏳ Antigravity background (1) · type to chat · /agy bg",
-		"  ● task  0s  Timer · pending",
-	]);
+	assert.equal(lastWidget()?.[1], "  task           0s  Timer (pending)");
 
 	widget.setSession("acp-2");
 	assert.equal(widget.isBusy(), false);
@@ -362,10 +352,7 @@ test("uses official background snapshots and announced subagent child sessions",
 		background: [{ type: "tool_call", toolCallId: "cmd-1" }],
 	});
 	assert.equal(widget.isBusy(), true);
-	assert.deepEqual(lastWidget(), [
-		"⏳ Antigravity background (1) · type to chat · /agy bg",
-		"  ● task  0s  npm test",
-	]);
+	assert.equal(lastWidget()?.[1], "  task           0s  npm test");
 
 	widget.handleUpdate("parent-1", {
 		sessionUpdate: "subagent_update",
@@ -374,18 +361,13 @@ test("uses official background snapshots and announced subagent child sessions",
 		description: "Investigates failures",
 		state: { state: "running" },
 	});
-	assert.deepEqual(lastWidget(), [
-		"⏳ Antigravity background (2) · type to chat · /agy bg",
-		"  ● subagent  0s  Test investigator",
-		"  ● task  0s  npm test",
-	]);
+	assert.match(lastWidget()?.[0] ?? "", /^ Background tasks\s+2 running$/);
+	assert.equal(lastWidget()?.[1], "  subagent       0s  Test investigator");
+	assert.equal(lastWidget()?.[2], "  task           0s  npm test");
 	assert.equal(lastStatus(), undefined);
 
 	widget.handleUpdate("child-1", { sessionUpdate: "state_update", state: "idle" });
-	assert.deepEqual(lastWidget(), [
-		"⏳ Antigravity background (1) · type to chat · /agy bg",
-		"  ● task  0s  npm test",
-	]);
+	assert.equal(lastWidget()?.[1], "  task           0s  npm test");
 
 	widget.handleUpdate("parent-1", {
 		sessionUpdate: "state_update",
@@ -411,10 +393,7 @@ test("tracks scheduled timers and ACP background terminals with runtime updates"
 		status: "pending",
 		rawInput: { DurationSeconds: 300, Prompt: "Check deploy" },
 	});
-	assert.deepEqual(lastWidget(), [
-		"⏳ Antigravity background (1) · type to chat · /agy bg",
-		"  ● task  0s  Check deploy · pending",
-	]);
+	assert.equal(lastWidget()?.[1], "  task           0s  Check deploy (pending)");
 
 	widget.handleUpdate("acp-1", {
 		sessionUpdate: "terminal_update",
@@ -426,28 +405,19 @@ test("tracks scheduled timers and ACP background terminals with runtime updates"
 		state: "idle",
 		background: [{ type: "terminal", terminalId: "term-1" }],
 	});
-	assert.deepEqual(lastWidget(), [
-		"⏳ Antigravity background (2) · type to chat · /agy bg",
-		"  ● task  0s  npm run build",
-		"  ● task  0s  Check deploy · pending",
-	]);
+	assert.equal(lastWidget()?.[1], "  task           0s  npm run build");
+	assert.equal(lastWidget()?.[2], "  task           0s  Check deploy (pending)");
 
 	t.mock.timers.tick(1_000);
-	assert.deepEqual(lastWidget(), [
-		"⏳ Antigravity background (2) · type to chat · /agy bg",
-		"  ● task  1s  npm run build",
-		"  ● task  1s  Check deploy · pending",
-	]);
+	assert.equal(lastWidget()?.[1], "  task           1s  npm run build");
+	assert.equal(lastWidget()?.[2], "  task           1s  Check deploy (pending)");
 
 	widget.handleUpdate("acp-1", {
 		sessionUpdate: "terminal_update",
 		terminalId: "term-1",
 		exitStatus: { exitCode: 0 },
 	});
-	assert.deepEqual(lastWidget(), [
-		"⏳ Antigravity background (1) · type to chat · /agy bg",
-		"  ● task  1s  Check deploy · pending",
-	]);
+	assert.equal(lastWidget()?.[1], "  task           1s  Check deploy (pending)");
 });
 
 function setupProvider(t: TestContext, createTransport: () => AcpTransport, idleReleaseMs?: number) {
@@ -523,10 +493,7 @@ test("the spinner reports observed retries and silence, then yields to native su
 	assert.equal(lastWorking(), undefined);
 	t.mock.timers.tick(15_000);
 	assert.equal(lastWorking(), undefined);
-	assert.deepEqual(lastWidget(), [
-		"⏳ Antigravity background (1) · type to chat · /agy bg",
-		"  ● subagent  15s  Explore",
-	]);
+	assert.equal(lastWidget()?.[1], "  subagent      15s  Explore");
 	finish.resolve();
 	assert.equal((await turn).stopReason, "stop");
 	assert.equal(lastWorking(), undefined);
@@ -544,10 +511,7 @@ test("provider forwards active and post-turn updates through an additive observe
 	assert.equal(reply.stopReason, "stop");
 	assert.equal(reply.content.map((part) => (part.type === "text" ? part.text : "")).join(""), "hello");
 	assert.equal(widget.isBusy(), true);
-	assert.deepEqual(lastWidget(), [
-		"⏳ Antigravity background (1) · type to chat · /agy bg",
-		"  ● subagent  0s  Explore",
-	]);
+	assert.equal(lastWidget()?.[1], "  subagent       0s  Explore");
 	assert.equal(transport.observers.size, 1);
 	handle.abandonParkedTurn();
 	assert.equal(widget.isBusy(), true);
@@ -690,7 +654,7 @@ test("an idle-released worker cannot change activity on its replacement", async 
 	assert.ok(notifyOldDisconnect);
 	notifyOldDisconnect();
 	assert.equal(widget.isBusy(), true);
-	assert.match(lastWidget()?.[1] ?? "", /● subagent\s+\d+s\s+Explore/);
+	assert.match(lastWidget()?.[1] ?? "", /^\s+subagent\s+\d+s\s+Explore$/);
 	replacement.emit("acp-1", { sessionUpdate: "tool_call_update", toolCallId: "sub-1", status: "completed" });
 	assert.equal(widget.isBusy(), false);
 });
@@ -841,10 +805,8 @@ test("markBackgroundTool surfaces detached WaitMsBeforeAsync commands with live 
 	widget.markBackgroundTool("acp-1", "cmd-waitms", "sleep 30");
 	assert.equal(widget.isBusy(), true);
 	assert.equal(lastStatus(), undefined);
-	assert.deepEqual(lastWidget(), [
-		"⏳ Antigravity background (1) · type to chat · /agy bg",
-		"  ● task  0s  sleep 30",
-	]);
+	assert.match(lastWidget()?.[0] ?? "", /^ Background tasks\s+1 running$/);
+	assert.equal(lastWidget()?.[1], "  task           0s  sleep 30");
 
 	t.mock.timers.tick(4_000);
 	widget.handleUpdate("acp-1", {
@@ -853,11 +815,8 @@ test("markBackgroundTool surfaces detached WaitMsBeforeAsync commands with live 
 		status: "in_progress",
 		rawOutput: { output: "tick 1\ntick 2\n" },
 	});
-	assert.deepEqual(lastWidget(), [
-		"⏳ Antigravity background (1) · type to chat · /agy bg",
-		"  ● task  4s  sleep 30",
-		"    └ tick 2",
-	]);
+	assert.equal(lastWidget()?.[1], "  task           4s  sleep 30");
+	assert.match(lastWidget()?.[2] ?? "", /^\s+└ tick 2$/);
 
 	widget.handleUpdate("acp-1", {
 		sessionUpdate: "tool_call_update",

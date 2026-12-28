@@ -5,14 +5,15 @@
  * never sends requests to Agy and never reads Agy's private state files.
  */
 
-import type { ExtensionContext, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext, ExtensionUIContext, Theme } from "@earendil-works/pi-coding-agent";
 import { isRecord } from "./acp-wire.ts";
+import { truncateAnsiLine } from "./permissions-ui.ts";
 
 export const ACTIVITY_WIDGET_KEY = "agy-activity";
 export const ACTIVITY_STATUS_KEY = "agy";
 
 const DEFAULT_REFRESH_MS = 1_000;
-const DEFAULT_MAX_ITEMS = 6;
+const DEFAULT_MAX_ITEMS = 4;
 const DEFAULT_MAX_RECENT = 10;
 const MAX_TITLE_CHARS = 80;
 const MAX_OUTPUT_LINE_CHARS = 120;
@@ -724,28 +725,59 @@ export class ActivityWidget {
 		}
 		this.ensureTimer();
 
-		const lines = this.renderLines(items);
+		const now = Date.now();
+		const shown = items.slice(0, this.maxItems);
+		const rows = shown.map((item) => ({
+			label: item.kind === "subagent" ? "subagent" : "task",
+			runtime: formatDuration(now - item.startedAt),
+			title: item.status !== "running" ? `${item.title} (${item.status})` : item.title,
+			line: item.lastOutputLine,
+		}));
+		const total = items.length;
+		const signature = [
+			String(total),
+			...rows.map((r) => `${r.label}\t${r.runtime}\t${r.title}\t${r.line ?? ""}`),
+		];
 		if (!this.ui) return;
-		if (!sameLines(lines, this.lastWidgetLines)) {
-			this.ui.setWidget(ACTIVITY_WIDGET_KEY, lines);
-			this.lastWidgetLines = lines;
+		if (!sameLines(signature, this.lastWidgetLines)) {
+			this.ui.setWidget(
+				ACTIVITY_WIDGET_KEY,
+				(_tui, theme) => ({
+					render: (width: number): string[] => this.draw(rows, total, width, theme),
+					invalidate(): void {},
+				}),
+				{ placement: "belowEditor" },
+			);
+			this.lastWidgetLines = signature;
 		}
 	}
 
-	private renderLines(items: readonly DisplayItem[]): string[] {
-		const now = Date.now();
-		const shown = items.slice(0, this.maxItems);
-		const lines = [`⏳ Antigravity background (${items.length}) · type to chat · /agy bg`];
-		for (const item of shown) {
-			const label = item.kind === "subagent" ? "subagent" : "task";
-			const statusSuffix = item.status !== "running" ? ` · ${item.status}` : "";
-			lines.push(`  ● ${label}  ${formatDuration(now - item.startedAt)}  ${item.title}${statusSuffix}`);
-			if (item.lastOutputLine) {
-				lines.push(`    └ ${item.lastOutputLine}`);
+	private draw(
+		rows: ReadonlyArray<{ label: string; runtime: string; title: string; line?: string }>,
+		total: number,
+		width: number,
+		theme: Theme,
+	): string[] {
+		const safeWidth = Math.max(20, width);
+		const title = "Background tasks";
+		const status = `${total} running`;
+		const gap = Math.max(1, safeWidth - title.length - status.length - 2);
+		const lines = [` ${theme.bold(title)}${" ".repeat(gap)}${theme.fg("accent", status)}`];
+		for (const entry of rows) {
+			const labelText = entry.label.padEnd(8);
+			const runtimeText = entry.runtime.padStart(7);
+			const prefixVisibleLen = 2 + labelText.length + 2 + runtimeText.length + 2;
+			const prefix = `  ${theme.fg("accent", labelText)}  ${theme.fg("muted", runtimeText)}  `;
+			lines.push(prefix + entry.title);
+			if (entry.line) {
+				const indent = " ".repeat(Math.min(prefixVisibleLen, Math.floor(safeWidth / 3)));
+				lines.push(indent + theme.fg("dim", `└ ${entry.line}`));
 			}
 		}
-		if (items.length > shown.length) lines.push(`  +${items.length - shown.length} more`);
-		return lines;
+		if (total > rows.length) {
+			lines.push(theme.fg("muted", `  +${total - rows.length} more running • /agy bg`));
+		}
+		return lines.map((line) => truncateAnsiLine(line, safeWidth));
 	}
 
 	private ensureTimer(): void {
