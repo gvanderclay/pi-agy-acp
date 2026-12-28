@@ -124,6 +124,8 @@ export interface AgyNativeProviderHandle {
 		onUpdate?: (partial: ApprovedToolResult) => void,
 	): Promise<ApprovedToolResult>;
 	steerActiveTurn(prompt: AcpPromptBlock[]): Promise<boolean>;
+	notifySteerInputQueued(hasPendingMessages: () => boolean): void;
+	isYieldedForSteer(): boolean;
 	abandonParkedTurn(reason?: string): void;
 	isTurnActive(): boolean;
 	getSessionStatus(): {
@@ -167,10 +169,34 @@ export function createAgyNativeProvider(options: AgyNativeProviderOptions): AgyN
 	let pendingLiveSignal: AbortSignal | undefined;
 	let turnActive = false;
 	let activeTurnMessage: AssistantMessage | undefined;
+	let boundInternalOperations = 0;
+	const boundInternalWaiters: Array<() => void> = [];
+	const beginBoundInternalOperation = (): (() => void) => {
+		boundInternalOperations += 1;
+		let ended = false;
+		return () => {
+			if (ended) return;
+			ended = true;
+			boundInternalOperations = Math.max(0, boundInternalOperations - 1);
+			if (boundInternalOperations === 0) {
+				for (const resolve of boundInternalWaiters.splice(0)) resolve();
+			}
+		};
+	};
+	const waitForBoundInternalOperation = async (): Promise<void> => {
+		while (boundInternalOperations > 0) {
+			await new Promise<void>((resolve) => boundInternalWaiters.push(resolve));
+		}
+	};
 	const isTurnActive = (): boolean =>
-		turnActive && (activeTurnMessage?.stopReason === "pending" || activeTurnMessage?.stopReason === "toolUse");
+		(turnActive && (activeTurnMessage?.stopReason === "pending" || activeTurnMessage?.stopReason === "toolUse")) ||
+		bridge.isYieldedForSteer() ||
+		bridge.hasPendingAutonomousWake();
 	const sessions = new SessionManager(
-		{ ...options, isBusy: () => isTurnActive() || (options.isBusy?.() ?? false) },
+		{
+			...options,
+			isBusy: () => isTurnActive() || bridge.hasPendingAutonomousWake() || (options.isBusy?.() ?? false),
+		},
 		createTransport,
 	);
 	const bridge = createTurnBridge(
@@ -180,6 +206,7 @@ export function createAgyNativeProvider(options: AgyNativeProviderOptions): AgyN
 			estimateTokens,
 			protectedGatePaths,
 			mcpSpillDir: options.mcpSpillDir ?? join(options.cacheDir, "mcp-spill"),
+			waitForBoundInternalOperation,
 		},
 		sessions,
 	);
@@ -274,7 +301,7 @@ export function createAgyNativeProvider(options: AgyNativeProviderOptions): AgyN
 		try {
 			await runLiveTurn(sessions, bridge, { writer, message, context, model, streamOptions }, options);
 		} finally {
-			if (message.stopReason !== "toolUse") turnActive = false;
+			if (message.stopReason !== "toolUse" && !bridge.isYieldedForSteer()) turnActive = false;
 		}
 	}
 
@@ -370,6 +397,8 @@ export function createAgyNativeProvider(options: AgyNativeProviderOptions): AgyN
 		},
 		runApprovedTool: bridge.runApprovedTool,
 		steerActiveTurn: bridge.steerActiveTurn,
+		notifySteerInputQueued: bridge.notifySteerInputQueued,
+		isYieldedForSteer: bridge.isYieldedForSteer,
 		abandonParkedTurn,
 		isTurnActive,
 		getSessionStatus: () => sessions.getSessionStatus(),
@@ -420,24 +449,30 @@ export function createAgyNativeProvider(options: AgyNativeProviderOptions): AgyN
 		},
 		async queryUsage(signal?: AbortSignal): Promise<{ text: string; sessionId?: string } | undefined> {
 			if (isTurnActive()) return undefined;
+			const end = beginBoundInternalOperation();
 			try {
 				return await sessions.queryUsage(signal);
 			} finally {
+				end();
 				if (!turnActive) sessions.scheduleIdleRelease();
 			}
 		},
 		async queryBoundUsage(signal?: AbortSignal): Promise<{ text: string; sessionId: string } | undefined> {
 			if (isTurnActive()) return undefined;
+			const end = beginBoundInternalOperation();
 			try {
 				return await sessions.queryBoundUsage(signal);
 			} finally {
+				end();
 				if (!turnActive) sessions.scheduleIdleRelease();
 			}
 		},
 		async availableCommands(signal?: AbortSignal): Promise<readonly AcpAvailableCommand[]> {
+			const end = beginBoundInternalOperation();
 			try {
 				return await sessions.getAvailableCommands(signal);
 			} finally {
+				end();
 				if (!turnActive) sessions.scheduleIdleRelease();
 			}
 		},
@@ -446,9 +481,11 @@ export function createAgyNativeProvider(options: AgyNativeProviderOptions): AgyN
 		},
 		async runAgyCommand(commandText: string, signal?: AbortSignal): Promise<{ text: string; sessionId: string }> {
 			assertIdleForMutation();
+			const end = beginBoundInternalOperation();
 			try {
 				return await sessions.runSlashCommand(commandText, { ensureMcpServers: bridge.ensureMcpServers, signal });
 			} finally {
+				end();
 				if (!turnActive) sessions.scheduleIdleRelease();
 			}
 		},
@@ -479,9 +516,11 @@ export function createAgyNativeProvider(options: AgyNativeProviderOptions): AgyN
 					detail: "Cannot compact Antigravity while a turn is active.",
 				};
 			}
+			const end = beginBoundInternalOperation();
 			try {
 				return await sessions.compactSession({ ...compactOptions, ensureMcpServers: bridge.ensureMcpServers });
 			} finally {
+				end();
 				if (!turnActive) sessions.scheduleIdleRelease();
 			}
 		},

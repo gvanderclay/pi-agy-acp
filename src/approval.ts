@@ -325,6 +325,23 @@ function emptyCompletionText(name: string | undefined, args: Record<string, unkn
 	}
 }
 
+export function renderBackgroundDetachedResult(
+	tool: ToolUpdate | undefined,
+	call?: Pick<HookToolCall, "toolName" | "args">,
+): ApprovedToolResult {
+	const input = isRecord(tool?.rawInput) ? tool.rawInput : {};
+	const output = isRecord(tool?.rawOutput) ? tool.rawOutput : {};
+	const details: ApprovedToolDetails = {};
+	const command = stringArg(input, "CommandLine", "command") ?? stringArg(output, "command") ??
+		(call ? stringArg(call.args, "CommandLine", "command") : undefined) ??
+		(tool?.kind === "execute" && tool.title?.trim() ? tool.title : undefined);
+	const cwd = stringArg(input, "Cwd", "cwd") ?? (call ? stringArg(call.args, "Cwd", "cwd") : undefined) ??
+		stringArg(output, "Cwd", "cwd");
+	if (command) details.command = command;
+	if (cwd) details.cwd = cwd;
+	return { text: "Running in background (tracked in Agy activity).", isError: false, details };
+}
+
 export function renderToolUpdate(update: ToolUpdate | undefined, call?: Pick<HookToolCall, "toolName" | "args">): ApprovedToolResult {
 	if (!update) return { text: "Agy reported no output for this tool call.", isError: false };
 	const status = update.status?.trim().toLowerCase();

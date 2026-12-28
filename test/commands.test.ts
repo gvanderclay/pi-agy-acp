@@ -252,6 +252,7 @@ function makeCtx(overrides: {
 	cwd?: string;
 	idle?: boolean;
 	pending?: boolean;
+	hasUI?: boolean;
 	signal?: AbortSignal;
 	selectResult?: string;
 } = {}) {
@@ -270,7 +271,7 @@ function makeCtx(overrides: {
 			input: async () => undefined,
 		},
 		mode: "tui",
-		hasUI: true,
+		hasUI: overrides.hasUI ?? true,
 		cwd: overrides.cwd ?? "/work",
 		isIdle: () => overrides.idle ?? true,
 		hasPendingMessages: () => overrides.pending ?? false,
@@ -1462,4 +1463,76 @@ test("/agy compact mounts TUI loader with phase updates, Esc cancel, silent CHEC
 		loaderDeps,
 	);
 	assert.match(registeredDescription, /\bcompact\b/);
+});
+
+test("/agy bg and /agy tasks list running and recent ACP tasks and dispatch check/stop actions", async (t) => {
+	// 1) Empty state
+	const { deps: emptyDeps } = stubDeps(t, {
+		getActivitySnapshot: () => ({ running: [], recent: [] }),
+	});
+	const emptyCtx = makeCtx();
+	await handleAgyCommand("bg", emptyCtx.ctx, emptyDeps);
+	assert.match(emptyCtx.notifications.at(-1)?.message ?? "", /No active or recent Antigravity background tasks/i);
+
+	// 2) Headless (!hasUI) listing of running + recent tasks via /agy tasks alias
+	const snapshot = {
+		running: [
+			{
+				id: "tool:cmd-1",
+				kind: "task" as const,
+				title: "npm run test:e2e",
+				command: "npm run test:e2e",
+				status: "running",
+				startedAt: Date.now() - 12_000,
+				lastOutputLine: "14/20 specs passed",
+			},
+		],
+		recent: [
+			{
+				id: "tool:cmd-0",
+				kind: "task" as const,
+				title: "pnpm build",
+				command: "pnpm build",
+				status: "completed",
+				startedAt: Date.now() - 60_000,
+				endedAt: Date.now() - 50_000,
+				exitCode: 0,
+				lastOutputLine: "Build succeeded",
+			},
+		],
+	};
+	const dispatched: string[] = [];
+	const { deps } = stubDeps(t, {
+		getActivitySnapshot: () => snapshot,
+		dispatchTaskPrompt: (prompt: string) => {
+			dispatched.push(prompt);
+		},
+	});
+	const headless = makeCtx({ hasUI: false });
+	const stderrWrites: string[] = [];
+	t.mock.method(process.stderr, "write", (chunk: string | Uint8Array) => {
+		stderrWrites.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+		return true;
+	});
+	await handleAgyCommand("tasks", headless.ctx, deps);
+	const headlessMsg = stderrWrites.join("");
+	assert.match(headlessMsg, /npm run test:e2e/);
+	assert.match(headlessMsg, /14\/20 specs passed/);
+	assert.match(headlessMsg, /pnpm build/);
+
+	// 3) Interactive selection: pick running task -> Stop -> confirm -> dispatches prompt
+	const interactive = makeCtx({ hasUI: true });
+	const selectCalls: string[][] = [];
+	let selectIdx = 0;
+	(interactive.ctx.ui as unknown as Record<string, unknown>).select = async (_title: string, options: string[]) => {
+		selectCalls.push(options);
+		if (selectIdx++ === 0) return options[0]; // pick running task
+		return options.find((opt) => /stop/i.test(opt));
+	};
+	(interactive.ctx.ui as unknown as Record<string, unknown>).confirm = async () => true;
+	await handleAgyCommand("bg", interactive.ctx, deps);
+	assert.equal(selectCalls.length, 2);
+	assert.equal(dispatched.length, 1);
+	assert.match(dispatched[0]!, /manage_task|stop|kill/i);
+	assert.match(dispatched[0]!, /npm run test:e2e/);
 });

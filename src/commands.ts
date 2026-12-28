@@ -32,6 +32,7 @@ import {
 	type LoadedSessionReplay,
 } from "./session-manager.ts";
 import { resolveSideRequestModel } from "./side-requests.ts";
+import type { ActivityItemSnapshot, ActivitySnapshot } from "./activity-widget.ts";
 
 export const AGY_COMMAND_MODES: readonly AgyMode[] = ["default", "accept-edits", "auto", "plan"];
 
@@ -110,6 +111,8 @@ export interface AgyCommandDeps {
 	rendersCompactionCard?: boolean;
 	onCommandContext?: (ctx: ExtensionCommandContext) => void;
 	isDebugEnabled?: () => boolean;
+	getActivitySnapshot?: () => ActivitySnapshot;
+	dispatchTaskPrompt?: (prompt: string) => Promise<void> | void;
 }
 
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
@@ -1166,12 +1169,124 @@ function runLogin(ctx: ExtensionCommandContext, deps: AgyCommandDeps): void {
 	);
 }
 
+function formatTaskActivity(item: ActivityItemSnapshot, running: boolean): string {
+	const elapsed = running
+		? `elapsed ${formatCompactDuration(Date.now() - item.startedAt)}`
+		: item.endedAt !== undefined
+			? `duration ${formatCompactDuration(item.endedAt - item.startedAt)}`
+			: "duration unknown";
+	const target = item.command && item.command !== item.title ? `${item.title} (${item.command})` : item.title;
+	const parts = [`[${item.kind}] ${target}`, item.status, elapsed];
+	if (item.exitCode !== undefined) parts.push(`exit ${item.exitCode}`);
+	if (item.lastOutputLine) parts.push(`last output: ${item.lastOutputLine}`);
+	return parts.join(" — ");
+}
+
+async function runBgTasks(ctx: ExtensionCommandContext, deps: AgyCommandDeps): Promise<void> {
+	const snapshot = deps.getActivitySnapshot?.() ?? { running: [], recent: [] };
+	if (snapshot.running.length === 0 && snapshot.recent.length === 0) {
+		notify(ctx, "No active or recent Antigravity background tasks.");
+		return;
+	}
+	const lines = [
+		...(snapshot.running.length > 0
+			? ["Running:", ...snapshot.running.map((item) => `  ${formatTaskActivity(item, true)}`)]
+			: []),
+		...(snapshot.recent.length > 0
+			? ["Recent:", ...snapshot.recent.map((item) => `  ${formatTaskActivity(item, false)}`)]
+			: []),
+	];
+	if (!ctx.hasUI || typeof ctx.ui.select !== "function") {
+		notify(ctx, `Antigravity background tasks:\n${lines.join("\n")}`);
+		return;
+	}
+	const entries = [
+		...snapshot.running.map((item, index) => ({ item, running: true, label: `${index + 1}. ${formatTaskActivity(item, true)}` })),
+		...snapshot.recent.map((item, index) => ({
+			item,
+			running: false,
+			label: `${snapshot.running.length + index + 1}. ${formatTaskActivity(item, false)}`,
+		})),
+	];
+	const labels = entries.map((entry) => entry.label);
+	const chosen = await ctx.ui.select("Antigravity background tasks", labels, { signal: ctx.signal });
+	if (chosen === undefined) return;
+	const entry = entries.find((candidate) => candidate.label === chosen);
+	if (!entry) return;
+	const { item } = entry;
+	if (!entry.running) {
+		notify(
+			ctx,
+			[
+				`${item.kind}: ${item.title}`,
+				item.command ? `Command: ${item.command}` : undefined,
+				`Status: ${item.status}`,
+				`Duration: ${item.endedAt !== undefined ? formatCompactDuration(item.endedAt - item.startedAt) : "unknown"}`,
+				item.exitCode !== undefined ? `Exit code: ${item.exitCode}` : undefined,
+				item.lastOutputLine ? `Last output: ${item.lastOutputLine}` : undefined,
+			]
+				.filter((line): line is string => line !== undefined)
+				.join("\n"),
+		);
+		return;
+	}
+	const action = await ctx.ui.select(
+		`Task: ${item.title}`,
+		["Inspect details", "Check output (ask Agy)", "Stop task (ask Agy)"],
+		{ signal: ctx.signal },
+	);
+	if (action === undefined) return;
+	const reference = [item.title, item.command && item.command !== item.title ? item.command : undefined, item.id]
+		.filter((value): value is string => Boolean(value))
+		.join(" / ");
+	if (action === "Inspect details") {
+		notify(
+			ctx,
+			[
+				`${item.kind}: ${item.title}`,
+				item.command ? `Command: ${item.command}` : undefined,
+				`Status: ${item.status}`,
+				`Elapsed: ${formatCompactDuration(Date.now() - item.startedAt)}`,
+				item.lastOutputLine ? `Last output: ${item.lastOutputLine}` : undefined,
+			]
+				.filter((line): line is string => line !== undefined)
+				.join("\n"),
+		);
+		return;
+	}
+	if (action === "Check output (ask Agy)") {
+		if (!deps.dispatchTaskPrompt) {
+			notify(ctx, "Task prompt dispatch is unavailable.", "warning");
+			return;
+		}
+		await deps.dispatchTaskPrompt(
+			`Use manage_task to check the status and latest output of this background task: ${reference}.`,
+		);
+		return;
+	}
+	if (action === "Stop task (ask Agy)") {
+		if (typeof ctx.ui.confirm === "function") {
+			const confirmed = await ctx.ui.confirm("Stop background task", `Stop ${item.title}?`);
+			if (!confirmed) return;
+		}
+		if (!deps.dispatchTaskPrompt) {
+			notify(ctx, "Task prompt dispatch is unavailable.", "warning");
+			return;
+		}
+		await deps.dispatchTaskPrompt(
+			`Use manage_task to stop (kill) this background task: ${reference}.`,
+		);
+	}
+}
+
 const AGY_SUBCOMMANDS = [
 	{ name: "status", description: "Show session, context usage, Pi transcript estimate and configuration" },
 	{ name: "doctor", description: "Check ACP, Pi session, permissions, MCP and side model without a model prompt" },
 	{ name: "usage", description: "Show session usage and quota for Pi's ACP profile" },
 	{ name: "mode", description: `Switch Agy mode [${AGY_COMMAND_MODES.join("|")}] [--save]` },
 	{ name: "sessions", description: "List and load Agy sessions for this cwd (with visual replay)" },
+	{ name: "bg", description: "List active and recent Antigravity background tasks; inspect, check output, or stop one" },
+	{ name: "tasks", description: "Alias for /agy bg" },
 	{ name: "commands", description: "List native Antigravity slash commands advertised via ACP" },
 	{ name: "run", description: "Run an advertised native Antigravity slash command (/agy run /<cmd>)" },
 	{ name: "compact", description: "Explicitly compact Antigravity's own conversation checkpoint via ACP /compact" },
@@ -1190,6 +1305,8 @@ const COMMAND_HELP = [
 	"  usage                          Show session usage and quota for Pi's ACP profile (falls back to default CLI account)",
 	`  mode [${AGY_COMMAND_MODES.join("|")}] [--save]  Switch Agy mode for this session (or --save as default)`,
 	"  sessions                       List Agy sessions for this cwd; load one interactively into an empty Pi branch",
+	"  bg                             List active and recent Antigravity background tasks; inspect, check output, or stop one",
+	"  tasks                          Alias for /agy bg",
 	"  commands                       List native Antigravity slash commands advertised over ACP",
 	"  run /<cmd> [args]              Execute an advertised Antigravity slash command on the active session",
 	"  compact                        Explicitly compact Antigravity's conversation checkpoint via ACP /compact",
@@ -1278,6 +1395,10 @@ export async function handleAgyCommand(
 		case "sessions":
 			await runSessions(ctx, deps);
 			return;
+		case "bg":
+		case "tasks":
+			await runBgTasks(ctx, deps);
+			return;
 		case "commands":
 			await runCommands(ctx, deps);
 			return;
@@ -1312,7 +1433,7 @@ export function registerAgyCommands(
 	deps: AgyCommandDeps,
 ): void {
 	pi.registerCommand("agy", {
-		description: "Antigravity: status, doctor, usage, mode, sessions, commands, run, compact, btw, credits, restart, login, logout",
+		description: "Antigravity: status, doctor, usage, mode, sessions, bg/tasks, commands, run, compact, btw, credits, restart, login, logout",
 		getArgumentCompletions: (prefix) =>
 			getAgyArgumentCompletions(prefix, () => deps.handle.getCachedAvailableCommands?.() ?? []),
 		handler: async (args, ctx) => {

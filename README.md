@@ -60,6 +60,7 @@ resolved `agy` binary and profile directory; Pi never runs login for you.
 | `/agy commands` | Lists native Antigravity slash commands advertised via `available_commands_update`. |
 | `/agy run /<cmd> [args]` | Validates `/<cmd>` against Antigravity's advertised commands (with dynamic `<TAB>` completion) and executes it on the active ACP session. |
 | `/agy btw <question>` | Asks a quick side question in a throwaway ACP `session/fork` of the current conversation and immediately closes the fork — zero impact on main history or prompt prefix cache. |
+| `/agy bg` (alias `/agy tasks`) | Lists running and recent ACP background tasks and subagents (with elapsed time, status, and last output line); in interactive mode lets you inspect details or ask Agy to check/stop a running task via `manage_task`. |
 | `/agy credits` | Inspects `useG1Credits` in Pi's isolated Antigravity settings file so paid AI credits aren't spent unexpectedly. |
 | `/agy restart` | Disposes the warm `agy acp` worker while idle so the next turn spawns a fresh process (e.g. after `agy update`) and reconnects via `session/resume`. |
 | `/agy login` | Prints the isolated ACP profile sign-in command (`agy acp --gemini-dir ~/.pi/agent/agy-native --login`) without executing it. |
@@ -265,8 +266,7 @@ the provider starts an ephemeral loopback Streamable HTTP MCP server named
   before Agy sees them (post-mark `/tree` branch summaries are forwarded once).
   When Agy emits `session_info_update.title` for the bound session, unnamed Pi
   sessions are auto-named via `pi.setSessionName()`.
-- **Turn control:** `Esc` cancels the active ACP turn; typing while Agy works
-  sends a steering prompt.
+- **Turn control & background tasks:** `Esc` cancels the active ACP turn. Typing while Agy waits on a background task or subagent yields the Pi stream slice after a short quiet window (`steer_yield`) and delivers your message via concurrent ACP steering without cancelling background work. When Agy backgrounds a `run_command`, `agy_command` detaches immediately so Pi's tool loop stays unblocked. When a background task finishes while Pi is idle, `pi-agy-acp` promotes the autonomous wakeup into a real Pi turn so output streams normally and `pi-gate` can approve follow-up tool calls.
 
 ## Side Requests & `sideRequestModel` Disclosure
 

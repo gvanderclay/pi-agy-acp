@@ -301,7 +301,17 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 	let promptOptions: BuildSystemPromptOptions | undefined;
 	let commandPromptOptions: BuildSystemPromptOptions | undefined;
 
-	const activity = new ActivityWidget();
+	const activity = new ActivityWidget({
+		onTaskFinished: (item) => {
+			if (session?.hasUI) {
+				const code = item.exitCode !== undefined ? ` (exit ${item.exitCode})` : "";
+				session.ui.notify(
+					`Antigravity background ${item.kind} ${item.status}${code}: ${item.title}`,
+					item.status === "failed" ? "warning" : "info",
+				);
+			}
+		},
+	});
 	const planWidget = new PlanWidget();
 	const autonomousCards = new AutonomousCardBuffer({
 		isActiveSession: (piSessionId) => session?.sessionManager.getSessionId() === piSessionId,
@@ -378,6 +388,17 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 		},
 		onAutonomousUpdate: (sessionId, update) => {
 			autonomousCards.push(sessionId, update);
+		},
+		onAutonomousWakeNeeded: (acpSessionId) => {
+			if (!session || !onAgy(session) || !session.isIdle()) return;
+			pi.sendMessage(
+				{
+					customType: "agy-background-wake",
+					content: [{ type: "text", text: `Antigravity background task update (${acpSessionId})` }],
+					display: false,
+				},
+				{ deliverAs: "steer", triggerTurn: true },
+			);
 		},
 		onSessionRetired: (sessionId, reason) => {
 			pi.appendEntry(RETIRED_SESSION_ENTRY_TYPE, { acpSessionIds: [sessionId], reason, unrecoverable: true });
@@ -526,6 +547,10 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 			return { modelRegistry: session.modelRegistry, permission: piPermissionReadiness(session) };
 		},
 		appendEntry: (customType, data) => pi.appendEntry(customType, data),
+		getActivitySnapshot: () => activity.getSnapshot(),
+		dispatchTaskPrompt: (prompt) => {
+			pi.sendUserMessage(prompt, handle.isTurnActive() ? { deliverAs: "steer" } : undefined);
+		},
 		onUsageReport: (event) => pi.events.emit("agy-native:usage", event),
 		onCompacted: (event) => {
 			lastAgyContextUsed = event.contextUsage?.used;
@@ -953,6 +978,9 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("context_with_system", (_event, ctx) => {
+		if (handle.isYieldedForSteer() && !onAgy(ctx)) {
+			handle.abandonParkedTurn("Pi is continuing on another provider.");
+		}
 		// Arm live request for direct agy-native models and Pi 1.11 virtual models that may route to agy-native.
 		if (onAgy(ctx) || ctx.model?.api === "pi-virtual") {
 			bindSession(ctx);
@@ -960,7 +988,23 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 		}
 	});
 
+	pi.on("input", (event, ctx) => {
+		if (
+			onAgy(ctx) &&
+			event.streamingBehavior === "steer" &&
+			typeof ctx.isIdle === "function" &&
+			!ctx.isIdle()
+		) {
+			handle.notifySteerInputQueued(() =>
+				typeof ctx.hasPendingMessages === "function" ? ctx.hasPendingMessages() : false,
+			);
+			return { action: "continue" };
+		}
+		return undefined;
+	});
+
 	pi.on("agent_end", () => {
+		if (handle.isYieldedForSteer()) return;
 		handle.abandonParkedTurn();
 	});
 

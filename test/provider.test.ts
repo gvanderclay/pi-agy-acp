@@ -90,6 +90,7 @@ class MockAcpTransport implements AcpTransport {
 	private seq = 0;
 	private readonly configs = new Map<string, AcpSessionConfig>();
 	private readonly listeners = new Map<string, AcpUpdateListener>();
+	private readonly observers = new Set<(sessionId: string, update: AcpSessionUpdate | undefined, raw: unknown) => void>();
 	promptImpl: (req: AcpPromptCall) => Promise<AcpPromptResult> = async () => ({ stopReason: "end_turn", usage: USAGE });
 
 	async ensureReady(): Promise<AcpAgentInfo> {
@@ -136,8 +137,20 @@ class MockAcpTransport implements AcpTransport {
 		else this.listeners.delete(sessionId);
 	}
 
+	observeSessionUpdates(observer: (sessionId: string, update: AcpSessionUpdate | undefined, raw: unknown) => void) {
+		this.observers.add(observer);
+		return () => this.observers.delete(observer);
+	}
+
 	emit(sessionId: string, update: AcpSessionUpdate) {
-		this.listeners.get(sessionId)?.(update, { sessionId, update });
+		const raw = { sessionId, update };
+		this.listeners.get(sessionId)?.(update, raw);
+		for (const observer of this.observers) observer(sessionId, update, raw);
+	}
+
+	emitRaw(sessionId: string, rawUpdate: Record<string, unknown>) {
+		const raw = { sessionId, update: rawUpdate };
+		for (const observer of this.observers) observer(sessionId, undefined, raw);
 	}
 
 	text(sessionId: string, text: string) {
@@ -1119,6 +1132,275 @@ test("mid-turn retry after a post-tool stall continues the warm ACP session inst
 		const empty = await send([first, parked, result, recovered]);
 		assert.equal(empty.stopReason, "error");
 		assert.equal(empty.errorMessage, "No prompt content found to send to Antigravity.");
+	} finally {
+		await handle.dispose();
+	}
+});
+
+test("runApprovedTool detaches immediately when state_update marks run_command as background", async () => {
+	const { transport, send, handle } = setup();
+	const finishPrompt = deferred<void>();
+	transport.promptImpl = async (req) => {
+		const decision = await transport.hook(
+			{ id: "tc-bg-1", name: "run_command", args: { CommandLine: "sleep 60", WaitMsBeforeAsync: 500 } },
+			req.sessionId,
+		);
+		assert.equal(decision.decision, "auto_approve");
+		transport.emit(req.sessionId, {
+			type: "tool_call",
+			toolCallId: "tc-bg-1",
+			name: "run_command",
+			title: "sleep 60",
+			kind: "execute",
+			status: "in_progress",
+			rawInput: { CommandLine: "sleep 60" },
+			rawOutput: undefined,
+			content: undefined,
+		});
+		transport.emitRaw(req.sessionId, {
+			sessionUpdate: "state_update",
+			state: "running",
+			background: [{ type: "tool_call", toolCallId: "tc-bg-1" }],
+		});
+		await finishPrompt.promise;
+		transport.text(req.sessionId, "Running in background now.");
+		return { stopReason: "end_turn", usage: USAGE };
+	};
+	try {
+		const first = user("run long task", 1);
+		const parked = await send([first]);
+		assert.equal(parked.stopReason, "toolUse");
+
+		const approved = await Promise.race([
+			handle.runApprovedTool("tc-bg-1", undefined),
+			new Promise<never>((_, reject) => setTimeout(() => reject(new Error("runApprovedTool hung on backgrounded command")), 1000)),
+		]);
+		assert.equal(approved.isError, false);
+		assert.match(approved.text, /background/i);
+
+		finishPrompt.resolve();
+		const done = await send([first, parked, toolResult(parked, approved.text, false, 3)]);
+		assert.equal(done.stopReason, "stop");
+		assert.equal(textOf(done), "Running in background now.");
+	} finally {
+		finishPrompt.resolve();
+		await handle.dispose();
+	}
+});
+
+test("runApprovedTool detaches immediately when Agy moves on to emit text while run_command stays non-terminal", async () => {
+	const { transport, send, handle } = setup();
+	const finishPrompt = deferred<void>();
+	transport.promptImpl = async (req) => {
+		const decision = await transport.hook(
+			{ id: "tc-bg-2", name: "run_command", args: { CommandLine: "npm run dev", IsDaemon: true } },
+			req.sessionId,
+		);
+		assert.equal(decision.decision, "auto_approve");
+		transport.emit(req.sessionId, {
+			type: "tool_call",
+			toolCallId: "tc-bg-2",
+			name: "run_command",
+			title: "npm run dev",
+			kind: "execute",
+			status: "in_progress",
+			rawInput: { CommandLine: "npm run dev", IsDaemon: true },
+			rawOutput: undefined,
+			content: undefined,
+		});
+		// Agy moves on to answer the user without ever sending a terminal tool_call_update for tc-bg-2.
+		transport.text(req.sessionId, "Dev server started.");
+		await finishPrompt.promise;
+		return { stopReason: "end_turn", usage: USAGE };
+	};
+	try {
+		const first = user("start dev server", 1);
+		const parked = await send([first]);
+		assert.equal(parked.stopReason, "toolUse");
+
+		const approved = await Promise.race([
+			handle.runApprovedTool("tc-bg-2", undefined),
+			new Promise<never>((_, reject) => setTimeout(() => reject(new Error("runApprovedTool hung after Agy moved on")), 1000)),
+		]);
+		assert.equal(approved.isError, false);
+		assert.match(approved.text, /background/i);
+
+		finishPrompt.resolve();
+		const done = await send([first, parked, toolResult(parked, approved.text, false, 3)]);
+		assert.equal(done.stopReason, "stop");
+		assert.equal(textOf(done), "Dev server started.");
+	} finally {
+		finishPrompt.resolve();
+		await handle.dispose();
+	}
+});
+
+test("quiet-window steer_yield yields an active turn and delivers concurrent ACP steer without cancelling", async () => {
+	const { transport, send, handle } = setup({ steerYieldQuietMs: 25 });
+	const started = deferred<void>();
+	const steered = deferred<void>();
+	transport.promptImpl = async (req) => {
+		if (req.steer) {
+			transport.text(req.sessionId, "Checking lint now.");
+			steered.resolve();
+			return { stopReason: "end_turn", usage: USAGE };
+		}
+		transport.text(req.sessionId, "Starting long job.");
+		transport.emitRaw(req.sessionId, {
+			sessionUpdate: "state_update",
+			state: "running",
+			background: [{ type: "tool_call", toolCallId: "bg-job-1" }],
+		});
+		started.resolve();
+		await steered.promise;
+		return { stopReason: "end_turn", usage: USAGE };
+	};
+	try {
+		const first = user("run long job", 1);
+		const firstTurnPromise = send([first]);
+		await started.promise;
+
+		// User queues a steering message while Agy is waiting on background work.
+		handle.notifySteerInputQueued(() => true);
+
+		const yielded = await Promise.race([
+			firstTurnPromise,
+			new Promise<never>((_, reject) => setTimeout(() => reject(new Error("steer_yield did not yield the active turn")), 1500)),
+		]);
+		assert.equal(yielded.stopReason, "stop");
+		assert.equal(textOf(yielded), "Starting long job.");
+		assert.deepEqual(transport.cancelledSessions, []);
+
+		// Pi immediately flushes the queued steering message into the next streamSimple call.
+		const followUp = await send([first, yielded, user("Also check lint", 2)]);
+		assert.equal(followUp.stopReason, "stop");
+		assert.equal(textOf(followUp), "Checking lint now.");
+		assert.equal(transport.prompts.length, 2);
+		assert.equal(transport.prompts[1]!.steer, true);
+		assert.equal(promptText(transport.prompts[1]!), "Also check lint");
+		assert.deepEqual(transport.cancelledSessions, []);
+	} finally {
+		steered.resolve();
+		await handle.dispose();
+	}
+});
+
+test("steer_yield does not yield if pending steer messages clear before the quiet window expires", async () => {
+	const { transport, send, handle } = setup({ steerYieldQuietMs: 30 });
+	const started = deferred<void>();
+	const release = deferred<void>();
+	transport.promptImpl = async (req) => {
+		transport.text(req.sessionId, "Working.");
+		started.resolve();
+		await release.promise;
+		transport.text(req.sessionId, " Done.");
+		return { stopReason: "end_turn", usage: USAGE };
+	};
+	try {
+		let pending = true;
+		const turnPromise = send([user("work", 1)]);
+		await started.promise;
+		handle.notifySteerInputQueued(() => pending);
+		pending = false;
+		await new Promise((r) => setTimeout(r, 70));
+		release.resolve();
+		const done = await turnPromise;
+		assert.equal(done.stopReason, "stop");
+		assert.equal(textOf(done), "Working. Done.");
+	} finally {
+		release.resolve();
+		await handle.dispose();
+	}
+});
+
+test("autonomous background wakeup parks PreToolUse hook, wakes a Pi turn, approves the tool, and settles without sending a new prompt", async () => {
+	const wakeSessions: string[] = [];
+	const { transport, send, handle } = setup({
+		autonomousWakeAttachTimeoutMs: 2_000,
+		autonomousWakeQuietMs: 40,
+		onAutonomousWakeNeeded: (sessionId: string) => {
+			wakeSessions.push(sessionId);
+		},
+	});
+	try {
+		// Step 1: Normal turn binds session acp-1 and finishes cleanly.
+		transport.promptImpl = async (req) => {
+			transport.text(req.sessionId, "Background job started.");
+			return { stopReason: "end_turn", usage: USAGE };
+		};
+		const first = user("start job", 1);
+		const reply1 = await send([first]);
+		assert.equal(reply1.stopReason, "stop");
+		assert.equal(transport.prompts.length, 1);
+
+		// Step 2: While Pi is idle, Agy wakes autonomously and calls manage_task via pi-gate.
+		const hookDecisionPromise = transport.hook(
+			{ id: "tc-wake-1", name: "manage_task", args: { Action: "status", TaskId: "task-1" } },
+			"acp-1",
+		);
+		await new Promise((r) => setTimeout(r, 20));
+		assert.deepEqual(wakeSessions, ["acp-1"]);
+
+		// Step 3: Pi triggers a wake turn. It should attach to the autonomous burst without calling session/prompt.
+		const wakeMsg = user("Antigravity background task update", 2);
+		const parked = await send([first, reply1, wakeMsg]);
+		assert.equal(parked.stopReason, "toolUse");
+		assert.equal(transport.prompts.length, 1);
+
+		// Step 4: Pi approves the tool call, Agy emits final autonomous text, and the wake turn settles.
+		const approvedPromise = handle.runApprovedTool("tc-wake-1", undefined);
+		const decision = await hookDecisionPromise;
+		assert.equal(decision.decision, "auto_approve");
+		transport.emit("acp-1", {
+			type: "tool_call_update",
+			toolCallId: "tc-wake-1",
+			name: "manage_task",
+			title: "manage_task",
+			status: "completed",
+			rawInput: { Action: "status", TaskId: "task-1" },
+			rawOutput: "exited 0",
+			content: undefined,
+		});
+		const approved = await approvedPromise;
+		assert.equal(approved.isError, false);
+
+		const resumePromise = send([first, reply1, wakeMsg, parked, toolResult(parked, approved.text, false, 3)]);
+		transport.text("acp-1", "Background job succeeded.");
+		const done = await resumePromise;
+		assert.equal(done.stopReason, "stop");
+		assert.equal(textOf(done), "Background job succeeded.");
+		assert.equal(transport.prompts.length, 1);
+	} finally {
+		await handle.dispose();
+	}
+});
+
+test("autonomous wakeup denies parked PreToolUse hook and falls back to onAutonomousUpdate if Pi does not attach in time", async () => {
+	const autonomousTexts: string[] = [];
+	const { transport, send, handle } = setup({
+		autonomousWakeAttachTimeoutMs: 40,
+		onAutonomousWakeNeeded: () => {
+			// Intentionally do not start a Pi wake turn.
+		},
+		onAutonomousUpdate: (_sid, update) => {
+			if (update?.type === "agent_message_chunk") autonomousTexts.push(update.text);
+		},
+	});
+	try {
+		transport.promptImpl = async (req) => {
+			transport.text(req.sessionId, "Bound.");
+			return { stopReason: "end_turn", usage: USAGE };
+		};
+		await send([user("bind", 1)]);
+
+		transport.text("acp-1", "Finished quietly.");
+		const decision = await transport.hook(
+			{ id: "tc-wake-timeout", name: "run_command", args: { CommandLine: "echo hi" } },
+			"acp-1",
+		);
+		assert.equal(decision.decision, "deny");
+		assert.match(decision.reason ?? "", /No Pi turn/i);
+		assert.deepEqual(autonomousTexts, ["Finished quietly."]);
 	} finally {
 		await handle.dispose();
 	}

@@ -64,7 +64,9 @@ export async function runLiveTurn(
 			return;
 		}
 		if (await bridge.resumeParkedTurn(turn)) return;
+		if (bridge.hasPendingAutonomousWake() && (await bridge.attachAutonomousWake(turn))) return;
 		let userBlocks = userMessagesToPromptBlocks(continuity.unseenUsers, options);
+		if (bridge.isYieldedForSteer() && (await bridge.resumeYieldedTurn(turn, userBlocks))) return;
 		if (userBlocks.length === 0) {
 			// Pi auto-retries mid-turn errors (e.g. watchdog stall, 503/429) by omitting the failed
 			// step and re-invoking with the transcript ending at toolUse + toolResult. The warm ACP

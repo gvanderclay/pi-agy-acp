@@ -700,3 +700,84 @@ test("provider falls back to turn-listener activity when the transport cannot ob
 	assert.equal(busyDuringTurn, true);
 	assert.equal(widget.isBusy(), false);
 });
+
+test("ActivityWidget tracks recent finished tasks, last output line, exit code, getSnapshot(), and onTaskFinished", (t) => {
+	enableClock(t);
+	const finished: Array<{ id: string; kind: string; title: string; status: string; exitCode?: number; lastOutputLine?: string }> = [];
+	const { host } = setup();
+	const widget = new ActivityWidget({
+		onTaskFinished: (item) => finished.push(item),
+	});
+	t.after(() => widget.dispose());
+	widget.attach(host);
+	widget.setSession("acp-1");
+
+	widget.handleUpdate("acp-1", {
+		sessionUpdate: "tool_call",
+		toolCallId: "cmd-1",
+		name: "run_command",
+		title: "npm test",
+		status: "in_progress",
+		rawInput: { CommandLine: "npm test" },
+	});
+	widget.handleUpdate("acp-1", {
+		sessionUpdate: "state_update",
+		state: "idle",
+		background: [{ type: "tool_call", toolCallId: "cmd-1" }],
+	});
+	widget.handleUpdate("acp-1", {
+		sessionUpdate: "tool_call_update",
+		toolCallId: "cmd-1",
+		status: "in_progress",
+		rawOutput: { output: "starting...\n\x1b[32m42 tests passed\x1b[0m\n" },
+	});
+
+	const runningSnap = widget.getSnapshot();
+	assert.equal(runningSnap.running.length, 1);
+	assert.equal(runningSnap.running[0]!.id, "tool:cmd-1");
+	assert.equal(runningSnap.running[0]!.lastOutputLine, "42 tests passed");
+	assert.equal(runningSnap.recent.length, 0);
+
+	t.mock.timers.tick(5_000);
+	widget.handleUpdate("acp-1", {
+		sessionUpdate: "tool_call_update",
+		toolCallId: "cmd-1",
+		status: "completed",
+		rawOutput: { exit_code: 0, output: "All done\n" },
+	});
+
+	const afterSnap = widget.getSnapshot();
+	assert.equal(afterSnap.running.length, 0);
+	assert.equal(afterSnap.recent.length, 1);
+	assert.equal(afterSnap.recent[0]!.id, "tool:cmd-1");
+	assert.equal(afterSnap.recent[0]!.status, "completed");
+	assert.equal(afterSnap.recent[0]!.exitCode, 0);
+	assert.equal(afterSnap.recent[0]!.lastOutputLine, "All done");
+	assert.equal(finished.length, 1);
+	assert.equal(finished[0]!.id, "tool:cmd-1");
+	assert.equal(finished[0]!.exitCode, 0);
+
+	// Ring buffer caps recent history at 10 entries, newest first.
+	for (let i = 2; i <= 13; i++) {
+		const id = `cmd-${i}`;
+		widget.handleUpdate("acp-1", {
+			sessionUpdate: "tool_call",
+			toolCallId: id,
+			name: "run_command",
+			title: `job ${i}`,
+			status: "in_progress",
+			rawInput: { CommandLine: `job ${i}`, IsDaemon: true },
+		});
+		widget.handleUpdate("acp-1", {
+			sessionUpdate: "tool_call_update",
+			toolCallId: id,
+			status: i === 13 ? "failed" : "completed",
+			rawOutput: { exit_code: i === 13 ? 1 : 0 },
+		});
+	}
+	const capped = widget.getSnapshot();
+	assert.equal(capped.recent.length, 10);
+	assert.equal(capped.recent[0]!.id, "tool:cmd-13");
+	assert.equal(capped.recent[0]!.status, "failed");
+	assert.equal(capped.recent[0]!.exitCode, 1);
+});
