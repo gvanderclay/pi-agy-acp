@@ -301,17 +301,7 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 	let promptOptions: BuildSystemPromptOptions | undefined;
 	let commandPromptOptions: BuildSystemPromptOptions | undefined;
 
-	const activity = new ActivityWidget({
-		onTaskFinished: (item) => {
-			if (session?.hasUI) {
-				const code = item.exitCode !== undefined ? ` (exit ${item.exitCode})` : "";
-				session.ui.notify(
-					`Antigravity background ${item.kind} ${item.status}${code}: ${item.title}`,
-					item.status === "failed" ? "warning" : "info",
-				);
-			}
-		},
-	});
+	const activity = new ActivityWidget();
 	const planWidget = new PlanWidget();
 	const autonomousCards = new AutonomousCardBuffer({
 		isActiveSession: (piSessionId) => session?.sessionManager.getSessionId() === piSessionId,
@@ -364,6 +354,7 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 		onTraceUpdate: traceWriter,
 		isBusy: () => activity.isBusy(),
 		onActivityUpdate: (sessionId, raw) => activity.handleUpdate(sessionId, raw),
+		onToolDetached: (sessionId, toolCallId, command) => activity.markBackgroundTool(sessionId, toolCallId, command),
 		onActivitySession: (sessionId) => {
 			activity.setSession(sessionId);
 			planWidget.setSession(sessionId);

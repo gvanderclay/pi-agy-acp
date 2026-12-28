@@ -102,6 +102,8 @@ export interface TurnBridgeOptions {
 	) => AcpElicitationResponse | Promise<AcpElicitationResponse>;
 	/** Observes raw ACP `session/update` params for read-only activity display. */
 	onActivityUpdate?: (sessionId: string, raw: unknown) => void;
+	/** Notifies activity tracking when a running `run_command` detaches to the background. */
+	onToolDetached?: (sessionId: string, toolCallId: string, command?: string) => void;
 	/** Binds activity display to the Agy session of the active Pi branch. */
 	onActivitySession?: (sessionId: string) => void;
 	/** Clears activity display when a turn fails, is abandoned, or is no longer observable. */
@@ -468,6 +470,13 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 		const waiters = bridge.toolWaiters.get(toolCallId);
 		bridge.toolWaiters.delete(toolCallId);
 		for (const wake of waiters ?? []) wake(DETACHED_TOOL);
+		const tool = bridge.tools.get(toolCallId);
+		const rawInput = isRecord(tool?.rawInput) ? tool.rawInput : undefined;
+		const command =
+			(typeof rawInput?.CommandLine === "string" && rawInput.CommandLine) ||
+			(typeof rawInput?.command === "string" && rawInput.command) ||
+			tool?.title;
+		options.onToolDetached?.(bridge.sessionId, toolCallId, command);
 		updateWorkingStatus(bridge);
 		if (bridge.autonomousWake) scheduleAutonomousQuiet(bridge);
 	};

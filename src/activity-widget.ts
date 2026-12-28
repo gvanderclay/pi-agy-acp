@@ -373,6 +373,36 @@ export class ActivityWidget {
 		return this.displayItems().length > 0;
 	}
 
+	/** Marks a running tool (e.g. a WaitMsBeforeAsync detached `run_command`) as a live background task. */
+	markBackgroundTool(sessionId: string, toolCallId: string, command?: string): void {
+		if (!this.activeSessionId || sessionId !== this.activeSessionId || !toolCallId || this.finishedToolIds.has(toolCallId)) {
+			return;
+		}
+		const now = Date.now();
+		const existing = this.toolStates.get(toolCallId);
+		if (existing) {
+			existing.explicitKind ??= "task";
+			existing.updatedAt = now;
+			if (!existing.title && command) existing.title = command;
+		} else {
+			this.toolStates.set(toolCallId, {
+				id: toolCallId,
+				name: "run_command",
+				...(command ? { title: command, rawInput: { CommandLine: command } } : {}),
+				status: "in_progress",
+				startedAt: now,
+				updatedAt: now,
+				explicitKind: "task",
+			});
+		}
+		const key = `tool:${toolCallId}`;
+		if (!this.background.has(key)) {
+			const startedAt = this.toolStates.get(toolCallId)?.startedAt ?? now;
+			this.background.set(key, { type: "tool_call", startedAt });
+		}
+		this.sync();
+	}
+
 	/** Current running work and recently finished tracked tasks (newest first). */
 	getSnapshot(): ActivitySnapshot {
 		return {
@@ -695,25 +725,24 @@ export class ActivityWidget {
 		this.ensureTimer();
 
 		const lines = this.renderLines(items);
-		const status = `agy ⏳ ${items.length}`;
 		if (!this.ui) return;
 		if (!sameLines(lines, this.lastWidgetLines)) {
 			this.ui.setWidget(ACTIVITY_WIDGET_KEY, lines);
 			this.lastWidgetLines = lines;
-		}
-		if (status !== this.lastStatusText) {
-			this.ui.setStatus(ACTIVITY_STATUS_KEY, status);
-			this.lastStatusText = status;
 		}
 	}
 
 	private renderLines(items: readonly DisplayItem[]): string[] {
 		const now = Date.now();
 		const shown = items.slice(0, this.maxItems);
-		const lines = [`Agy activity (${items.length})`];
+		const lines = [`⏳ Antigravity background (${items.length}) · type to chat · /agy bg`];
 		for (const item of shown) {
 			const label = item.kind === "subagent" ? "subagent" : "task";
-			lines.push(`  ${label}: ${item.title} · ${item.status} · ${formatDuration(now - item.startedAt)}`);
+			const statusSuffix = item.status !== "running" ? ` · ${item.status}` : "";
+			lines.push(`  ● ${label}  ${formatDuration(now - item.startedAt)}  ${item.title}${statusSuffix}`);
+			if (item.lastOutputLine) {
+				lines.push(`    └ ${item.lastOutputLine}`);
+			}
 		}
 		if (items.length > shown.length) lines.push(`  +${items.length - shown.length} more`);
 		return lines;
