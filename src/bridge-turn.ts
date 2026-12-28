@@ -527,10 +527,24 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 		return false;
 	};
 
-	const detachWaitingCommands = (bridge: ActiveBridge, exceptId?: string): void => {
+	const isWaitingRunCommand = (bridge: ActiveBridge, toolCallId: string): boolean => {
+		const tool = bridge.tools.get(toolCallId);
+		if (tool && isTerminalTool(tool)) return false;
+		const acpName = tool?.name?.trim();
+		const toolName = acpName ? acpName : bridge.awaitingResults.get(toolCallId)?.call.toolName;
+		return toolName === "run_command";
+	};
+
+	const detachWaitingCommands = (
+		bridge: ActiveBridge,
+		options?: { exceptId?: string; explicitOnly?: boolean },
+	): void => {
 		for (const toolCallId of [...bridge.toolWaiters.keys()]) {
-			if (toolCallId === exceptId) continue;
-			if (!isExplicitBackgroundTool(bridge, toolCallId)) continue;
+			if (toolCallId === options?.exceptId) continue;
+			if (options?.explicitOnly ? !isExplicitBackgroundTool(bridge, toolCallId) : !isWaitingRunCommand(bridge, toolCallId)) {
+				continue;
+			}
+			rememberPersistentBackgroundTool(bridge.sessionId, bridge.transport, toolCallId);
 			detachTool(bridge, toolCallId);
 		}
 	};
@@ -1205,7 +1219,12 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 			return;
 		}
 		if (update.type === "tool_call" || update.type === "tool_call_update") {
-			if (update.type === "tool_call") detachWaitingCommands(bridge, update.toolCallId);
+			if (update.type === "tool_call") {
+				detachWaitingCommands(bridge, {
+					exceptId: update.toolCallId,
+					explicitOnly: bridge.awaitingResults.has(update.toolCallId),
+				});
+			}
 			bridge.retryStatus = null;
 			bridge.logMonitor?.noteProgress();
 			armSilenceStatus(bridge);

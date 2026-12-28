@@ -1235,6 +1235,71 @@ test("runApprovedTool detaches immediately when Agy moves on to emit text while 
 	}
 });
 
+test("runApprovedTool detaches non-daemon WaitMsBeforeAsync run_command when Agy moves on to text without state_update", async () => {
+	const { transport, send, handle } = setup({ steerYieldQuietMs: 25 });
+	const steered = deferred<void>();
+	const textEmitted = deferred<void>();
+	transport.promptImpl = async (req) => {
+		if (req.steer) {
+			transport.text(req.sessionId, "MANGO");
+			steered.resolve();
+			return { stopReason: "end_turn", usage: USAGE };
+		}
+		const decision = await transport.hook(
+			{ id: "tc-bg-waitms", name: "run_command", args: { CommandLine: "sleep 30", WaitMsBeforeAsync: 500 } },
+			req.sessionId,
+		);
+		assert.equal(decision.decision, "auto_approve");
+		transport.emit(req.sessionId, {
+			type: "tool_call",
+			toolCallId: "tc-bg-waitms",
+			name: "run_command",
+			title: "sleep 30",
+			kind: "execute",
+			status: "in_progress",
+			rawInput: { CommandLine: "sleep 30", WaitMsBeforeAsync: 500 },
+			rawOutput: undefined,
+			content: undefined,
+		});
+		// Real agy 1.6.4 auto-backgrounds past WaitMsBeforeAsync and emits text without IsDaemon or state_update.
+		transport.text(req.sessionId, "Started 30s background command.");
+		textEmitted.resolve();
+		await steered.promise;
+		return { stopReason: "end_turn", usage: USAGE };
+	};
+	try {
+		const first = user("run 30s job", 1);
+		const parked = await send([first]);
+		assert.equal(parked.stopReason, "toolUse");
+
+		const approved = await Promise.race([
+			handle.runApprovedTool("tc-bg-waitms", undefined),
+			new Promise<never>((_, reject) => setTimeout(() => reject(new Error("runApprovedTool hung on WaitMsBeforeAsync background command")), 1000)),
+		]);
+		assert.equal(approved.isError, false);
+		assert.match(approved.text, /background/i);
+
+		const resumePromise = send([first, parked, toolResult(parked, approved.text, false, 3)]);
+		await textEmitted.promise;
+		handle.notifySteerInputQueued(() => true);
+
+		const yielded = await Promise.race([
+			resumePromise,
+			new Promise<never>((_, reject) => setTimeout(() => reject(new Error("steer_yield did not fire after detached WaitMsBeforeAsync command")), 1500)),
+		]);
+		assert.equal(yielded.stopReason, "stop");
+		assert.equal(textOf(yielded), "Started 30s background command.");
+
+		const steeredReply = await send([first, parked, toolResult(parked, approved.text, false, 3), yielded, user("hello", 4)]);
+		assert.equal(steeredReply.stopReason, "stop");
+		assert.equal(textOf(steeredReply), "MANGO");
+		assert.equal(transport.prompts.at(-1)?.steer, true);
+	} finally {
+		steered.resolve();
+		await handle.dispose();
+	}
+});
+
 test("quiet-window steer_yield yields an active turn and delivers concurrent ACP steer without cancelling", async () => {
 	const { transport, send, handle } = setup({ steerYieldQuietMs: 25 });
 	const started = deferred<void>();
