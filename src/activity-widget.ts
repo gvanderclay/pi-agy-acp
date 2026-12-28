@@ -728,54 +728,40 @@ export class ActivityWidget {
 		const now = Date.now();
 		const shown = items.slice(0, this.maxItems);
 		const rows = shown.map((item) => ({
-			label: item.kind === "subagent" ? "subagent" : "task",
+			kind: item.kind,
 			runtime: formatDuration(now - item.startedAt),
 			title: item.status !== "running" ? `${item.title} (${item.status})` : item.title,
-			line: item.lastOutputLine,
 		}));
 		const total = items.length;
 		const signature = [
 			String(total),
-			...rows.map((r) => `${r.label}\t${r.runtime}\t${r.title}\t${r.line ?? ""}`),
+			...rows.map((r) => `${r.kind}\t${r.runtime}\t${r.title}`),
 		];
 		if (!this.ui) return;
 		if (!sameLines(signature, this.lastWidgetLines)) {
-			this.ui.setWidget(
-				ACTIVITY_WIDGET_KEY,
-				(_tui, theme) => ({
-					render: (width: number): string[] => this.draw(rows, total, width, theme),
-					invalidate(): void {},
-				}),
-				{ placement: "belowEditor" },
-			);
+			this.ui.setWidget(ACTIVITY_WIDGET_KEY, (_tui, theme) => ({
+				render: (width: number): string[] => this.draw(rows, total, width, theme),
+				invalidate(): void {},
+			}));
 			this.lastWidgetLines = signature;
 		}
 	}
 
 	private draw(
-		rows: ReadonlyArray<{ label: string; runtime: string; title: string; line?: string }>,
+		rows: ReadonlyArray<{ kind: ActivityKind; runtime: string; title: string }>,
 		total: number,
 		width: number,
 		theme: Theme,
 	): string[] {
 		const safeWidth = Math.max(20, width);
-		const title = "Background tasks";
-		const status = `${total} running`;
-		const gap = Math.max(1, safeWidth - title.length - status.length - 2);
-		const lines = [` ${theme.bold(title)}${" ".repeat(gap)}${theme.fg("accent", status)}`];
+		const lines = [theme.fg("muted", `Background tasks (${total})`)];
 		for (const entry of rows) {
-			const labelText = entry.label.padEnd(8);
-			const runtimeText = entry.runtime.padStart(7);
-			const prefixVisibleLen = 2 + labelText.length + 2 + runtimeText.length + 2;
-			const prefix = `  ${theme.fg("accent", labelText)}  ${theme.fg("muted", runtimeText)}  `;
-			lines.push(prefix + entry.title);
-			if (entry.line) {
-				const indent = " ".repeat(Math.min(prefixVisibleLen, Math.floor(safeWidth / 3)));
-				lines.push(indent + theme.fg("dim", `└ ${entry.line}`));
-			}
+			const runtimeText = entry.runtime.padStart(4);
+			const text = entry.kind === "subagent" ? `subagent: ${entry.title}` : entry.title;
+			lines.push(`  ${theme.fg("dim", runtimeText)}  ${theme.fg("muted", text)}`);
 		}
 		if (total > rows.length) {
-			lines.push(theme.fg("muted", `  +${total - rows.length} more running • /agy bg`));
+			lines.push(theme.fg("dim", `  +${total - rows.length} more`));
 		}
 		return lines.map((line) => truncateAnsiLine(line, safeWidth));
 	}
