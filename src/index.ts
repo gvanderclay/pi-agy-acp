@@ -5,9 +5,11 @@
 
 import { createRequire } from "node:module";
 import { join } from "node:path";
+import { aborted } from "node:util";
 import type { Message, Model } from "@earendil-works/pi-ai";
 import {
 	getAgentDir,
+	parseArgs,
 	type AgentToolUpdateCallback,
 	type BuildSystemPromptOptions,
 	type ExtensionAPI,
@@ -795,12 +797,16 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 	const bindSession = (ctx: ExtensionContext, start?: SessionStartEvent): void => {
 		const piSessionId = ctx.sessionManager.getSessionId();
 		if (session?.sessionManager.getSessionId() === piSessionId) return;
-		if (start?.reason === "fork") {
+		// Pi 1.10–1.12 dist/main.js creates --fork sessions before the initial runtime,
+		// so they emit "startup", not "fork". Only consult argv for that initial session.
+		const cliFork = start?.reason === "startup" &&
+			ctx.sessionManager.getHeader()?.parentSession && parseArgs(process.argv.slice(2)).fork;
+		if (start?.reason === "fork" || cliFork) {
 			const ids = [...new Set(agyEntryMarks(ctx.sessionManager.getEntries()).map((mark) => mark.acpSessionId))];
 			if (ids.length > 0) pi.appendEntry(RETIRED_SESSION_ENTRY_TYPE, { acpSessionIds: ids });
 		} else if (!start && agyEntryMarks(ctx.sessionManager.getEntries()).length > 0) {
-			// Only session_start can distinguish inherited marks from a resumed child.
-			// Pi's SessionManager.createBranchedSession omits parentSession for in-memory forks.
+			// A new fork can inherit even its parent's retirement entries. In-memory forks
+			// also lack parentSession (Pi SessionManager.createBranchedSession).
 			const header = ctx.sessionManager.getHeader();
 			if (!header || header.parentSession || !ctx.sessionManager.getSessionFile()) return;
 		}
@@ -819,9 +825,14 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 		if (onAgy(ctx)) warnAgySafetyNotices(ctx);
 	};
 
+	const startup = Promise.withResolvers<void>();
 	pi.on("session_start", (event, ctx) => {
-		bindSession(ctx, event);
-		syncTools(onAgy(ctx));
+		try {
+			bindSession(ctx, event);
+			syncTools(onAgy(ctx));
+		} finally {
+			startup.resolve();
+		}
 	});
 
 	pi.on("session_before_switch", (_event, ctx) => {
@@ -968,14 +979,20 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 		syncTools(onAgy(ctx));
 	});
 
-	pi.on("context_with_system", (_event, ctx) => {
+	pi.on("context_with_system", async (_event, ctx) => {
 		if (handle.isYieldedForSteer() && !onAgy(ctx)) {
 			handle.abandonParkedTurn("Pi is continuing on another provider.");
 		}
 		// Arm live request for direct agy-native models and Pi 1.11 virtual models that may route to agy-native.
 		if (onAgy(ctx) || ctx.model?.api === "pi-virtual") {
 			bindSession(ctx);
-			handle.expectLiveRequest(ctx.signal);
+			const signal = ctx.signal;
+			if (!session && signal) {
+				// Pi awaits this hook before streaming. Let session_start settle fork ownership first.
+				await Promise.race([startup.promise, aborted(signal, ctx)]);
+				if (!session || signal.aborted || ctx.signal !== signal) return;
+			}
+			handle.expectLiveRequest(signal);
 		}
 	});
 
@@ -1011,6 +1028,7 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 
 	pi.on("session_shutdown", async () => {
 		session = undefined;
+		startup.resolve();
 		promptOptions = undefined;
 		commandPromptOptions = undefined;
 		readySessions.clear();

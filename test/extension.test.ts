@@ -147,12 +147,46 @@ process.stdin.on("data", (chunk) => {
 
 for (const delayed of [false, true]) {
 	for (const sideRequestModel of [undefined, "fake/model"]) {
-		test(`Pi sends the first delegate task to ACP (${delayed ? "delayed" : "normal"} startup, sideRequestModel: ${sideRequestModel ?? "unset"})`, (t) =>
-			checkDelegateStartup(t, delayed, sideRequestModel));
+		test(`Pi sends the first delegate task to ACP (${delayed ? "delayed" : "normal"} startup, sideRequestModel: ${sideRequestModel ?? "unset"})`, async (t) => {
+			const run = delegateStartup(t, sideRequestModel);
+			const first = await run(["--session-id", "delegate"], { delayed });
+			assert.deepEqual(first.calls, ["session/new", "session/prompt:parent"]);
+		});
 	}
 }
 
-async function checkDelegateStartup(t: TestContext, delayed: boolean, sideRequestModel: string | undefined) {
+test("a completed Pi fork resumes its own ACP conversation even during session_start", async (t) => {
+	const run = delegateStartup(t, "fake/model");
+	const parent = await run(["--session-id", "delegate"]);
+	const child = await run(["--session", parent.file], { clone: true });
+	assert.deepEqual(child.calls, ["session/fork:parent", "session/prompt:child"]);
+	for (const delayed of [false, true]) {
+		const resumed = await run(["--session", child.file], { delayed });
+		assert.deepEqual(resumed.calls, ["session/resume:child", "session/prompt:child"]);
+	}
+	await t.test("cancellation unblocks the waiting turn without contacting ACP", async () => {
+		const cancelled = await run(["--session", child.file], { cancel: true });
+		assert.deepEqual(cancelled.calls, []);
+	});
+});
+
+test("a new fork never resumes an inherited ACP conversation, even when its source is a fork", async (t) => {
+	const run = delegateStartup(t);
+	const parent = await run(["--session-id", "delegate"]);
+	const child = await run(["--session", parent.file], { clone: true });
+	for (const [name, args, options] of [
+		["CLI --fork", ["--fork", child.file], {}],
+		["delayed CLI --fork", ["--fork", child.file], { delayed: true }],
+		["delayed RPC clone", ["--session", child.file], { delayed: true, clone: true }],
+	] as const) {
+		await t.test(name, async () => {
+			const fork = await run(args, options);
+			assert.deepEqual(fork.calls, ["session/fork:child", "session/prompt:grandchild"]);
+		});
+	}
+});
+
+function delegateStartup(t: TestContext, sideRequestModel?: string) {
 	const dir = mkdtempSync(join(tmpdir(), "pi-agy-delegate-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const task = "[delegate] Inspect the project layout.";
@@ -162,13 +196,22 @@ async function checkDelegateStartup(t: TestContext, delayed: boolean, sideReques
 	// pi-session-mail 0.8.0 (src/index.ts) scans on setImmediate. Squire 0.41.1
 	// (src/task-replies.ts) can then send the task while its next session_start
 	// handler awaits currentWindow() (src/index.ts). A second immediate models that I/O.
-	writeFileSync(probe, `export default function (pi) {
-	pi.on("session_start", () => {
+	writeFileSync(probe, `import { writeFileSync } from "node:fs";
+export default function (pi) {
+	pi.on("session_start", (event, ctx) => {
+		if (process.env.CLONE && event.reason !== "fork") return;
+		writeFileSync("session-path", ctx.sessionManager.getSessionFile());
 		setImmediate(() => pi.sendUserMessage(${JSON.stringify(task)}, { deliverAs: "steer" }));
 	});
-	if (${delayed}) pi.on("session_start", () => new Promise((resolve) => setImmediate(resolve)));
+	if (process.env.DELAY) pi.on("session_start", () => new Promise((resolve) => setImmediate(resolve)));
+	if (process.env.CANCEL) {
+		const settled = Promise.withResolvers();
+		pi.on("session_start", () => settled.promise);
+		pi.on("agent_settled", () => settled.resolve());
+	}
 	pi.on("context_with_system", (_, ctx) => {
 		if (!ctx.modelRegistry.find("fake", "model")) throw new Error("Missing fake/model");
+		if (process.env.CANCEL) setImmediate(() => ctx.abort());
 	});
 	pi.on("agent_settled", (_, ctx) => ctx.shutdown());
 }`);
@@ -179,10 +222,15 @@ import { appendFileSync } from "node:fs";
 const send = (message) => console.log(JSON.stringify({ jsonrpc: "2.0", ...message }));
 for await (const line of createInterface({ input: process.stdin })) {
 	const { method, id, params } = JSON.parse(line);
-	if (method === "initialize") send({ id, result: { protocolVersion: 1, agentCapabilities: {}, authMethods: [] } });
-	else if (method === "session/new") send({ id, result: { sessionId: "delegate-session" } });
+	if (["session/new", "session/fork", "session/resume", "session/prompt"].includes(method)) {
+		appendFileSync("calls.jsonl", JSON.stringify({ method, sessionId: params.sessionId, prompt: params.prompt }) + "\\n");
+	}
+	if (method === "initialize") send({ id, result: { protocolVersion: 1, authMethods: [],
+		agentCapabilities: { sessionCapabilities: { fork: {}, resume: {}, close: {} } } } });
+	else if (method === "session/new") send({ id, result: { sessionId: "parent" } });
+	else if (method === "session/fork") send({ id, result: { sessionId: params.sessionId === "parent" ? "child" : "grandchild" } });
+	else if (method === "session/resume") send({ id, result: {} });
 	else if (method === "session/prompt") {
-		appendFileSync("prompts.jsonl", JSON.stringify(params.prompt) + "\\n");
 		send({ method: "session/update", params: { sessionId: params.sessionId, update: {
 			sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Task received" },
 		} } });
@@ -190,25 +238,40 @@ for await (const line of createInterface({ input: process.stdin })) {
 	} else if (method === "session/close") send({ id, result: {} });
 }
 `, { mode: 0o755 });
-	const { stdout } = await promisify(execFile)(piCli, [
-		"--mode", "rpc", "--session-id", "delegate", "--no-extensions", "--no-skills", "--no-context-files",
-		"-e", join(root, "test/fixtures/fake-model.ts"), "-e", probe, "-e", join(root, "src/index.ts"),
-		"--model", "agy-native/gemini-helium",
-	], {
-		cwd: dir,
-		env: { PATH: process.env.PATH, HOME: dir, PI_CODING_AGENT_DIR: dir, PI_AGY_ACP_BIN: agy,
-			FAKE_MODEL_TOOLS_OUT: sideLog, PI_OFFLINE: "1" },
-		timeout: 15_000,
-		signal: t.signal,
-	});
-	const events = stdout.trim().split("\n").map((line) => JSON.parse(line));
-	assert.deepEqual(events.filter((event) => event.type === "extension_error"), []);
-	const reply = events.find((event) => event.type === "message_end" && event.message.role === "assistant")?.message;
-	assert.equal(reply?.stopReason, "stop", reply?.errorMessage);
-	assert.equal(existsSync(sideLog), false, "the delegate task leaked to the side model");
-	assert.deepEqual(reply.content, [{ type: "text", text: "Task received" }]);
-	const prompts = readFileSync(join(dir, "prompts.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
-	assert.deepEqual(prompts, [[{ type: "text", text: task }]]);
+	return async (args: readonly string[], { delayed = false, clone = false, cancel = false } = {}) => {
+		const log = join(dir, "calls.jsonl");
+		writeFileSync(log, "");
+		const run = promisify(execFile)(piCli, [
+			"--mode", "rpc", ...args, "--no-extensions", "--no-skills", "--no-context-files",
+			"-e", join(root, "test/fixtures/fake-model.ts"), "-e", probe, "-e", join(root, "src/index.ts"),
+			"--model", "agy-native/gemini-helium",
+		], {
+			cwd: dir,
+			env: { PATH: process.env.PATH, HOME: dir, PI_CODING_AGENT_DIR: dir, PI_AGY_ACP_BIN: agy,
+				FAKE_MODEL_TOOLS_OUT: sideLog, PI_OFFLINE: "1",
+				DELAY: delayed ? "1" : "", CLONE: clone ? "1" : "", CANCEL: cancel ? "1" : "" },
+			timeout: 15_000,
+			signal: t.signal,
+		});
+		if (clone) run.child.stdin?.write('{"type":"clone"}\n');
+		const { stdout } = await run;
+		const events = stdout.trim().split("\n").map((line) => JSON.parse(line));
+		assert.deepEqual(events.filter((event) => event.type === "extension_error" || event.success === false), []);
+		const reply = events.find((event) => event.type === "message_end" && event.message.role === "assistant")?.message;
+		assert.equal(existsSync(sideLog), false, "the delegate task leaked to the side model");
+		const calls = readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+		if (cancel) {
+			assert.equal(events.find((event) => event.type === "agent_settled")?.aborted, true);
+		} else {
+			assert.equal(reply?.stopReason, "stop", reply?.errorMessage);
+			assert.deepEqual(reply.content, [{ type: "text", text: "Task received" }]);
+			assert.deepEqual(calls.flatMap((call) => call.prompt ?? []), [{ type: "text", text: task }]);
+		}
+		return {
+			file: readFileSync(join(dir, "session-path"), "utf8"),
+			calls: calls.map(({ method, sessionId }) => sessionId ? `${method}:${sessionId}` : method),
+		};
+	};
 }
 
 for (const target of ["side/direct", "side/router"]) {
