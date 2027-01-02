@@ -755,6 +755,9 @@ test("ActivityWidget tracks recent finished tasks, last output line, exit code, 
 	assert.equal(afterSnap.recent[0]!.status, "completed");
 	assert.equal(afterSnap.recent[0]!.exitCode, 0);
 	assert.equal(afterSnap.recent[0]!.lastOutputLine, "All done");
+	const observed = widget.getTaskObservation("acp-1", { toolCallId: "cmd-1" });
+	assert.partialDeepStrictEqual(observed, { status: "completed", exitCode: 0, toolCallId: "cmd-1" });
+	assert.equal(observed!.endedAt! - observed!.startedAt!, 5_000);
 	assert.equal(finished.length, 1);
 	assert.equal(finished[0]!.id, "tool:cmd-1");
 	assert.equal(finished[0]!.exitCode, 0);
@@ -782,6 +785,50 @@ test("ActivityWidget tracks recent finished tasks, last output line, exit code, 
 	assert.equal(capped.recent[0]!.id, "tool:cmd-13");
 	assert.equal(capped.recent[0]!.status, "failed");
 	assert.equal(capped.recent[0]!.exitCode, 1);
+});
+
+test("background receipts distinguish cancellation, missing exits and replayed snapshots", (t) => {
+	const finished: string[] = [];
+	const widget = new ActivityWidget({ onTaskFinished: item => finished.push(item.id) });
+	t.after(() => widget.dispose());
+	widget.setSession("one");
+	const background = [
+		{ type: "tool_call", toolCallId: "cmd", taskId: "job" },
+		{ type: "terminal", terminalId: "term", taskId: "other" },
+	];
+	for (let i = 0; i < 2; i++) {
+		widget.handleUpdate("one", { sessionUpdate: "state_update", background });
+		widget.handleUpdate("one", { sessionUpdate: "tool_call_update", toolCallId: "cmd", status: "canceled", rawOutput: { exit_code: 0 } });
+		widget.handleUpdate("one", { sessionUpdate: "terminal_update", terminalId: "term", exitStatus: { signal: "TERM" } });
+	}
+	assert.deepEqual(finished, ["tool:cmd", "terminal:term"]);
+	assert.equal(widget.isBusy(), false);
+	assert.equal(widget.getSnapshot().recent[0]?.status, "unknown");
+	assert.partialDeepStrictEqual(widget.getTaskObservation("one", { taskId: "job" }), { status: "cancelled", taskId: "job" });
+	assert.equal(widget.getTaskObservation("one", { taskId: "job" })?.exitCode, undefined);
+	assert.equal(widget.getTaskObservation("two", { taskId: "job" }), undefined);
+	widget.setSession("two");
+	widget.handleUpdate("one", { sessionUpdate: "state_update", background });
+	assert.equal(widget.getTaskObservation("two", { taskId: "job" }), undefined);
+});
+
+test("background receipts require unambiguous explicit task IDs and never infer a successful exit", (t) => {
+	const widget = new ActivityWidget();
+	t.after(() => widget.dispose());
+	widget.setSession("one");
+	widget.markBackgroundTool("one", "cmd");
+	assert.equal(widget.getTaskObservation("one", { toolCallId: "cmd" })?.status, "unknown");
+	// An exit code on a progress/launch frame is not a terminal result.
+	widget.handleUpdate("one", { sessionUpdate: "tool_call_update", toolCallId: "cmd", status: "in_progress", rawOutput: { task_id: "job", exit_code: 0 } });
+	assert.equal(widget.getTaskObservation("one", { taskId: "job" })?.status, "running");
+	assert.equal(widget.getTaskObservation("one", { taskId: "cmd" }), undefined);
+	assert.equal(widget.getTaskObservation("one", { taskId: " job" }), undefined);
+	widget.handleUpdate("one", { sessionUpdate: "tool_call_update", toolCallId: "cmd", status: "completed" });
+	assert.equal(widget.getTaskObservation("one", { taskId: "job" })?.status, "unknown");
+	widget.handleUpdate("one", { sessionUpdate: "state_update", background: [{ type: "terminal", terminalId: "term", taskId: "job" }] });
+	assert.equal(widget.getTaskObservation("one", { taskId: "job" }), undefined);
+	widget.cancel();
+	assert.equal(widget.getTaskObservation("one", { taskId: "job" }), undefined);
 });
 
 test("markBackgroundTool surfaces detached WaitMsBeforeAsync commands with live output preview in widget", (t) => {

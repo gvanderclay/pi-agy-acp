@@ -34,6 +34,7 @@ import {
 } from "./log-monitor.ts";
 import {
 	AUTONOMOUS_ENTRY_TYPE,
+	TASK_ENTRY_TYPE,
 	AutonomousCardBuffer,
 	formatAgyToolInput,
 	PlanWidget,
@@ -303,7 +304,13 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 	let promptOptions: BuildSystemPromptOptions | undefined;
 	let commandPromptOptions: BuildSystemPromptOptions | undefined;
 
-	const activity = new ActivityWidget();
+	const activity = new ActivityWidget({
+		onTaskFinished: (_item, receipt) => {
+			if (receipt && session && handle.getSessionStatus().sessionId === receipt.acpSessionId) {
+				pi.appendEntry(TASK_ENTRY_TYPE, receipt);
+			}
+		},
+	});
 	const planWidget = new PlanWidget();
 	const autonomousCards = new AutonomousCardBuffer({
 		isActiveSession: (piSessionId) => session?.sessionManager.getSessionId() === piSessionId,
@@ -356,7 +363,8 @@ export default function agyNativeExtension(pi: ExtensionAPI): void {
 		onTraceUpdate: traceWriter,
 		isBusy: () => activity.isBusy(),
 		onActivityUpdate: (sessionId, raw) => activity.handleUpdate(sessionId, raw),
-		onToolDetached: (sessionId, toolCallId, command) => activity.markBackgroundTool(sessionId, toolCallId, command),
+		onToolDetached: (sessionId, toolCallId, command, taskId) => activity.markBackgroundTool(sessionId, toolCallId, command, taskId),
+		getTaskObservation: (sessionId, ref) => activity.getTaskObservation(sessionId, ref),
 		onActivitySession: (sessionId) => {
 			activity.setSession(sessionId);
 			planWidget.setSession(sessionId);

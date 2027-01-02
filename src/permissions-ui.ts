@@ -46,9 +46,11 @@ import {
 	SESSION_RESPONSE_PREFIX,
 } from "./session-manager.ts";
 import { zeroUsage } from "./stream-writer.ts";
+import { describeTask, type TaskObservation } from "./task-observation.ts";
 
 export const PLAN_WIDGET_KEY = "agy-plan";
 export const AUTONOMOUS_ENTRY_TYPE = "agy-native-autonomous";
+export const TASK_ENTRY_TYPE = "agy-native-task";
 
 // Bidi overrides, directional isolates, and zero-width chars used in Trojan-source / spoofing attacks.
 const DANGEROUS_UNICODE = /[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g;
@@ -584,6 +586,15 @@ export function registerAgyEntryRenderers(pi: Pick<ExtensionAPI, "registerEntryR
 			return textComponent(lines);
 		},
 	);
+
+	pi.registerEntryRenderer<TaskObservation>(TASK_ENTRY_TYPE, (entry, _options, theme) => {
+		const task = entry.data;
+		if (!task) return undefined;
+		const duration = task.endedAt !== undefined && task.startedAt !== undefined
+			? ` · ${formatCompactDuration(task.endedAt - task.startedAt)}` : "";
+		const color = task.status === "failed" ? "error" : task.status === "completed" ? "success" : "warning";
+		return textComponent([theme.fg(color, `↳ Background ${visibleText(describeTask(task))}${duration}`)]);
+	});
 
 	pi.registerEntryRenderer<AutonomousCardData>(
 		AUTONOMOUS_ENTRY_TYPE,

@@ -268,6 +268,26 @@ the provider starts an ephemeral loopback Streamable HTTP MCP server named
   sessions are auto-named via `pi.setSessionName()`.
 - **Turn control & background tasks:** `Esc` cancels the active ACP turn. Typing while Agy waits on a background task or subagent yields the Pi stream slice after a short quiet window (`steer_yield`) and delivers your message via concurrent ACP steering without cancelling background work. When Agy backgrounds a `run_command`, `agy_command` detaches immediately so Pi's tool loop stays unblocked. When a background task finishes while Pi is idle, `pi-agy-acp` promotes the autonomous wakeup into a real Pi turn so output streams normally and `pi-gate` can approve follow-up tool calls.
 
+### Background task results
+
+A detached `agy_command` result acknowledges detachment, **not a successful
+exit**. Its `details.task` records the last observed status, ACP `toolCallId`,
+and `taskId` when Agy supplied one. On a terminal update for tracked background
+work, Pi saves an `agy-native-task` transcript entry with the ACP session,
+identifiers, status, observation times and any exit code. These entries omit the
+command and output and don't start a turn. Zero and nonzero exits are reported
+as `completed` and `failed`; cancellation stays `cancelled`. A completion
+without an exit code leaves the command outcome `unknown`. Disappearance from
+an activity list is not a terminal update.
+
+If Agy returns an empty `manage_task` status result, Pi shows its last
+observation only for a unique, exact `taskId` in the same ACP session's running
+or recent activity (10 recent entries by default). An ACP tool call or terminal
+ID is **not** a task ID. Without an explicit link, or after tracking resets,
+status stays `unknown`. Pi doesn't poll, guess from command text, or ask the
+model for a status. `/agy bg` can still ask Agy on explicit request, using
+identifiers rather than copying the command into the prompt.
+
 ## Side Requests & `sideRequestModel` Disclosure
 
 A delegate's first task is a conversation, even if it arrives during Pi startup.

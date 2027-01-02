@@ -40,6 +40,7 @@ import { normalizeTurnUsage } from "./models.ts";
 import { extractPostAssistantTail, guardPromptBlockSize, userMessagesToPromptBlocks } from "./prompt.ts";
 import { SESSION_RESPONSE_PREFIX, type SessionManager } from "./session-manager.ts";
 import { errorMessage, finishFromStopReason, type MessageWriter } from "./stream-writer.ts";
+import { taskIdFrom, type TaskObservation, type TaskReference } from "./task-observation.ts";
 import { projectPiTools } from "./tools.ts";
 
 // Give parallel `agy 1.6.2` PreToolUse hook spawns (~30-45ms Node startup jitter)
@@ -103,7 +104,9 @@ export interface TurnBridgeOptions {
 	/** Observes raw ACP `session/update` params for read-only activity display. */
 	onActivityUpdate?: (sessionId: string, raw: unknown) => void;
 	/** Notifies activity tracking when a running `run_command` detaches to the background. */
-	onToolDetached?: (sessionId: string, toolCallId: string, command?: string) => void;
+	onToolDetached?: (sessionId: string, toolCallId: string, command?: string, taskId?: string) => void;
+	/** Reads only the activity already observed for this session. */
+	getTaskObservation?: (sessionId: string, ref: TaskReference) => TaskObservation | undefined;
 	/** Binds activity display to the Agy session of the active Pi branch. */
 	onActivitySession?: (sessionId: string) => void;
 	/** Clears activity display when a turn fails, is abandoned, or is no longer observable. */
@@ -464,6 +467,7 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 	};
 
 	const detachTool = (bridge: ActiveBridge, toolCallId: string): void => {
+		if (bridge.detachedToolIds.has(toolCallId)) return;
 		rememberPersistentBackgroundTool(bridge.sessionId, bridge.transport, toolCallId);
 		bridge.detachedToolIds.add(toolCallId);
 		bridge.toolProgressListeners.delete(toolCallId);
@@ -476,7 +480,10 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 			(typeof rawInput?.CommandLine === "string" && rawInput.CommandLine) ||
 			(typeof rawInput?.command === "string" && rawInput.command) ||
 			tool?.title;
-		options.onToolDetached?.(bridge.sessionId, toolCallId, command);
+		const park = bridge.awaitingResults.get(toolCallId);
+		if (!park || (!park.subagent && park.call.toolCallId)) {
+			options.onToolDetached?.(bridge.sessionId, toolCallId, command, taskIdFrom(park?.call.args));
+		}
 		updateWorkingStatus(bridge);
 		if (bridge.autonomousWake) scheduleAutonomousQuiet(bridge);
 	};
@@ -1973,13 +1980,16 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 				isError: false,
 			};
 		}
+		const lookup = (ref: TaskReference) => park.subagent ? undefined : options.getTaskObservation?.(bridge.sessionId, ref);
+		const render = (update: ToolUpdate | undefined) => renderToolUpdate(update, park.call, taskId => lookup({ taskId }));
+		const detached = () => renderBackgroundDetachedResult(
+			bridge.tools.get(toolCallId), park.call, park.call.toolCallId ? lookup({ toolCallId }) : undefined,
+		);
 		const tool = bridge.tools.get(toolCallId);
-		const statusLower = tool?.status?.trim().toLowerCase();
-		if (statusLower && TERMINAL_TOOL_STATUSES.has(statusLower)) return renderToolUpdate(tool, park.call);
+		if (tool && isTerminalTool(tool)) return render(tool);
 		if (bridge.detachedToolIds.has(toolCallId) || isExplicitBackgroundTool(bridge, toolCallId)) {
-			rememberPersistentBackgroundTool(bridge.sessionId, bridge.transport, toolCallId);
-			bridge.detachedToolIds.add(toolCallId);
-			return renderBackgroundDetachedResult(tool, park.call);
+			detachTool(bridge, toolCallId);
+			return detached();
 		}
 		if (onUpdate) {
 			let set = bridge.toolProgressListeners.get(toolCallId);
@@ -2017,11 +2027,11 @@ export function createTurnBridge(options: TurnBridgeOptions, sessions: SessionMa
 			if (set && set.size === 0) bridge.toolProgressListeners.delete(toolCallId);
 		}
 		if (signal?.aborted) return { text: "Aborted while Agy ran this tool call.", isError: true };
-		if (update === DETACHED_TOOL) return renderBackgroundDetachedResult(bridge.tools.get(toolCallId) ?? tool, park.call);
+		if (update === DETACHED_TOOL) return detached();
 		if (update?.status?.trim().toLowerCase() === "cancelled" || update?.status?.trim().toLowerCase() === "canceled") {
 			return { text: "Antigravity cancelled this tool call.", isError: true };
 		}
-		return renderToolUpdate(update, park.call);
+		return render(update);
 	};
 
 	const steerActiveTurn = async (prompt: AcpPromptBlock[]): Promise<boolean> => {

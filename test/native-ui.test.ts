@@ -47,6 +47,33 @@ for await (const line of createInterface({ input: process.stdin })) {
 			finish(id, JSON.stringify(params.prompt));
 			continue;
 		}
+		if (text === "background receipts") {
+			const args = { CommandLine: "echo private-command", WaitMsBeforeAsync: 500 };
+			const approve = async (id, name, args) => {
+				update("tool_call", { toolCallId: id, name, status: "pending", rawInput: args });
+				const gate = await fetch(process.env.PI_AGY_GATE_URL, { method: "POST", body: JSON.stringify({
+					conversationId: sessionId, toolCall: { id, name, args },
+				}) });
+				if ((await gate.json()).decision !== "auto_approve") throw new Error("unexpected denial");
+			};
+			const status = async (id, TaskId, rawOutput) => {
+				await approve(id, "manage_task", { Action: "status", TaskId });
+				update("tool_call_update", { toolCallId: id, status: "completed", rawOutput });
+			};
+			await approve("cmd-7", "run_command", args);
+			update("tool_call_update", { toolCallId: "cmd-7", status: "in_progress" });
+			const taskId = "fake/task-123";
+			update("state_update", { background: [{ type: "tool_call", toolCallId: "cmd-7", taskId }] });
+			await status("running", taskId, { output: " " });
+			await status("other", "another/task-123");
+			for (let i = 0; i < 2; i++) update("tool_call_update", {
+				toolCallId: "cmd-7", status: "completed", rawOutput: { exit_code: 7, output: "private-result" },
+			});
+			await status("terminal", taskId);
+			await status("explicit", taskId, { output: "native response" });
+			finish(id, "Background checks finished");
+			continue;
+		}
 		if (text === "native actions" || text === "native result states") {
 			const actions = text === "native actions" ? [
 				["update_steps", { steps: [
@@ -140,7 +167,7 @@ assert.equal(getAgentDir(), agentDir);
 const { default: extension } = await import("../src/index.ts");
 const { default: fakeModel } = await import("./fixtures/fake-model.ts");
 const { newAssistantMessage } = await import("../src/stream-writer.ts");
-const { AGY_TOOL_NAMES, renderToolUpdate } = await import("../src/approval.ts");
+const { AGY_TOOL_NAMES, renderBackgroundDetachedResult, renderToolUpdate } = await import("../src/approval.ts");
 const { BASELINE_MODELS } = await import("../src/models.ts");
 initTheme("dark");
 
@@ -214,6 +241,41 @@ test("Pi routes forms and approved edits through ACP, preserves highlighted diff
 	assert.match(plain(lines), /a\.ts[\s\S]*-1 const x = 1;[\s\S]*\+1 const x = 2;/);
 	assert.ok(lines.some((line) => line.includes(theme.getFgAnsi("toolDiffAdded"))));
 	assert.ok(lines.some((line) => line.includes(theme.getFgAnsi("toolDiffRemoved"))));
+});
+
+test("background receipts distinguish a reported task ID from a tool call ID", () => {
+	const tool = {
+		type: "tool_call" as const, toolCallId: "tc-bg", name: "run_command", status: "in_progress",
+		title: "npm run dev", rawInput: { CommandLine: "npm run dev" }, rawOutput: undefined, content: undefined,
+	};
+	const unknown = renderBackgroundDetachedResult(tool);
+	assert.deepEqual(unknown.details, { task: { toolCallId: "tc-bg", status: "running" } });
+	const known = renderBackgroundDetachedResult({ ...tool, rawOutput: { task_id: "daemon-3" } });
+	assert.match(known.text, /background.*daemon-3/i);
+	assert.deepEqual(known.details, { task: { toolCallId: "tc-bg", taskId: "daemon-3", status: "running" } });
+});
+
+test("background receipts preserve exact ACP task IDs and never copy commands or output", async (t) => {
+	const { session } = await setup(t);
+	await session.prompt("background receipts");
+	assert.equal(session.getLastAssistantText(), "Background checks finished");
+	const [detached, running, other, terminal, explicit] = session.messages.filter(m => m.role === "toolResult");
+	const active = { toolCallId: "cmd-7", taskId: "fake/task-123", status: "running" };
+	assert.partialDeepStrictEqual(detached.details, { task: active });
+	assert.match(JSON.stringify(detached.content), /background.*fake\/task-123/i);
+	assert.partialDeepStrictEqual(running.details, { task: active });
+	assert.match(JSON.stringify(running.content), /last observed.*running/i);
+	assert.deepEqual(other.details, { task: { status: "unknown", taskId: "another/task-123" } });
+	assert.doesNotMatch(JSON.stringify(other.content), /running|fake\/task-123/);
+	const failed = { ...active, status: "failed", exitCode: 7 };
+	assert.partialDeepStrictEqual(terminal.details, { task: failed });
+	assert.match(JSON.stringify(terminal.content), /failed.*exit 7/i);
+	assert.deepEqual(explicit.content, [{ type: "text", text: "native response" }]);
+	const receipts = session.sessionManager.getBranch().flatMap(entry =>
+		entry.type === "custom" && entry.customType === "agy-native-task" ? [entry.data] : []);
+	assert.equal(receipts.length, 1);
+	assert.partialDeepStrictEqual(receipts[0], { acpSessionId: "fake", ...failed });
+	assert.doesNotMatch(JSON.stringify([detached, running, other, terminal, receipts]), /private-/);
 });
 
 test("empty native completions describe the approved action without echoing private arguments", async (t) => {

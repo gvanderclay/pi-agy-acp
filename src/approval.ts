@@ -3,6 +3,7 @@ import { generateDiffString } from "@earendil-works/pi-coding-agent";
 import { isRecord, type AcpSessionUpdate } from "./acp-wire.ts";
 import type { HookToolCall } from "./hook-gate.ts";
 import { AGY_PROVIDER_ID } from "./models.ts";
+import { describeTask, stableId, taskIdFrom, taskStatus, type TaskObservation } from "./task-observation.ts";
 
 export const AGY_COMMAND_TOOL = "agy_command";
 export const AGY_EDIT_TOOL = "agy_edit";
@@ -89,6 +90,7 @@ export interface ApprovedToolResult {
 }
 
 export interface ApprovedToolDetails {
+	task?: TaskObservation;
 	command?: string;
 	cwd?: string;
 	output?: string;
@@ -275,7 +277,7 @@ export function approvalToolCall(
 			return { name: AGY_MESSAGE_TOOL, arguments: { arguments: call.args, ...marker } };
 		case "manage_task": {
 			const action = stringArg(call.args, "Action", "action");
-			const taskId = stringArg(call.args, "TaskId", "taskId");
+			const taskId = stringArg(call.args, "TaskId", "taskId", "task_id");
 			return {
 				name: AGY_TASK_TOOL,
 				arguments: {
@@ -313,9 +315,7 @@ function emptyCompletionText(name: string | undefined, args: Record<string, unkn
 		case "search_web":
 			return "Web search completed; Agy did not report results to Pi.";
 		case "manage_task":
-			return stringArg(args, "Action", "action")?.trim().toLowerCase() === "status"
-				? "Task status request completed; Agy did not report the status to Pi."
-				: "Task management call completed without output.";
+			return "Task management call completed without output.";
 		case "invoke_subagent":
 			return "Subagent invocation completed without output.";
 		case "send_message":
@@ -327,22 +327,29 @@ function emptyCompletionText(name: string | undefined, args: Record<string, unkn
 
 export function renderBackgroundDetachedResult(
 	tool: ToolUpdate | undefined,
-	call?: Pick<HookToolCall, "toolName" | "args">,
+	call?: Pick<HookToolCall, "toolName" | "args"> & { toolCallId?: string },
+	observed?: TaskObservation,
 ): ApprovedToolResult {
-	const input = isRecord(tool?.rawInput) ? tool.rawInput : {};
-	const output = isRecord(tool?.rawOutput) ? tool.rawOutput : {};
-	const details: ApprovedToolDetails = {};
-	const command = stringArg(input, "CommandLine", "command") ?? stringArg(output, "command") ??
-		(call ? stringArg(call.args, "CommandLine", "command") : undefined) ??
-		(tool?.kind === "execute" && tool.title?.trim() ? tool.title : undefined);
-	const cwd = stringArg(input, "Cwd", "cwd") ?? (call ? stringArg(call.args, "Cwd", "cwd") : undefined) ??
-		stringArg(output, "Cwd", "cwd");
-	if (command) details.command = command;
-	if (cwd) details.cwd = cwd;
-	return { text: "Running in background (tracked in Agy activity).", isError: false, details };
+	const id = stableId(tool?.toolCallId ?? call?.toolCallId);
+	const taskId = taskIdFrom(tool?.rawOutput) ?? taskIdFrom(tool?.rawInput) ?? taskIdFrom(call?.args);
+	const task = {
+		status: taskStatus(tool?.status),
+		...(id ? { toolCallId: id } : {}),
+		...(taskId ? { taskId } : {}),
+		...observed,
+	};
+	return {
+		text: `Background command detached. Last observed: ${describeTask(task)}.`,
+		isError: task.status === "failed" || task.status === "cancelled",
+		details: { task },
+	};
 }
 
-export function renderToolUpdate(update: ToolUpdate | undefined, call?: Pick<HookToolCall, "toolName" | "args">): ApprovedToolResult {
+export function renderToolUpdate(
+	update: ToolUpdate | undefined,
+	call?: Pick<HookToolCall, "toolName" | "args">,
+	lookupTask?: (taskId: string) => TaskObservation | undefined,
+): ApprovedToolResult {
 	if (!update) return { text: "Agy reported no output for this tool call.", isError: false };
 	const status = update.status?.trim().toLowerCase();
 	const cancelled = status === "cancelled" || status === "canceled";
@@ -431,6 +438,17 @@ export function renderToolUpdate(update: ToolUpdate | undefined, call?: Pick<Hoo
 		const hasStructuredOutput = !isRecord(raw) || Object.keys(raw).some((key) => key !== "output") ||
 			(raw.output != null && typeof raw.output !== "string");
 		if (hasStructuredOutput) lines.push(JSON.stringify(raw));
+	}
+	const args = call?.args ?? input;
+	if (!lines.length && status === "completed" && (call?.toolName || update.name) === "manage_task" &&
+		stringArg(args, "Action", "action")?.trim().toLowerCase() === "status") {
+		const id = taskIdFrom(args);
+		const task = id ? lookupTask?.(id) : undefined;
+		return {
+			text: task ? `Task status (last observed by Pi): ${describeTask(task)}.` : "Task status unknown; Agy did not report the status to Pi.",
+			isError: false,
+			details: { task: task ?? { status: "unknown", ...(id ? { taskId: id } : {}) } },
+		};
 	}
 	const text = capMirrorOutput(lines.join("\n")) || (isError
 		? "Agy reported that the tool call failed."

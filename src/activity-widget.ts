@@ -8,6 +8,7 @@
 import type { ExtensionContext, ExtensionUIContext, Theme } from "@earendil-works/pi-coding-agent";
 import { isRecord } from "./acp-wire.ts";
 import { truncateAnsiLine } from "./permissions-ui.ts";
+import { stableId, taskIdFrom, taskStatus, type TaskObservation, type TaskReference } from "./task-observation.ts";
 
 export const ACTIVITY_WIDGET_KEY = "agy-activity";
 export const ACTIVITY_STATUS_KEY = "agy";
@@ -19,15 +20,17 @@ const MAX_TITLE_CHARS = 80;
 const MAX_OUTPUT_LINE_CHARS = 120;
 const TERMINAL_TOOL_STATUSES = new Set(["completed", "failed", "cancelled", "canceled"]);
 const SUBAGENT_TOOLS = ["invoke_subagent", "start_subagent", "define_subagent", "manage_subagents"];
-const BACKGROUND_TOOLS = ["schedule", "manage_task", "run_workflow"];
+// A manage_task call (including a status check) is not itself a background task.
+const BACKGROUND_TOOLS = ["schedule", "run_workflow"];
 /** Titles that safely imply a background tool (excluding bare "schedule", which matches file names like schedule.ts). */
-const BACKGROUND_TITLE_TOOLS = ["manage_task", "run_workflow"];
+const BACKGROUND_TITLE_TOOLS = ["run_workflow"];
 
 export type ActivityKind = "subagent" | "task";
 type ActivityUi = Pick<ExtensionUIContext, "setWidget" | "setStatus">;
 
 export interface ActivityItemSnapshot {
 	id: string;
+	taskId?: string;
 	kind: ActivityKind;
 	title: string;
 	command?: string;
@@ -45,6 +48,7 @@ export interface ActivitySnapshot {
 
 interface ToolState {
 	id: string;
+	taskId?: string;
 	name?: string;
 	title?: string;
 	kind?: string;
@@ -52,7 +56,6 @@ interface ToolState {
 	rawInput?: unknown;
 	command?: string;
 	lastOutputLine?: string;
-	exitCode?: number;
 	startedAt: number;
 	updatedAt: number;
 	explicitKind?: ActivityKind;
@@ -70,6 +73,7 @@ interface SubagentState {
 
 interface TerminalState {
 	id: string;
+	taskId?: string;
 	command?: string;
 	startedAt: number;
 	updatedAt: number;
@@ -77,11 +81,13 @@ interface TerminalState {
 
 interface BackgroundSnapshotEntry {
 	type: string;
+	taskId?: string;
 	startedAt: number;
 }
 
 interface DisplayItem {
 	id: string;
+	taskId?: string;
 	kind: ActivityKind;
 	title: string;
 	status: string;
@@ -90,7 +96,6 @@ interface DisplayItem {
 	snapshotStartedAt?: number;
 	command?: string;
 	lastOutputLine?: string;
-	exitCode?: number;
 }
 
 interface ParsedActivityUpdate {
@@ -102,8 +107,25 @@ interface ParsedActivityUpdate {
 export interface ActivityWidgetOptions {
 	refreshMs?: number;
 	maxItems?: number;
-	onTaskFinished?: (item: ActivityItemSnapshot) => void;
+	onTaskFinished?: (item: ActivityItemSnapshot, receipt?: TaskObservation & { acpSessionId: string }) => void;
 	maxRecent?: number;
+}
+
+/** Whitelist observation metadata; never persist titles, command lines or output previews. */
+function observation(item: ActivityItemSnapshot): TaskObservation | undefined {
+	if (item.kind !== "task") return undefined;
+	const toolCallId = item.id.startsWith("tool:") ? stableId(item.id.slice(5)) : undefined;
+	const terminalId = item.id.startsWith("terminal:") ? stableId(item.id.slice(9)) : undefined;
+	if (!toolCallId && !terminalId) return undefined;
+	const status = taskStatus(item.status, item.exitCode);
+	return {
+		...(toolCallId ? { toolCallId } : { terminalId }),
+		...(item.taskId ? { taskId: item.taskId } : {}),
+		status,
+		startedAt: item.startedAt,
+		...(item.endedAt !== undefined ? { endedAt: item.endedAt } : {}),
+		...(item.exitCode !== undefined && (status === "completed" || status === "failed") ? { exitCode: item.exitCode } : {}),
+	};
 }
 
 function parseUpdate(input: unknown): ParsedActivityUpdate | undefined {
@@ -289,7 +311,7 @@ export class ActivityWidget {
 	private readonly refreshMs: number;
 	private readonly maxItems: number;
 	private readonly maxRecent: number;
-	private readonly onTaskFinished: ((item: ActivityItemSnapshot) => void) | undefined;
+	private readonly onTaskFinished: ActivityWidgetOptions["onTaskFinished"];
 	private ui: ActivityUi | undefined;
 	private activeSessionId: string | undefined;
 	private timer: NodeJS.Timeout | undefined;
@@ -298,7 +320,7 @@ export class ActivityWidget {
 	private readonly toolStates = new Map<string, ToolState>();
 	private readonly subagentStates = new Map<string, SubagentState>();
 	private readonly terminalStates = new Map<string, TerminalState>();
-	private readonly finishedToolIds = new Set<string>();
+	private readonly finishedKeys = new Set<string>();
 	private readonly background = new Map<string, BackgroundSnapshotEntry>();
 	private readonly backgroundHistory = new Map<string, BackgroundSnapshotEntry>();
 	private readonly recent: ActivityItemSnapshot[] = [];
@@ -375,8 +397,8 @@ export class ActivityWidget {
 	}
 
 	/** Marks a running tool (e.g. a WaitMsBeforeAsync detached `run_command`) as a live background task. */
-	markBackgroundTool(sessionId: string, toolCallId: string, command?: string): void {
-		if (!this.activeSessionId || sessionId !== this.activeSessionId || !toolCallId || this.finishedToolIds.has(toolCallId)) {
+	markBackgroundTool(sessionId: string, toolCallId: string, command?: string, taskId?: string): void {
+		if (!this.activeSessionId || sessionId !== this.activeSessionId || !toolCallId || this.finishedKeys.has(`tool:${toolCallId}`)) {
 			return;
 		}
 		const now = Date.now();
@@ -384,13 +406,16 @@ export class ActivityWidget {
 		if (existing) {
 			existing.explicitKind ??= "task";
 			existing.updatedAt = now;
+			existing.name ??= "run_command";
+			existing.taskId ??= taskIdFrom(existing.rawInput) ?? stableId(taskId);
 			if (!existing.title && command) existing.title = command;
 		} else {
 			this.toolStates.set(toolCallId, {
 				id: toolCallId,
 				name: "run_command",
+				taskId: stableId(taskId),
 				...(command ? { title: command, rawInput: { CommandLine: command } } : {}),
-				status: "in_progress",
+				status: "unknown",
 				startedAt: now,
 				updatedAt: now,
 				explicitKind: "task",
@@ -399,9 +424,20 @@ export class ActivityWidget {
 		const key = `tool:${toolCallId}`;
 		if (!this.background.has(key)) {
 			const startedAt = this.toolStates.get(toolCallId)?.startedAt ?? now;
-			this.background.set(key, { type: "tool_call", startedAt });
+			const entry = this.backgroundHistory.get(key) ?? { type: "tool_call", startedAt };
+			this.background.set(key, entry);
+			this.backgroundHistory.set(key, entry);
 		}
 		this.sync();
+	}
+
+	getTaskObservation(sessionId: string, ref: TaskReference): TaskObservation | undefined {
+		if (sessionId !== this.activeSessionId) return undefined;
+		const { running, recent } = this.getSnapshot();
+		const matches = [...running, ...recent].filter(item => item.kind === "task" && (
+			"taskId" in ref ? item.taskId === ref.taskId : item.id === `tool:${ref.toolCallId}`
+		));
+		return matches.length === 1 ? observation(matches[0]!) : undefined;
 	}
 
 	/** Current running work and recently finished tracked tasks (newest first). */
@@ -409,12 +445,12 @@ export class ActivityWidget {
 		return {
 			running: this.displayItems().map((item) => ({
 				id: item.id,
+				...(item.taskId ? { taskId: item.taskId } : {}),
 				kind: item.snapshotKind ?? item.kind,
 				title: item.title,
 				...(item.command ? { command: item.command } : {}),
 				status: item.status,
 				startedAt: item.snapshotStartedAt ?? item.startedAt,
-				...(item.exitCode !== undefined ? { exitCode: item.exitCode } : {}),
 				...(item.lastOutputLine ? { lastOutputLine: item.lastOutputLine } : {}),
 			})),
 			recent: [...this.recent],
@@ -453,27 +489,33 @@ export class ActivityWidget {
 		this.toolStates.clear();
 		this.subagentStates.clear();
 		this.terminalStates.clear();
-		this.finishedToolIds.clear();
+		this.finishedKeys.clear();
 		this.background.clear();
 		this.backgroundHistory.clear();
 		this.recent.length = 0;
 	}
 
-	private recordFinished(item: ActivityItemSnapshot): void {
+	private markFinished(key: string): void {
+		this.finishedKeys.add(key);
+		if (this.finishedKeys.size > 1_000) this.finishedKeys.delete(this.finishedKeys.values().next().value!);
+	}
+
+	private recordFinished(item: ActivityItemSnapshot, background: boolean): void {
 		if (this.maxRecent > 0) {
 			this.recent.unshift(item);
 			if (this.recent.length > this.maxRecent) this.recent.length = this.maxRecent;
 		}
 		try {
-			this.onTaskFinished?.(item);
+			const task = background ? observation(item) : undefined;
+			this.onTaskFinished?.(item, task && this.activeSessionId ? { ...task, acpSessionId: this.activeSessionId } : undefined);
 		} catch {
 			// Listener failures must never break activity updates.
 		}
 	}
 
 	private applyToolUpdate(update: ParsedActivityUpdate, now: number): void {
-		const id = textValue(update.data.toolCallId);
-		if (!id || this.finishedToolIds.has(id)) return;
+		const id = typeof update.data.toolCallId === "string" ? update.data.toolCallId : undefined;
+		if (!id || this.finishedKeys.has(`tool:${id}`)) return;
 		const previous = this.toolStates.get(id);
 		const next: ToolState = previous ?? {
 			id,
@@ -503,10 +545,12 @@ export class ActivityWidget {
 		if (hasField(update, "rawOutput") || hasField(update, "content")) {
 			const line = outputFromUpdate(update);
 			if (line) state.lastOutputLine = line;
-			const exitCode = exitCodeFromUpdate(update);
-			if (exitCode !== undefined) state.exitCode = exitCode;
 		}
 
+		if (state.name !== "manage_task") {
+			state.taskId ??= taskIdFrom(update.data) ?? taskIdFrom(update.data.rawOutput) ??
+				(state.name === "run_command" ? taskIdFrom(state.rawInput) : undefined);
+		}
 		const computedKind = explicitToolKind(state);
 		if (isTerminalToolStatus(state.status)) {
 			state.explicitKind = computedKind ?? previous?.explicitKind;
@@ -514,28 +558,29 @@ export class ActivityWidget {
 			const backgroundEntry = this.background.get(backgroundKey) ?? this.backgroundHistory.get(backgroundKey);
 			const tracked = state.explicitKind !== undefined || backgroundEntry !== undefined;
 			this.toolStates.delete(id);
-			this.finishedToolIds.add(id);
-			if (this.finishedToolIds.size > 1_000) {
-				const oldest = this.finishedToolIds.values().next().value;
-				if (oldest !== undefined) this.finishedToolIds.delete(oldest);
-			}
+			this.markFinished(backgroundKey);
 			this.background.delete(backgroundKey);
 			this.backgroundHistory.delete(backgroundKey);
 			if (tracked) {
 				const kind = state.explicitKind ?? "task";
+				const taskId = backgroundEntry?.taskId ?? state.taskId;
+				// A code on an earlier launch/progress frame need not be the command's exit.
+				const exitCode = exitCodeFromUpdate(update);
+				const status = backgroundEntry ? taskStatus(state.status, exitCode) : normalizeStatus(state.status);
 				this.recordFinished({
 					id: backgroundKey,
+					...(taskId ? { taskId } : {}),
 					kind,
 					title: toolDisplayTitle(state, kind),
 					...(state.command ? { command: state.command } : {}),
-					status: normalizeStatus(state.status),
+					status,
 					startedAt: previous && backgroundEntry
 						? Math.min(previous.startedAt, backgroundEntry.startedAt)
 						: previous?.startedAt ?? backgroundEntry?.startedAt ?? now,
 					endedAt: now,
-					...(state.exitCode !== undefined ? { exitCode: state.exitCode } : {}),
+					...(exitCode !== undefined && status !== "cancelled" && status !== "canceled" ? { exitCode } : {}),
 					...(state.lastOutputLine ? { lastOutputLine: state.lastOutputLine } : {}),
-				});
+				}, backgroundEntry !== undefined);
 			}
 			return;
 		}
@@ -586,12 +631,13 @@ export class ActivityWidget {
 			if (!isRecord(item)) continue;
 			const type = textValue(item.type) ?? "unknown";
 			let key: string | undefined;
-			if (type === "tool_call" && textValue(item.toolCallId)) key = `tool:${textValue(item.toolCallId)}`;
+			if (type === "tool_call" && textValue(item.toolCallId)) key = `tool:${item.toolCallId}`;
 			else if (type === "subagent" && textValue(item.sessionId)) key = `subagent:${textValue(item.sessionId)}`;
-			else if (type === "terminal" && textValue(item.terminalId)) key = `terminal:${textValue(item.terminalId)}`;
+			else if (type === "terminal" && textValue(item.terminalId)) key = `terminal:${item.terminalId}`;
 			else key = `unknown:${type}:${next.size}`;
-			if (!key || next.has(key)) continue;
+			if (!key || next.has(key) || this.finishedKeys.has(key)) continue;
 			const entry = previous.get(key) ?? this.backgroundHistory.get(key) ?? { type, startedAt: now };
+			entry.taskId ??= taskIdFrom(item);
 			next.set(key, entry);
 			this.backgroundHistory.set(key, entry);
 		}
@@ -600,8 +646,8 @@ export class ActivityWidget {
 	}
 
 	private applyTerminalUpdate(update: ParsedActivityUpdate, now: number): void {
-		const id = textValue(update.data.terminalId);
-		if (!id) return;
+		const id = typeof update.data.terminalId === "string" ? update.data.terminalId : undefined;
+		if (!id || this.finishedKeys.has(`terminal:${id}`)) return;
 		const exited = hasField(update, "exitStatus") && isRecord(update.data.exitStatus);
 		if (exited) {
 			const previous = this.terminalStates.get(id);
@@ -615,27 +661,31 @@ export class ActivityWidget {
 				? exitStatus.exitCode
 				: undefined;
 			this.terminalStates.delete(id);
+			this.markFinished(key);
 			this.background.delete(key);
 			this.backgroundHistory.delete(key);
 			if (tracked) {
+				const taskId = backgroundEntry.taskId ?? previous?.taskId ?? taskIdFrom(update.data);
 				this.recordFinished({
 					id: key,
+					...(taskId ? { taskId } : {}),
 					kind: "task",
 					title: compactTitle(command ?? id),
 					...(command ? { command } : {}),
-					status: exitCode === undefined || exitCode === 0 ? "completed" : "failed",
+					status: taskStatus("completed", exitCode),
 					startedAt: previous
 						? Math.min(previous.startedAt, backgroundEntry.startedAt)
 						: backgroundEntry.startedAt,
 					endedAt: now,
 					...(exitCode !== undefined ? { exitCode } : {}),
-				});
+				}, true);
 			}
 			return;
 		}
 		const previous = this.terminalStates.get(id);
 		const state: TerminalState = previous ?? { id, startedAt: now, updatedAt: now };
 		state.updatedAt = now;
+		state.taskId ??= taskIdFrom(update.data);
 		if (hasField(update, "command")) state.command = nullableText(update, "command");
 		this.terminalStates.set(id, state);
 	}
@@ -652,6 +702,7 @@ export class ActivityWidget {
 			if (!kind) continue;
 			items.push({
 				id: backgroundKey,
+				taskId: backgroundEntry?.taskId ?? tool.taskId,
 				kind,
 				title: toolDisplayTitle(tool, kind),
 				status: normalizeStatus(tool.status),
@@ -661,7 +712,6 @@ export class ActivityWidget {
 					: {}),
 				...(tool.command ? { command: tool.command } : {}),
 				...(tool.lastOutputLine ? { lastOutputLine: tool.lastOutputLine } : {}),
-				...(tool.exitCode !== undefined ? { exitCode: tool.exitCode } : {}),
 			});
 		}
 
@@ -690,6 +740,7 @@ export class ActivityWidget {
 			knownBackground.add(backgroundKey);
 			items.push({
 				id: backgroundKey,
+				taskId: backgroundEntry.taskId ?? terminal.taskId,
 				kind: "task",
 				title: compactTitle(terminal.command ?? terminal.id),
 				status: "running",
@@ -705,6 +756,7 @@ export class ActivityWidget {
 			if (knownBackground.has(key)) continue;
 			items.push({
 				id: key,
+				taskId: entry.taskId,
 				kind: "task",
 				title: compactTitle(`background ${entry.type}`),
 				status: "running",

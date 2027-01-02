@@ -1534,5 +1534,14 @@ test("/agy bg and /agy tasks list running and recent ACP tasks and dispatch chec
 	assert.equal(selectCalls.length, 2);
 	assert.equal(dispatched.length, 1);
 	assert.match(dispatched[0]!, /manage_task|stop|kill/i);
-	assert.match(dispatched[0]!, /npm run test:e2e/);
+	// Command text belongs in the local picker, never in the prompt sent to Agy.
+	assert.match(selectCalls[0]![0]!, /npm run test:e2e/);
+	assert.match(dispatched[0]!, /tool:cmd-1/);
+	assert.doesNotMatch(dispatched[0]!, /npm run test:e2e|14\/20/);
+
+	Object.assign(snapshot.running[0]!, { taskId: "job-8" });
+	selectIdx = 0;
+	await handleAgyCommand("bg", interactive.ctx, deps);
+	assert.match(dispatched[1]!, /job-8/);
+	assert.doesNotMatch(dispatched[1]!, /npm run test:e2e|cmd-1|14\/20/);
 });

@@ -33,6 +33,7 @@ import {
 } from "./session-manager.ts";
 import { resolveSideRequestModel } from "./side-requests.ts";
 import type { ActivityItemSnapshot, ActivitySnapshot } from "./activity-widget.ts";
+import { stableId } from "./task-observation.ts";
 
 export const AGY_COMMAND_MODES: readonly AgyMode[] = ["default", "accept-edits", "auto", "plan"];
 
@@ -1176,7 +1177,7 @@ function formatTaskActivity(item: ActivityItemSnapshot, running: boolean): strin
 			? `duration ${formatCompactDuration(item.endedAt - item.startedAt)}`
 			: "duration unknown";
 	const target = item.command && item.command !== item.title ? `${item.title} (${item.command})` : item.title;
-	const parts = [`[${item.kind}] ${target}`, item.status, elapsed];
+	const parts = [`[${item.kind}] ${target}`, stableId(item.taskId) ?? stableId(item.id) ?? "unknown ID", item.status, elapsed];
 	if (item.exitCode !== undefined) parts.push(`exit ${item.exitCode}`);
 	if (item.lastOutputLine) parts.push(`last output: ${item.lastOutputLine}`);
 	return parts.join(" — ");
@@ -1200,6 +1201,7 @@ async function runBgTasks(ctx: ExtensionCommandContext, deps: AgyCommandDeps): P
 		notify(ctx, `Antigravity background tasks:\n${lines.join("\n")}`);
 		return;
 	}
+	const sessionId = deps.handle.getSessionStatus().sessionId;
 	const entries = [
 		...snapshot.running.map((item, index) => ({ item, running: true, label: `${index + 1}. ${formatTaskActivity(item, true)}` })),
 		...snapshot.recent.map((item, index) => ({
@@ -1236,9 +1238,6 @@ async function runBgTasks(ctx: ExtensionCommandContext, deps: AgyCommandDeps): P
 		{ signal: ctx.signal },
 	);
 	if (action === undefined) return;
-	const reference = [item.title, item.command && item.command !== item.title ? item.command : undefined, item.id]
-		.filter((value): value is string => Boolean(value))
-		.join(" / ");
 	if (action === "Inspect details") {
 		notify(
 			ctx,
@@ -1254,29 +1253,26 @@ async function runBgTasks(ctx: ExtensionCommandContext, deps: AgyCommandDeps): P
 		);
 		return;
 	}
-	if (action === "Check output (ask Agy)") {
-		if (!deps.dispatchTaskPrompt) {
-			notify(ctx, "Task prompt dispatch is unavailable.", "warning");
-			return;
-		}
-		await deps.dispatchTaskPrompt(
-			`Use manage_task to check the status and latest output of this background task: ${reference}.`,
-		);
+	const stop = action === "Stop task (ask Agy)";
+	if (!stop && action !== "Check output (ask Agy)") return;
+	if (stop && typeof ctx.ui.confirm === "function" && !await ctx.ui.confirm("Stop background task", `Stop ${item.title}?`)) return;
+	if (!deps.dispatchTaskPrompt) {
+		notify(ctx, "Task prompt dispatch is unavailable.", "warning");
 		return;
 	}
-	if (action === "Stop task (ask Agy)") {
-		if (typeof ctx.ui.confirm === "function") {
-			const confirmed = await ctx.ui.confirm("Stop background task", `Stop ${item.title}?`);
-			if (!confirmed) return;
-		}
-		if (!deps.dispatchTaskPrompt) {
-			notify(ctx, "Task prompt dispatch is unavailable.", "warning");
-			return;
-		}
-		await deps.dispatchTaskPrompt(
-			`Use manage_task to stop (kill) this background task: ${reference}.`,
-		);
+	const current = deps.getActivitySnapshot?.().running.find(candidate => candidate.id === item.id);
+	if (!current || (item.taskId && item.taskId !== current.taskId) || sessionId !== deps.handle.getSessionStatus().sessionId) {
+		notify(ctx, "This activity is no longer current. Check /agy bg again.", "warning");
+		return;
 	}
+	const taskId = stableId(current.taskId);
+	const activityId = !current.id.startsWith("unknown:") && stableId(current.id);
+	if (!taskId && !activityId) {
+		notify(ctx, "Agy did not report a stable ID for this activity.", "warning");
+		return;
+	}
+	const reference = taskId ? `task ID ${taskId}` : `ACP activity ${activityId}. If its task ID is unknown, report that instead`;
+	await deps.dispatchTaskPrompt(`Use manage_task to ${stop ? "stop" : "check the status and latest output of"} ${reference}.`);
 }
 
 const AGY_SUBCOMMANDS = [
